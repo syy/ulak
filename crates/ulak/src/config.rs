@@ -5,7 +5,10 @@
 //!   3. local     <root>/ulak.local.toml     — optional local overrides
 //!
 //! Later layers override earlier ones, field by field. Lists replace
-//! (they do not append) — "sonraki katman ezer".
+//! (they do not append) — "sonraki katman ezer". The `[forward] remap`
+//! table follows the same rule: a layer that sets it replaces the whole
+//! map, so a checkout's `ulak.local.toml` can clear a project's remap with
+//! `remap = {}` instead of inheriting entries it cannot see.
 //!
 //! GLOBAL means this LAYER — the file that belongs to this machine rather
 //! than to a checkout. Docker's own globals, the argv words typed before a
@@ -218,6 +221,73 @@ impl<'de> Deserialize<'de> for DeleteBudget {
 #[serde(deny_unknown_fields)]
 struct RawForward {
     auto: Option<bool>,
+    remap: Option<Remap>,
+}
+
+/// `[forward] remap`: a server's published port → the local port its
+/// tunnel binds on 127.0.0.1, for the port this machine already uses
+/// (a local Postgres on 5432, a dev server on 3000).
+///
+/// Validated while the file is read, for `DeleteBudget`'s reason: a port
+/// that cannot be bound, or two server ports aimed at one local port,
+/// becomes the same "is not valid Ulak TOML" refusal as any other type
+/// error rather than a tunnel that fails to open minutes later in the
+/// service's log.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Remap(BTreeMap<u16, u16>);
+
+impl<'de> Deserialize<'de> for Remap {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let raw = BTreeMap::<String, i64>::deserialize(d)?;
+        remap_from(raw.iter().map(|(k, v)| (k.as_str(), v.to_string())))
+            .map(Remap)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// The one judge of a remap, for the TOML table and `ULAK_FORWARD_REMAP`
+/// alike, so the two surfaces cannot disagree about what a port is.
+/// Answers the reason in words; each caller wraps it in its own refusal.
+fn remap_from<'a>(
+    pairs: impl IntoIterator<Item = (&'a str, String)>,
+) -> std::result::Result<BTreeMap<u16, u16>, String> {
+    let mut map = BTreeMap::new();
+    let mut taken: BTreeMap<u16, u16> = BTreeMap::new();
+    for (remote, local) in pairs {
+        let remote_port = port_number(remote).ok_or_else(|| {
+            format!(
+                "forward.remap: `{remote}` is not a server port — use a published port number from 1 to 65535, such as \"5432\""
+            )
+        })?;
+        let local_port = port_number(&local).ok_or_else(|| {
+            format!(
+                "forward.remap: server port {remote_port} maps to `{local}`, which is not a local port — use a number from 1 to 65535"
+            )
+        })?;
+        if let Some(other) = taken.insert(local_port, remote_port)
+            && other != remote_port
+        {
+            let (a, b) = (other.min(remote_port), other.max(remote_port));
+            return Err(format!(
+                "forward.remap: server ports {a} and {b} both map to local port {local_port} — only one tunnel can bind it; give one of them another local port"
+            ));
+        }
+        if map.insert(remote_port, local_port).is_some() {
+            return Err(format!(
+                "forward.remap: server port {remote_port} is mapped twice — keep one entry"
+            ));
+        }
+    }
+    Ok(map)
+}
+
+/// A TCP port as a person writes one: digits only, 1..=65535. No sign,
+/// no whitespace and no range — a remap names one published port.
+fn port_number(raw: &str) -> Option<u16> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u16>().ok().filter(|p| *p != 0)
 }
 
 /// The background service's own settings. Measured before this existed:
@@ -260,6 +330,10 @@ pub struct SyncCfg {
 #[derive(Debug, Clone)]
 pub struct ForwardCfg {
     pub auto: bool,
+    /// Server published port → local port. Empty: every port comes home
+    /// on its own number. Validated (`remap_from`): every port is 1..=65535
+    /// and no two server ports share a local one.
+    pub remap: BTreeMap<u16, u16>,
 }
 
 #[derive(Debug, Clone)]
@@ -299,7 +373,10 @@ impl Default for Config {
                 max_delete: DeleteBudget::Limit(25),
                 no_history: NoHistory::Send,
             },
-            forward: ForwardCfg { auto: true },
+            forward: ForwardCfg {
+                auto: true,
+                remap: BTreeMap::new(),
+            },
             service: ServiceCfg {
                 auto: true,
                 notify: true,
@@ -345,11 +422,17 @@ impl Config {
                 won.set("sync.no_history", from);
             }
         }
-        if let Some(forward) = layer.forward
-            && let Some(auto) = forward.auto
-        {
-            self.forward.auto = auto;
-            won.set("forward.auto", from);
+        if let Some(forward) = layer.forward {
+            if let Some(auto) = forward.auto {
+                self.forward.auto = auto;
+                won.set("forward.auto", from);
+            }
+            // The whole map, like a list: merging entries across layers
+            // would leave a checkout unable to drop a project's remap.
+            if let Some(Remap(map)) = forward.remap {
+                self.forward.remap = map;
+                won.set("forward.remap", from);
+            }
         }
         // Whether this MACHINE runs a background service is not a
         // per-project decision. Ignoring it silently would be its own
@@ -1355,6 +1438,11 @@ pub(crate) const ENV_VARS: &[EnvVar] = &[
         secret: false,
     },
     EnvVar {
+        name: "ULAK_FORWARD_REMAP",
+        key: Some("forward.remap"),
+        secret: false,
+    },
+    EnvVar {
         name: "ULAK_SERVICE_AUTO",
         key: Some("service.auto"),
         secret: false,
@@ -1474,6 +1562,7 @@ fn apply_env(config: &mut Config, env: &BTreeMap<String, String>, won: &mut Won)
                 })?
             }
             "ULAK_FORWARD_AUTO" => config.forward.auto = env_bool(var.name, raw)?,
+            "ULAK_FORWARD_REMAP" => config.forward.remap = env_remap(var.name, raw)?,
             // No warning, unlike a project TOML carrying [service]:
             // whoever sets an environment variable is the machine's owner
             // or the CI job's, not a checked-in file speaking for someone
@@ -1513,6 +1602,26 @@ fn env_bool(name: &str, raw: &str) -> Result<bool> {
             .now(format!("set {name} to true or false"))
             .into_err()),
     }
+}
+
+/// `REMOTE:LOCAL` entries, one per line — the list rule `env_list`
+/// follows, so every multi-valued variable splits the same way.
+fn env_remap(name: &str, raw: &str) -> Result<BTreeMap<u16, u16>> {
+    let refuse = |why: String| {
+        fail!("{name} is not a port remap: {why}")
+            .now(format!(
+                "set {name} to SERVER:LOCAL pairs, one per line, for example {name}=5432:15432"
+            ))
+            .into_err()
+    };
+    let mut pairs = Vec::new();
+    for entry in env_list(raw) {
+        let Some((remote, local)) = entry.split_once(':') else {
+            return Err(refuse(format!("`{entry}` has no `:`")));
+        };
+        pairs.push((remote.trim().to_string(), local.trim().to_string()));
+    }
+    remap_from(pairs.iter().map(|(r, l)| (r.as_str(), l.clone()))).map_err(refuse)
 }
 
 /// The `--max-delete` value, refused in Ulak's own words.
@@ -1973,6 +2082,7 @@ mod tests {
                 "sync.max_delete" => "7",
                 "sync.no_history" => "hold",
                 "forward.auto" | "service.auto" => "false",
+                "forward.remap" => "5432:15432",
                 _ => "probe",
             };
             let got = load_layers_in(home, None, &env(&[(var.name, probe)])).unwrap();
@@ -1985,6 +2095,7 @@ mod tests {
                 "sync.max_delete" => got.sync.max_delete == DeleteBudget::Limit(7),
                 "sync.no_history" => got.sync.no_history == NoHistory::Hold,
                 "forward.auto" => !got.forward.auto,
+                "forward.remap" => got.forward.remap == BTreeMap::from([(5432, 15432)]),
                 "service.auto" => !got.service.auto,
                 other => panic!("{other} has a row but this test cannot see it take effect"),
             };
@@ -2442,6 +2553,147 @@ mod tests {
             Source::Default,
             "a key no layer touched must still say so"
         );
+    }
+
+    /// A remap is read as a whole table per layer: the checkout's file
+    /// replaces the project's map rather than adding to it, and the
+    /// layer that set it is the one `ulak config` names.
+    #[test]
+    fn a_later_layer_replaces_the_whole_remap_and_is_named_for_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let project = home.join(PROJECT_CONFIG);
+        let local = home.join(LOCAL_CONFIG);
+        write(
+            &project,
+            "[forward]\nremap = { \"5432\" = 15432, 3000 = 13000 }\n",
+        );
+
+        let got = resolve_layers_in(home, None, &BTreeMap::new()).unwrap();
+        assert_eq!(
+            got.config.forward.remap,
+            BTreeMap::from([(3000, 13000), (5432, 15432)])
+        );
+        assert_eq!(got.won.of("forward.remap"), Source::File(project.clone()));
+        assert!(got.config.forward.auto, "a remap leaves the switch alone");
+        assert_eq!(got.won.of("forward.auto"), Source::Default);
+
+        write(&local, "[forward]\nremap = { 8080 = 18080 }\n");
+        let got = resolve_layers_in(home, None, &BTreeMap::new()).unwrap();
+        assert_eq!(
+            got.config.forward.remap,
+            BTreeMap::from([(8080, 18080)]),
+            "the later layer's map replaces, it does not merge"
+        );
+        assert_eq!(got.won.of("forward.remap"), Source::File(local.clone()));
+
+        write(&local, "[forward]\nremap = {}\n");
+        let got = resolve_layers_in(home, None, &BTreeMap::new()).unwrap();
+        assert!(
+            got.config.forward.remap.is_empty(),
+            "an empty table is how a checkout drops the project's remap"
+        );
+
+        let got = resolve_layers_in(
+            home,
+            None,
+            &env(&[("ULAK_FORWARD_REMAP", "5432:15432\n 3000 : 3001 \n")]),
+        )
+        .unwrap();
+        assert_eq!(
+            got.config.forward.remap,
+            BTreeMap::from([(3000, 3001), (5432, 15432)])
+        );
+        assert_eq!(
+            got.won.of("forward.remap"),
+            Source::Env("ULAK_FORWARD_REMAP")
+        );
+    }
+
+    /// Every way a remap can name something that is not a bindable port,
+    /// or aim two server ports at one local port, refuses the file with
+    /// the reason — and the accepting cases beside them still load.
+    #[test]
+    fn a_remap_that_cannot_be_bound_is_refused_while_the_file_is_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let refused = |toml: &str, why: &str| {
+            write(&home.join(PROJECT_CONFIG), toml);
+            let err = load_layers_in(home, None, &BTreeMap::new())
+                .expect_err(&format!("{toml} must be refused"));
+            let said = ui::flatten(&err);
+            assert!(said.contains("is not valid Ulak TOML"), "{said}");
+            assert!(said.contains(why), "{toml}: {said}");
+        };
+        refused(
+            "[forward]\nremap = { 0 = 15432 }\n",
+            "`0` is not a server port",
+        );
+        refused(
+            "[forward]\nremap = { \"db\" = 15432 }\n",
+            "`db` is not a server port",
+        );
+        refused(
+            "[forward]\nremap = { \"9000-9002\" = 19000 }\n",
+            "is not a server port",
+        );
+        refused(
+            "[forward]\nremap = { 70000 = 15432 }\n",
+            "`70000` is not a server port",
+        );
+        refused(
+            "[forward]\nremap = { 5432 = 0 }\n",
+            "maps to `0`, which is not a local port",
+        );
+        refused(
+            "[forward]\nremap = { 5432 = -1 }\n",
+            "maps to `-1`, which is not a local port",
+        );
+        refused("[forward]\nremap = { 5432 = 65536 }\n", "maps to `65536`");
+        refused(
+            "[forward]\nremap = { 5432 = 15000, 3000 = 15000 }\n",
+            "server ports 3000 and 5432 both map to local port 15000",
+        );
+        refused(
+            "[forward]\nremap = { \"05432\" = 15432, 5432 = 15432 }\n",
+            "server port 5432 is mapped twice",
+        );
+        refused("[forward]\nremap = [\"5432:15432\"]\n", "remap");
+
+        // The accepting edges: the highest port, and a port mapped to
+        // itself, which changes nothing and is not worth refusing.
+        write(
+            &home.join(PROJECT_CONFIG),
+            "[forward]\nremap = { 65535 = 1, 8080 = 8080 }\n",
+        );
+        let got = load_layers_in(home, None, &BTreeMap::new()).unwrap();
+        assert_eq!(
+            got.forward.remap,
+            BTreeMap::from([(8080, 8080), (65535, 1)])
+        );
+    }
+
+    #[test]
+    fn a_remap_variable_that_is_not_server_colon_local_is_refused_by_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (raw, why) in [
+            ("5432", "`5432` has no `:`"),
+            ("5432=15432", "has no `:`"),
+            ("db:15432", "`db` is not a server port"),
+            ("5432:0", "maps to `0`"),
+            ("5432:1\n3000:1", "both map to local port 1"),
+            ("5432:1\n5432:2", "server port 5432 is mapped twice"),
+        ] {
+            let err = load_layers_in(tmp.path(), None, &env(&[("ULAK_FORWARD_REMAP", raw)]))
+                .expect_err(raw);
+            let said = ui::flatten(&err);
+            assert!(
+                said.contains("ULAK_FORWARD_REMAP is not a port remap"),
+                "{said}"
+            );
+            assert!(said.contains(why), "{raw}: {said}");
+            assert!(said.contains("ULAK_FORWARD_REMAP=5432:15432"), "{said}");
+        }
     }
 
     #[test]

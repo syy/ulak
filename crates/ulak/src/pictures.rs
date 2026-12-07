@@ -321,6 +321,7 @@ fn declare(app: &mut App, now: Instant) {
         service: service.into(),
         open: true,
         service_running: Some(true),
+        remote_port: None,
     };
     let status = Status {
         schema: crate::intent::SCHEMA,

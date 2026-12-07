@@ -182,6 +182,14 @@ pub struct TunnelState {
     /// make an older `ulak status` show no tunnels at all.
     #[serde(default)]
     pub service_running: Option<bool>,
+    /// The server's published port when `[forward] remap` brought it home
+    /// on another local `port`; `None` when the two are one number. Never
+    /// written as `null`, so a stack nobody remapped writes exactly the
+    /// file it always did, and a new `#[serde(default)]` field for the
+    /// reason on `service_running`: SCHEMA stays put, and an older file —
+    /// or an older reader — sees a plain tunnel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_port: Option<u32>,
 }
 
 // ─── paths ──────────────────────────────────────────────────────────
@@ -1287,12 +1295,14 @@ mod tests {
                     service: "web".into(),
                     open: true,
                     service_running: Some(true),
+                    remote_port: None,
                 },
                 TunnelState {
-                    port: 5432,
+                    port: 15432,
                     service: "db".into(),
                     open: false,
                     service_running: Some(false),
+                    remote_port: Some(5432),
                 },
             ],
             last_sync_unix: 99,
@@ -1308,6 +1318,8 @@ mod tests {
         assert!(!back.tunnels[1].open);
         assert_eq!(back.tunnels[0].service_running, Some(true));
         assert_eq!(back.tunnels[1].service_running, Some(false));
+        assert_eq!(back.tunnels[0].remote_port, None);
+        assert_eq!(back.tunnels[1].remote_port, Some(5432));
         assert_eq!(back.pulled_total, 3);
         assert_eq!(back.note.as_deref(), Some("5432 is taken on this machine"));
         assert_eq!(back.conflicts, ["src/a.rs", "src/b.rs"]);
@@ -1346,5 +1358,36 @@ mod tests {
         .unwrap();
         let st: Status = read(&path).expect("an older writer's file must parse");
         assert_eq!(st.tunnels[0].service_running, None);
+        assert_eq!(
+            st.tunnels[0].remote_port, None,
+            "an older writer's tunnel is a plain one"
+        );
+    }
+
+    /// The remap field is written only for a remapped tunnel, so a stack
+    /// nobody remapped writes its status byte for byte as before, at the
+    /// same SCHEMA — the reader refuses a newer one, so bumping it would
+    /// blank an older `ulak status`.
+    #[test]
+    fn only_a_remapped_tunnel_writes_its_server_port() {
+        let plain = TunnelState {
+            port: 8080,
+            service: "web".into(),
+            open: true,
+            service_running: Some(true),
+            remote_port: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&plain).unwrap(),
+            r#"{"port":8080,"service":"web","open":true,"service_running":true}"#
+        );
+        let remapped = TunnelState {
+            port: 15432,
+            remote_port: Some(5432),
+            ..plain
+        };
+        let json = serde_json::to_string(&remapped).unwrap();
+        assert!(json.ends_with(r#","remote_port":5432}"#), "{json}");
+        assert_eq!(SCHEMA, 3, "a new defaulted field never moves SCHEMA");
     }
 }

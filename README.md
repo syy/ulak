@@ -215,8 +215,9 @@ Settings apply in this order; later layers override earlier ones:
 4. Environment variables
 5. CLI flags
 
-Project and checkout files sit next to the Compose file. Lists replace earlier
-lists. Run `ulak config` to inspect the result, or `ulak config --json` for scripts.
+Project and checkout files sit next to the Compose file. Lists and the
+`[forward] remap` table replace earlier ones rather than merging. Run
+`ulak config` to inspect the result, or `ulak config --json` for scripts.
 The first ordinary interactive run creates a fully commented global config.
 The old `.config/ulak.toml` project location is ignored.
 
@@ -292,6 +293,23 @@ services:
 
 With the stack and background service running, this is available at
 `http://localhost:8080`. A busy local port is reported; other ports still open.
+
+To bring a server port home on a different local port, for example when a
+local Postgres already holds 5432, remap it in `ulak.toml`, `ulak.local.toml`
+or the global config:
+
+```toml
+[forward]
+remap = { "5432" = 15432, "3000" = 13000 }
+```
+
+Keys are the server's published ports; values are local ports on
+`127.0.0.1`. Ports must be 1–65535, and two server ports cannot share a local
+port. A later layer replaces the whole map, and `remap = {}` clears it. The
+running service picks up an edit and reopens the tunnels; `ulak status` then
+shows `localhost:15432 → db:5432`. A remap never takes a local port from a
+service that publishes that number itself: that service keeps it, and the
+conflict is reported.
 
 **`"8080:80"` publishes on all server interfaces.** A localhost tunnel does not
 make that server port private, and Docker's port rules can bypass UFW.

@@ -19,7 +19,8 @@ defaults
 
 Later wins, field by field. **Lists replace, they do not merge** — on
 every layer, the environment included. Setting `ULAK_SYNC_INCLUDE` replaces
-the default `.env` entry too.
+the default `.env` entry too. The `[forward] remap` table is replaced whole
+in the same way.
 
 An **empty variable is an unset one**: `ULAK_HOST=""` leaves whatever the
 files decided, so `ULAK_HOST=${MAYBE_UNSET}` in a pipeline degrades
@@ -51,6 +52,7 @@ it because the global layer has been relocated, and
 | `ULAK_SYNC_MAX_DELETE` | `sync.max_delete` | a number, or `unlimited` |
 | `ULAK_SYNC_NO_HISTORY` | `sync.no_history` | `send` or `hold` |
 | `ULAK_FORWARD_AUTO` | `forward.auto` | `true` or `false` |
+| `ULAK_FORWARD_REMAP` | `forward.remap` | `SERVER:LOCAL` port pairs, **one per line**; replaces the files' map |
 | `ULAK_SERVICE_AUTO` | `service.auto` | `true` or `false`; machine-wide, like the file it mirrors |
 
 Booleans take **only** `true` and `false` — the spellings TOML already
@@ -71,6 +73,11 @@ ULAK_SYNC_EXCLUDE=$'*.log\ntmp/'
 ```
 
 A single pattern needs neither: `ULAK_SYNC_EXCLUDE='*.log'`.
+
+`ULAK_FORWARD_REMAP` follows the same rule, one `SERVER:LOCAL` pair per
+line: `ULAK_FORWARD_REMAP=$'5432:15432\n3000:13000'`. Like every variable,
+it reaches the background service only when the service itself was started
+with it; the installed service reads the files, not your shell.
 
 ## Files, identity and the server
 

@@ -30,7 +30,23 @@
 //! Never `-t`, and stdin is null. Measured while `dev` existed: a
 //! backgrounded `ssh -t` puts the shared terminal into raw mode and eats
 //! the Ctrl-C meant for the whole process group.
+//!
+//! **A remap moves only the local end.** `[forward] remap` (validated in
+//! `config.rs`) sends a server's published port home on another local
+//! port, for the port this machine already uses. The tunnel still ends at
+//! the published port on the server; only `Tunnel::local_port` changes,
+//! and `TunnelState::remote_port` carries the server's number to every
+//! report — set only when the two differ, so a stack nobody remapped is
+//! written and shown byte for byte as before. A tunnel set is identified
+//! by its `(local, remote)` pairs, so editing a remap is a different plan
+//! and the service rebuilds the set on its next config reload. A remap
+//! never takes a local port from another service that publishes that
+//! number itself: the un-remapped publish keeps it and the remap is named
+//! as the thing to change. A remap naming a port the stack does not
+//! publish is silent, because the global layer's map legitimately names
+//! ports most projects never publish.
 
+use std::collections::BTreeMap;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
@@ -65,6 +81,7 @@ const MARKER: &str = "SendEnv=ULAK_TUNNEL";
 const PID_FILE: &str = "tunnels.pid";
 
 /// One tunnel: local 127.0.0.1:`local_port` → remote `connect_ip:remote_port`.
+/// The two ports are equal unless `[forward] remap` moved the local end.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tunnel {
     pub local_port: u32,
@@ -84,15 +101,16 @@ pub struct Plan {
 /// The tunnels the model wants, read from the model the footprint was
 /// resolved from — already on this machine, so no second round-trip. The
 /// caller supplies the exact doctor command because a service may report this
-/// while the user's shell is standing in an unrelated checkout.
-pub fn plan(fp: &Footprint, doctor: &str) -> Result<Plan> {
+/// while the user's shell is standing in an unrelated checkout, and the
+/// stack's merged `[forward] remap`.
+pub fn plan(fp: &Footprint, doctor: &str, remap: &BTreeMap<u16, u16>) -> Result<Plan> {
     if fp.model_json.is_empty() {
         return Err(fail!("the compose model is not available yet")
             .now(format!("resolve it: {doctor}"))
             .into_err());
     }
     let model = compose::parse_model(&fp.model_json)?;
-    let (wanted, mut warnings) = tunnels_from_model(&model);
+    let (wanted, mut warnings) = tunnels_from_model(&model, remap);
     warnings.extend(public_exposure(&model));
     Ok(Plan { wanted, warnings })
 }
@@ -185,12 +203,14 @@ impl Tunnels {
                 service: t.service.clone(),
                 open: true,
                 service_running: None,
+                remote_port: t.remapped(),
             })
             .chain(self.blocked.iter().map(|t| TunnelState {
                 port: t.local_port,
                 service: t.service.clone(),
                 open: false,
                 service_running: None,
+                remote_port: t.remapped(),
             }))
             .collect();
         states.sort_by_key(|t| t.port);
@@ -230,17 +250,14 @@ impl Tunnels {
 
     /// The ports this set was built for, so the caller can tell a model
     /// change from a steady state without re-reading the model.
+    ///
+    /// Both ends of each tunnel count: a remap edit keeps the server port
+    /// and moves the local one, and remapping one service onto a number
+    /// another gave up keeps the local set and moves a server port. Either
+    /// is a different set of forwards, and comparing local ports alone
+    /// called it the same one, so the old tunnels stayed up.
     pub fn covers(&self, wanted: &[Tunnel]) -> bool {
-        let mut mine: Vec<u32> = self
-            .open
-            .iter()
-            .chain(&self.blocked)
-            .map(|t| t.local_port)
-            .collect();
-        let mut theirs: Vec<u32> = wanted.iter().map(|t| t.local_port).collect();
-        mine.sort_unstable();
-        theirs.sort_unstable();
-        mine == theirs
+        same_ports(self.open.iter().chain(&self.blocked), wanted)
     }
 
     /// Did the child die on us? With `-S none` there is nothing to hand
@@ -254,6 +271,27 @@ impl Tunnels {
             // caller's business, and it is cheap.
             None => true,
         }
+    }
+}
+
+/// `covers`' comparison, apart from the live set so it can be pinned
+/// without spawning ssh.
+fn same_ports<'a>(mine: impl Iterator<Item = &'a Tunnel>, wanted: &[Tunnel]) -> bool {
+    let mut mine: Vec<(u32, u32)> = mine.map(|t| (t.local_port, t.remote_port)).collect();
+    let mut theirs: Vec<(u32, u32)> = wanted
+        .iter()
+        .map(|t| (t.local_port, t.remote_port))
+        .collect();
+    mine.sort_unstable();
+    theirs.sort_unstable();
+    mine == theirs
+}
+
+impl Tunnel {
+    /// The server's port when a remap moved the local end, for reports
+    /// that must say both numbers; `None` when they are one number.
+    pub fn remapped(&self) -> Option<u32> {
+        (self.local_port != self.remote_port).then_some(self.remote_port)
     }
 }
 
@@ -414,8 +452,9 @@ fn kill(pid: u32) -> bool {
 /// The published-port zoo, from the REMOTE-resolved model:
 /// plain ports, host_ip-bound, ranges ("8080-8090"), udp (skipped —
 /// ssh -L is TCP), unpublished targets (skipped), network_mode: host
-/// (warned — such services never appear in ports).
-pub fn tunnels_from_model(model: &Model) -> (Vec<Tunnel>, Vec<String>) {
+/// (warned — such services never appear in ports). `remap` moves the
+/// local end of a published port (see the header).
+pub fn tunnels_from_model(model: &Model, remap: &BTreeMap<u16, u16>) -> (Vec<Tunnel>, Vec<String>) {
     let mut tunnels = Vec::new();
     let mut warnings = Vec::new();
 
@@ -462,8 +501,12 @@ pub fn tunnels_from_model(model: &Model) -> (Vec<Tunnel>, Vec<String>) {
             // Tunnels end at the server's PUBLISHED port; the container
             // target never matters on this side.
             for port_no in published_ports {
+                let local_port = u16::try_from(port_no)
+                    .ok()
+                    .and_then(|p| remap.get(&p))
+                    .map_or(port_no, |&local| u32::from(local));
                 tunnels.push(Tunnel {
-                    local_port: port_no,
+                    local_port,
                     connect_ip: connect_ip.clone(),
                     remote_port: port_no,
                     service: name.clone(),
@@ -471,20 +514,36 @@ pub fn tunnels_from_model(model: &Model) -> (Vec<Tunnel>, Vec<String>) {
             }
         }
     }
-    // Two publishes can want the same LOCAL port (different host_ips);
-    // only one tunnel can bind it — say so instead of silently picking.
-    tunnels.sort_by_key(|t| t.local_port);
+    // Two publishes can want the same LOCAL port (different host_ips, or
+    // a remap onto a number another service publishes); only one tunnel
+    // can bind it — say so instead of silently picking. Within a port the
+    // un-remapped publish sorts first and keeps it: a remap is this
+    // machine's preference and must not take a port from another service.
+    tunnels.sort_by_key(|t| (t.local_port, t.remapped().is_some()));
     let mut kept: Vec<Tunnel> = Vec::new();
     for t in tunnels {
         match kept.last() {
-            Some(prev) if prev.local_port == t.local_port => warnings.push(format!(
-                "local port {} wanted by both {} and {} — tunneling {} only",
-                t.local_port, prev.service, t.service, prev.service
-            )),
+            Some(prev) if prev.local_port == t.local_port => {
+                warnings.push(collision(prev, &t));
+            }
             _ => kept.push(t),
         }
     }
     (kept, warnings)
+}
+
+/// What to say when `dropped` lost its local port to `kept`.
+fn collision(kept: &Tunnel, dropped: &Tunnel) -> String {
+    match (kept.remapped(), dropped.remapped()) {
+        (None, Some(server)) => format!(
+            "[forward] remap sends server port {server} ({}) to local port {}, which {} already publishes — tunneling {} there and leaving {server} unforwarded; give server port {server} another local port",
+            dropped.service, dropped.local_port, kept.service, kept.service
+        ),
+        _ => format!(
+            "local port {} wanted by both {} and {} — tunneling {} only",
+            dropped.local_port, kept.service, dropped.service, kept.service
+        ),
+    }
 }
 
 /// Tunnelling a port to localhost makes it FEEL private; if compose
@@ -554,7 +613,7 @@ mod tests {
                 "hostnet": {"network_mode": "host"}
             }}"#,
         );
-        let (tunnels, warnings) = tunnels_from_model(&m);
+        let (tunnels, warnings) = tunnels_from_model(&m, &BTreeMap::new());
         let ports: Vec<u32> = tunnels.iter().map(|t| t.local_port).collect();
         assert_eq!(ports, vec![5432, 8080, 8081, 9000, 9001, 9002]);
         // specific-IP binds connect to that IP on the server side
@@ -586,7 +645,7 @@ mod tests {
         // target repo's compose files use network_mode zero times.
         // The warning has to point at the truth, not at a dead command.
         let m = model(r#"{"services": {"vpn": {"network_mode": "host"}}}"#);
-        let (_, warnings) = tunnels_from_model(&m);
+        let (_, warnings) = tunnels_from_model(&m, &BTreeMap::new());
         assert_eq!(warnings.len(), 1);
         assert!(
             !warnings[0].contains("ulak forward"),
@@ -641,7 +700,7 @@ mod tests {
                 "b": {"ports": [{"published": "8080", "host_ip": "198.51.100.7"}]}
             }}"#,
         );
-        let (tunnels, warnings) = tunnels_from_model(&m);
+        let (tunnels, warnings) = tunnels_from_model(&m, &BTreeMap::new());
         assert_eq!(tunnels.len(), 1);
         assert!(
             warnings.iter().any(|w| w.contains("wanted by both")),
@@ -649,11 +708,146 @@ mod tests {
         );
     }
 
+    /// A remap moves the local end and nothing else: the tunnel still
+    /// connects to the server's published port, on the same address, and
+    /// a port of a published range is remapped on its own.
+    #[test]
+    fn a_remap_moves_only_the_local_end_of_the_tunnel() {
+        let m = model(
+            r#"{"services": {
+                "db":    {"ports": [{"target": 5432, "published": "5432", "host_ip": "127.0.0.1"}]},
+                "web":   {"ports": [{"target": 80, "published": "8080", "host_ip": "198.51.100.7"}]},
+                "range": {"ports": [{"target": 9000, "published": "9000-9001"}]}
+            }}"#,
+        );
+        let remap = BTreeMap::from([(5432, 15432), (8080, 18080), (9001, 19001), (6379, 16379)]);
+        let (tunnels, warnings) = tunnels_from_model(&m, &remap);
+        assert!(
+            warnings.is_empty(),
+            "a remap of a port nobody publishes is silent: {warnings:?}"
+        );
+        let pairs: Vec<(u32, u32, &str, &str)> = tunnels
+            .iter()
+            .map(|t| {
+                (
+                    t.local_port,
+                    t.remote_port,
+                    t.service.as_str(),
+                    t.connect_ip.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                (9000, 9000, "range", "127.0.0.1"),
+                (15432, 5432, "db", "127.0.0.1"),
+                (18080, 8080, "web", "198.51.100.7"),
+                (19001, 9001, "range", "127.0.0.1"),
+            ]
+        );
+        assert_eq!(
+            l_spec(&tunnels[1]),
+            "127.0.0.1:15432:127.0.0.1:5432",
+            "ssh binds the remapped port and still reaches the published one"
+        );
+        assert_eq!(tunnels[0].remapped(), None);
+        assert_eq!(tunnels[1].remapped(), Some(5432));
+    }
+
+    /// A remap onto a number another service publishes itself does not
+    /// take that port away from it; the remap is named as the thing to
+    /// change, whichever service sorts first by name.
+    #[test]
+    fn a_remap_onto_another_services_port_leaves_that_service_its_port() {
+        for (db, web) in [("db", "web"), ("zz-db", "api")] {
+            let m = model(&format!(
+                r#"{{"services": {{
+                    "{db}":  {{"ports": [{{"published": "5432", "host_ip": "127.0.0.1"}}]}},
+                    "{web}": {{"ports": [{{"published": "3000", "host_ip": "127.0.0.1"}}]}}
+                }}}}"#
+            ));
+            let (tunnels, warnings) = tunnels_from_model(&m, &BTreeMap::from([(5432, 3000)]));
+            assert_eq!(tunnels.len(), 1, "{tunnels:?}");
+            assert_eq!(
+                (
+                    tunnels[0].local_port,
+                    tunnels[0].remote_port,
+                    tunnels[0].service.as_str()
+                ),
+                (3000, 3000, web)
+            );
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            let w = &warnings[0];
+            assert!(
+                w.contains("[forward] remap sends server port 5432")
+                    && w.contains(&format!("({db})"))
+                    && w.contains(&format!("which {web} already publishes"))
+                    && w.contains("give server port 5432 another local port"),
+                "{w}"
+            );
+        }
+    }
+
+    /// A set is its `(local, remote)` pairs: editing a remap keeps every
+    /// server port and moves a local one, and that must read as a new
+    /// plan or the old tunnels stay up after the edit.
+    #[test]
+    fn a_remap_edit_is_a_different_tunnel_set() {
+        let pair = |local, remote| Tunnel {
+            local_port: local,
+            connect_ip: "127.0.0.1".into(),
+            remote_port: remote,
+            service: "db".into(),
+        };
+        let live = [pair(15432, 5432), tunnel(8080)];
+        assert!(same_ports(live.iter(), &[tunnel(8080), pair(15432, 5432)]));
+        assert!(
+            !same_ports(live.iter(), &[pair(25432, 5432), tunnel(8080)]),
+            "a new local port for the same server port"
+        );
+        assert!(
+            !same_ports(live.iter(), &[tunnel(5432), tunnel(8080)]),
+            "a remap removed"
+        );
+        assert!(
+            !same_ports([tunnel(3000)].iter(), &[pair(3000, 5432)]),
+            "the same local port now carrying another server port"
+        );
+    }
+
+    /// The report carries the server's number only when it differs, so
+    /// a stack nobody remapped writes the same status it always did.
+    #[test]
+    fn a_remapped_port_reports_its_server_port_and_a_plain_one_does_not() {
+        let holder = TcpListener::bind("127.0.0.1:0").expect("hold a port");
+        let busy = holder.local_addr().unwrap().port() as u32;
+        let other = TcpListener::bind("127.0.0.1:0").expect("hold another");
+        let plain = other.local_addr().unwrap().port() as u32;
+        let ssh = Ssh::new("example").unwrap();
+        let remapped = Tunnel {
+            local_port: busy,
+            connect_ip: "127.0.0.1".into(),
+            remote_port: 5432,
+            service: "db".into(),
+        };
+        let t = Tunnels::open(&ssh, "test-remap-report", vec![remapped, tunnel(plain)]).unwrap();
+        let states = t.states();
+        let by_port = |p| states.iter().find(|s| s.port == p).unwrap();
+        assert_eq!(by_port(busy).remote_port, Some(5432));
+        assert_eq!(by_port(plain).remote_port, None);
+        let json = serde_json::to_string(by_port(plain)).unwrap();
+        assert!(
+            !json.contains("remote_port"),
+            "an unremapped tunnel must serialize as before: {json}"
+        );
+    }
+
     #[test]
     fn numeric_published_from_json_number() {
         // compose emits published as a string, but be liberal.
         let m = model(r#"{"services": {"w": {"ports": [{"target": 80, "published": 8088}]}}}"#);
-        let (tunnels, _) = tunnels_from_model(&m);
+        let (tunnels, _) = tunnels_from_model(&m, &BTreeMap::new());
         assert_eq!(tunnels[0].local_port, 8088);
     }
 
@@ -662,7 +856,7 @@ mod tests {
         let m = model(
             r#"{"services": {"w": {"ports": [{"published": "9-1"}, {"published": "1-99999"}]}}}"#,
         );
-        let (tunnels, warnings) = tunnels_from_model(&m);
+        let (tunnels, warnings) = tunnels_from_model(&m, &BTreeMap::new());
         assert!(tunnels.is_empty());
         assert_eq!(warnings.len(), 2);
     }

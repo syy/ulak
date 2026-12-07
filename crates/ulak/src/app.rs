@@ -489,6 +489,9 @@ pub struct Forward {
     /// `TunnelState::service_running`: `Some(false)` when no container
     /// answers behind it.
     pub running: Option<bool>,
+    /// `TunnelState::remote_port`: the server's port when `[forward]
+    /// remap` brought it home on another local `port`.
+    pub remote_port: Option<u32>,
 }
 
 /// What `o` does with a stack's ports, or one service's: `App::port_key`.
@@ -1037,6 +1040,7 @@ impl App {
                 service: t.service.clone(),
                 open: t.open,
                 running: t.service_running,
+                remote_port: t.remote_port,
             })
             .collect();
         forwards.sort_by_key(|f| f.port);
@@ -3448,6 +3452,7 @@ pub(crate) mod tests {
                     service: (*service).into(),
                     open: *open,
                     service_running: Some(true),
+                    remote_port: None,
                 })
                 .collect(),
             ..Status::default()

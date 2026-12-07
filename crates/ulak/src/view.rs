@@ -1422,7 +1422,7 @@ fn preview_lines(app: &App, row: Row, width: usize) -> (String, Vec<Line<'static
                 lines.push(Line::from(l));
                 for t in st.tunnels.iter().filter(|t| !t.open) {
                     lines.push(Line::styled(
-                        format!(" {:<8} {} not tunneled ({}) — something on this machine holds it: lsof -i :{}", "port", t.port, t.service, t.port),
+                        format!(" {:<8} {} not tunneled ({}) — something on this machine holds it: lsof -i :{}", "port", t.port, forward_target(&t.service, t.remote_port), t.port),
                         Style::new().fg(BAD),
                     ));
                 }
@@ -1570,7 +1570,7 @@ fn stack_preview(app: &App, row: Row, width: usize) -> (String, Vec<Line<'static
                 format!(
                     "localhost:{}→{}{}",
                     t.port,
-                    t.service,
+                    forward_target(&t.service, t.remote_port),
                     if t.open { "" } else { " (not tunneled)" }
                 )
             })
@@ -2715,6 +2715,16 @@ fn overlay(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     }
 }
 
+/// Where a forwarded port lands: the service, and the server's port when
+/// `[forward] remap` brought it home on another number. A port nobody
+/// remapped reads exactly as it did before remaps existed.
+fn forward_target(service: &str, remote_port: Option<u32>) -> String {
+    match remote_port {
+        Some(p) => format!("{service}:{p}"),
+        None => service.to_string(),
+    }
+}
+
 /// Every port Ulak forwards for a stack, or one service of it, numbered
 /// for `1`–`9`, each with the reason it would not answer when there is
 /// one: the list `o` opens when there is more than one way to go.
@@ -2737,18 +2747,17 @@ fn ports(f: &mut Frame, area: Rect, app: &App, list: &Ports, hits: &mut Hits) {
         .iter()
         .map(|fw| format!("localhost:{}", fw.port))
         .collect();
-    let port_w = words.iter().map(|w| w.width()).max().unwrap_or(0);
-    let service_w = forwards
+    let targets: Vec<String> = forwards
         .iter()
-        .map(|fw| fw.service.width())
-        .max()
-        .unwrap_or(0)
-        .min(24);
+        .map(|fw| forward_target(&fw.service, fw.remote_port))
+        .collect();
+    let port_w = words.iter().map(|w| w.width()).max().unwrap_or(0);
+    let service_w = targets.iter().map(|t| t.width()).max().unwrap_or(0).min(24);
     let mut lines: Vec<Line> = forwards
         .iter()
-        .zip(&words)
+        .zip(words.iter().zip(&targets))
         .enumerate()
-        .map(|(i, (fw, word))| {
+        .map(|(i, (fw, (word, target)))| {
             let (note, tone) = if !fw.open {
                 (
                     format!(
@@ -2780,7 +2789,7 @@ fn ports(f: &mut Frame, area: Rect, app: &App, list: &Ports, hits: &mut Hits) {
                     },
                 ),
                 Span::raw("  "),
-                Span::raw(fit(&fw.service, service_w)),
+                Span::raw(fit(target, service_w)),
                 Span::raw("  "),
                 Span::styled(note, tone),
             ])
@@ -3495,6 +3504,55 @@ mod tests {
         assert_eq!(
             hints(&a).into_iter().map(|(k, _)| k).collect::<Vec<_>>(),
             ["↑↓", "⏎", "1-9", "y", "esc"]
+        );
+    }
+
+    /// A port `[forward] remap` moved shows the server's number after the
+    /// service, in the ports list and on the stack's preview; the plain
+    /// ports beside it read exactly as before.
+    #[test]
+    fn a_remapped_port_names_the_server_port_it_reaches() {
+        assert_eq!(forward_target("db", Some(5432)), "db:5432");
+        assert_eq!(forward_target("db", None), "db");
+
+        let mut a = app();
+        declare(
+            &mut a,
+            "demo",
+            true,
+            &[
+                (3000, "web", true),
+                (15432, "db", true),
+                (16379, "cache", false),
+            ],
+        );
+        a.local.statuses[0].1.tunnels[1].remote_port = Some(5432);
+        a.local.statuses[0].1.tunnels[2].remote_port = Some(6379);
+        a.on_key(key('o'), Instant::now());
+        let text = render(&a, 100, 24);
+        assert!(text.contains(" 1 localhost:3000   web  "), "{text}");
+        assert!(text.contains(" 2 localhost:15432  db:5432"), "{text}");
+        assert!(
+            text.contains(
+                " 3 localhost:16379  cache:6379  not tunneled: something here holds it (lsof -i :16379)"
+            ),
+            "{text}"
+        );
+
+        let (_, lines) = stack_preview(&a, Row::Here, 100);
+        let preview: Vec<String> = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        let tunnels = preview
+            .iter()
+            .find(|l| l.starts_with(" tunnels "))
+            .unwrap_or_else(|| panic!("{preview:?}"));
+        assert!(
+            tunnels.contains("localhost:3000→web ")
+                && tunnels.contains("localhost:15432→db:5432")
+                && tunnels.contains("localhost:16379→cache:6379 (not tunneled)"),
+            "{tunnels}"
         );
     }
 

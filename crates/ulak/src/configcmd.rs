@@ -374,8 +374,21 @@ fn settings_of(c: &Config) -> Vec<(&'static str, String)> {
         ("sync.max_delete", c.sync.max_delete.to_string()),
         ("sync.no_history", c.sync.no_history.to_string()),
         ("forward.auto", c.forward.auto.to_string()),
+        ("forward.remap", remap(&c.forward.remap)),
         ("service.auto", c.service.auto.to_string()),
     ]
+}
+
+/// `SERVER:LOCAL` pairs in server-port order — the spelling
+/// `ULAK_FORWARD_REMAP` takes, so the value reads back as typed.
+fn remap(map: &BTreeMap<u16, u16>) -> String {
+    if map.is_empty() {
+        return "(none)".to_string();
+    }
+    map.iter()
+        .map(|(server, local)| format!("{server}:{local}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn list(v: &[String]) -> String {
@@ -900,6 +913,39 @@ mod tests {
             "the winning variable is not named: {row:?}"
         );
         assert!(row.contains("false"), "the winning value is wrong: {row:?}");
+    }
+
+    /// The remap row reads back in the spelling `ULAK_FORWARD_REMAP`
+    /// takes, in server-port order, names the layer that set it, and
+    /// says `(none)` when nothing is remapped — in both forms.
+    #[test]
+    fn the_remap_row_reads_back_as_server_colon_local_pairs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let resolved = resolved_in(tmp.path(), &[]);
+        let settings: BTreeMap<&str, String> = settings_of(&resolved.config).into_iter().collect();
+        assert_eq!(settings["forward.remap"].as_str(), "(none)");
+
+        let local = tmp.path().join("ulak.local.toml");
+        write(
+            &local,
+            "[forward]\nremap = { 5432 = 15432, 3000 = 13000 }\n",
+        );
+        let report = Report::build(None, &resolved_in(tmp.path(), &[]), &env(&[]));
+        let lines = rendered(&report);
+        let row = row_for(&lines, "forward.remap");
+        assert!(row.contains("3000:13000, 5432:15432"), "{row:?}");
+        assert!(row.ends_with(&format!("← {}", local.display())), "{row:?}");
+
+        let json = serde_json::to_value(&report).unwrap();
+        let entry = json["settings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["key"] == "forward.remap")
+            .expect("the JSON carries the remap row")
+            .clone();
+        assert_eq!(entry["value"], "3000:13000, 5432:15432");
+        assert_eq!(entry["from"], local.display().to_string());
     }
 
     /// ULAK_CONFIG relocates the global layer rather than adding one,

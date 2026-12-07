@@ -1287,7 +1287,10 @@ impl Dest {
         }
         let Some(fp) = &m.fp else { return false };
         let doctor = crate::management::root_command(&m.project, &["doctor"]);
-        let plan = match forward::plan(fp, &doctor) {
+        // The remap rides on the job's project, so an edited layer reaches
+        // this call through `reload` → `take` like every other setting,
+        // and `covers` below compares both ends of each tunnel.
+        let plan = match forward::plan(fp, &doctor, &m.project.config.forward.remap) {
             Ok(plan) => plan,
             Err(e) => {
                 m.say(&ui::flatten(&e));
@@ -1304,19 +1307,29 @@ impl Dest {
         // blocked set matched and this returned before any probe: the
         // user quit whatever held 5432 and ulak went on reporting it as
         // NOT tunneled until the stack cycled or the service restarted.
+        //
+        // A live set that does NOT cover the plan is a change, not a death
+        // — a published port or a `[forward] remap` edit — and is said as
+        // one, so the log does not report a failure nobody had.
         let mut freed = false;
+        let mut changed = false;
         if let Some(open) = &mut m.tunnels
             && !open.died()
-            && open.covers(&plan.wanted)
         {
-            freed = open.a_blocked_port_came_free();
-            if !freed {
-                return false;
+            if open.covers(&plan.wanted) {
+                freed = open.a_blocked_port_came_free();
+                if !freed {
+                    return false;
+                }
+            } else {
+                changed = true;
             }
         }
         let stopped = m.tunnels.take().is_some_and(|t| t.was_running());
         if freed {
             m.say("a port that was busy is free again — opening the tunnels for it");
+        } else if changed {
+            m.say("the ports to forward changed — reopening the tunnels");
         } else if stopped {
             m.say("the port tunnels stopped — opening them again");
         }
@@ -1330,8 +1343,11 @@ impl Dest {
                     // announced but did not make is the failure class
                     // this product exists to remove.
                     m.say(&format!(
-                        "{} NOT tunneled ({}) — something on this machine already listens there; who: lsof -i :{}",
-                        t.local_port, t.service, t.local_port
+                        "{} NOT tunneled ({}) — something on this machine already listens there; who: lsof -i :{}{}",
+                        t.local_port,
+                        t.service,
+                        t.local_port,
+                        blocked_hint(t)
                     ));
                 }
                 m.tunnels = Some(tunnels);
@@ -1576,6 +1592,27 @@ fn excluded_subtrees(project: &Project, fp: &Footprint) -> Vec<PathBuf> {
         })
         .chain(protected_subtrees(&fp.anchor, &rules.protect))
         .collect()
+}
+
+/// The way out of a busy local port that a plain "who holds it" misses:
+/// another local number, through `[forward] remap` — or, when a remap
+/// already chose this one, a different one.
+fn blocked_hint(t: &forward::Tunnel) -> String {
+    match t.remapped() {
+        Some(server) => format!(
+            "; it is server port {server}'s remapped local port — pick another in [forward] remap"
+        ),
+        // Ten thousand up is the convention people already use for a
+        // second Postgres (15432); past the top it is left for them.
+        None => format!(
+            "; or bring it home elsewhere: [forward] remap = {{ \"{}\" = {} }}",
+            t.remote_port,
+            match t.remote_port + 10_000 {
+                p if p <= 65_535 => p.to_string(),
+                _ => "<a free local port>".to_string(),
+            }
+        ),
+    }
 }
 
 /// The files a stack's configuration would be merged from now: the
@@ -1966,6 +2003,56 @@ mod tests {
     /// The stamp is what tells "open and answered" from "open, nobody
     /// home" — and it must not touch what `states()` decided about the
     /// port being bound at all.
+    /// A busy port's line ends with the way to bring it home elsewhere,
+    /// and a port a remap already chose points back at the remap rather
+    /// than suggesting a second one on top of it.
+    #[test]
+    fn a_busy_port_names_the_remap_that_would_bring_it_home() {
+        let tunnel = |local, remote| forward::Tunnel {
+            local_port: local,
+            connect_ip: "127.0.0.1".into(),
+            remote_port: remote,
+            service: "db".into(),
+        };
+        assert_eq!(
+            blocked_hint(&tunnel(5432, 5432)),
+            "; or bring it home elsewhere: [forward] remap = { \"5432\" = 15432 }"
+        );
+        assert!(
+            blocked_hint(&tunnel(60000, 60000)).contains("\"60000\" = <a free local port>"),
+            "a suggestion past 65535 would be refused by the config it suggests"
+        );
+        let remapped = blocked_hint(&tunnel(15432, 5432));
+        assert!(
+            remapped.contains("server port 5432's remapped local port")
+                && remapped.contains("pick another in [forward] remap"),
+            "{remapped}"
+        );
+    }
+
+    /// The remap is read from the job's own project, so an edited layer
+    /// reaches the plan the same way every other setting does: `reload`
+    /// rebuilds the job, `take` hands it over, and `covers` compares both
+    /// ends of each tunnel. Pinned on the source because the path runs
+    /// through a live ssh worker.
+    #[test]
+    fn the_tunnel_plan_reads_the_remap_from_the_job_it_was_handed() {
+        let mine = include_str!("service.rs");
+        let at = mine.find("    fn tunnel(&mut self").expect("tunnel exists");
+        let body = &mine[at..][..mine[at..].find("\n    }\n").expect("tunnel ends")];
+        assert!(
+            body.contains("forward::plan(fp, &doctor, &m.project.config.forward.remap)"),
+            "the plan must take the remap of the project `take` just installed"
+        );
+        let plan = body.find("forward::plan(").expect("plan");
+        let covers = body.find("open.covers(&plan.wanted)").expect("covers");
+        assert!(plan < covers, "the comparison must see the remapped plan");
+        assert!(
+            body.contains("changed = true") && body.contains("the ports to forward changed"),
+            "a set rebuilt for a new plan is a change, not \"the tunnels stopped\""
+        );
+    }
+
     #[test]
     fn an_open_tunnel_for_a_service_nobody_started_is_stamped_not_dressed_up() {
         let mut tunnels = vec![
@@ -1974,18 +2061,21 @@ mod tests {
                 service: "started".into(),
                 open: true,
                 service_running: None,
+                remote_port: None,
             },
             crate::intent::TunnelState {
                 port: 18083,
                 service: "later".into(),
                 open: true,
                 service_running: None,
+                remote_port: None,
             },
             crate::intent::TunnelState {
                 port: 5432,
                 service: "started".into(),
                 open: false,
                 service_running: None,
+                remote_port: None,
             },
         ];
         let running: BTreeSet<String> = ["started".to_string()].into();

@@ -320,15 +320,28 @@ fn conflict_lines(conflicts: &[String], s: &ui::Style) -> Vec<String> {
 /// here, where the expectation is created, because the `compose ps` a
 /// few lines down shows that service missing and one screen must not
 /// contradict itself. `None` is an older service's report and renders
-/// as it always did.
+/// as it always did. A port `[forward] remap` moved names the server's
+/// port after the service, the one number the local side no longer says.
 fn tunnel_line(t: &crate::intent::TunnelState, s: &ui::Style) -> String {
     let nobody = match t.service_running {
         Some(false) => format!("   {}(no container is running for it){}", s.dim, s.off),
         _ => String::new(),
     };
+    let server = t.remote_port.map(|p| format!(":{p}")).unwrap_or_default();
     format!(
-        "localhost:{} {}→{} {}{nobody}",
+        "localhost:{} {}→{} {}{server}{nobody}",
         t.port, s.dim, s.off, t.service
+    )
+}
+
+/// One port that could not be taken, as `status` warns about it: the
+/// LOCAL number is what `lsof` must be asked about, and a remapped one
+/// also names the server port it was meant to reach.
+fn blocked_line(t: &crate::intent::TunnelState) -> String {
+    let server = t.remote_port.map(|p| format!(":{p}")).unwrap_or_default();
+    format!(
+        "{} NOT tunneled ({}{server}) — who holds it: lsof -i :{}",
+        t.port, t.service, t.port
     )
 }
 
@@ -459,10 +472,7 @@ pub fn status(globals: &[String], stack: Option<&str>) -> Result<ExitCode> {
                 println!("{}", tunnel_line(t, &s));
             }
             for t in st.tunnels.iter().filter(|t| !t.open) {
-                ui::warn(&format!(
-                    "{} NOT tunneled ({}) — who holds it: lsof -i :{}",
-                    t.port, t.service, t.port
-                ));
+                ui::warn(&blocked_line(t));
             }
             if let Some(note) = &st.note {
                 ui::warn(note);
@@ -1086,6 +1096,7 @@ mod tests {
             service: "later".into(),
             open: true,
             service_running: Some(false),
+            remote_port: None,
         };
         let line = tunnel_line(&t, &plain());
         assert!(line.starts_with("localhost:18083"), "{line}");
@@ -1100,6 +1111,40 @@ mod tests {
         assert!(
             !tunnel_line(&t, &plain()).contains("no container"),
             "an older service's report does not know, and must not cry wolf"
+        );
+    }
+
+    /// A remapped port says the server's number after the service; a
+    /// plain one reads exactly as it always did.
+    #[test]
+    fn a_remapped_port_names_the_server_port_and_a_plain_one_is_unchanged() {
+        let mut t = crate::intent::TunnelState {
+            port: 5432,
+            service: "db".into(),
+            open: true,
+            service_running: Some(true),
+            remote_port: None,
+        };
+        assert_eq!(tunnel_line(&t, &plain()), "localhost:5432 → db");
+        t.port = 15432;
+        t.remote_port = Some(5432);
+        assert_eq!(tunnel_line(&t, &plain()), "localhost:15432 → db:5432");
+        t.service_running = Some(false);
+        assert_eq!(
+            tunnel_line(&t, &plain()),
+            "localhost:15432 → db:5432   (no container is running for it)"
+        );
+
+        t.open = false;
+        assert_eq!(
+            blocked_line(&t),
+            "15432 NOT tunneled (db:5432) — who holds it: lsof -i :15432"
+        );
+        t.remote_port = None;
+        t.port = 5432;
+        assert_eq!(
+            blocked_line(&t),
+            "5432 NOT tunneled (db) — who holds it: lsof -i :5432"
         );
     }
 
@@ -1142,6 +1187,7 @@ mod tests {
             service: "svc".into(),
             open,
             service_running,
+            remote_port: None,
         };
         let st = crate::intent::Status {
             connection: "up".into(),
