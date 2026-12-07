@@ -24,14 +24,43 @@
 //!
 //! **A version mismatch is SAID, never acted on.** Restarting the
 //! service in the middle of somebody's `up` is worse than the mismatch.
+//! The user acts on it, when nothing is mid-flight. Every problem
+//! `health` reports still names `ulak service install` — the dashboard's
+//! `I` runs exactly the fix a problem names (`verbs::Install`), and
+//! install restarts too — while `ulak service restart` is the shorter
+//! command for a user who already knows the agent is right.
+//!
+//! **Restart never installs.** `restart` relaunches the agent that is
+//! already on disk and nothing else: with no agent it refuses and names
+//! `ulak service install`, the one command that writes a login item, and
+//! that line stays where the user typed it. It refuses with
+//! `[service] auto = false` too — the agent would start, obey the switch
+//! and exit 0, and "restarted" would be a lie — and when the agent names
+//! a binary that is gone, which only `install` can repoint. A restart
+//! runs the binary the agent NAMES, which after an in-place upgrade is
+//! the new one; when that is not the ulak being typed, it says so rather
+//! than quietly bringing an old build back. It is done only once the new
+//! process has beaten: a hand-run `service run --foreground` holds the
+//! service lock, the relaunched agent steps aside for it, and only the
+//! heartbeat can tell those two endings apart.
+//!
+//! **The log is read, never rotated, by `logs`.** The file belongs to
+//! launchd or systemd while the service runs (see `LOG_CAP`); `--follow`
+//! therefore watches for it being cut short or replaced — `install` and
+//! `restart` rotate it aside — and starts the new file from its top.
 //!
 //! Nothing here is a daemon of ours: `launchctl` and `systemctl` are
 //! ordinary subprocesses with visible argv, recorded like every other
 //! privileged step ulak takes.
 
-use std::io::IsTerminal;
+use std::fs::File;
+use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -126,6 +155,12 @@ fn service_dir() -> Result<PathBuf> {
 
 pub fn log_path() -> Result<PathBuf> {
     Ok(service_dir()?.join("service.log"))
+}
+
+/// `log_path` without creating its directory: reading the log is a
+/// question, and asking must not leave a directory behind.
+fn log_file() -> Result<PathBuf> {
+    Ok(invocation::state_dir_required()?.join("service/service.log"))
 }
 
 fn beat_path() -> Option<PathBuf> {
@@ -329,7 +364,7 @@ pub fn install(start: bool) -> Result<ExitCode> {
 
     let mut started_now = true;
     if start {
-        match load(kind, &path) {
+        match load(kind, &path, "ulak service install") {
             Ok(()) => {
                 ui::ok("the service is running, and it will come back by itself after a reboot")
             }
@@ -363,11 +398,14 @@ pub fn install(start: bool) -> Result<ExitCode> {
     })
 }
 
-/// Hand the unit to the system.
+/// Hand the unit to the system — starting it, or replacing the process
+/// that runs it. `retry` is the command the user typed, which is the one
+/// worth retrying.
 ///
 /// `bootout` first because `bootstrap` refuses a label that is already
-/// loaded, and re-installing must be the way a user restarts the service.
-fn load(kind: Kind, path: &Path) -> Result<()> {
+/// loaded, and both `install` and `restart` must replace a running
+/// service.
+fn load(kind: Kind, path: &Path, retry: &str) -> Result<()> {
     match kind {
         Kind::Launchd => {
             let target = format!("gui/{}", uid());
@@ -397,7 +435,7 @@ fn load(kind: Kind, path: &Path) -> Result<()> {
             if !out.ok {
                 return Err(fail!("launchctl refused the agent: {}", out.say)
                     .now(format!("check the file: plutil -lint {}", path.display()))
-                    .now("then retry: ulak service install")
+                    .now(format!("then retry: {retry}"))
                     .into_err());
             }
         }
@@ -414,7 +452,7 @@ fn load(kind: Kind, path: &Path) -> Result<()> {
                             "check the file: systemd-analyze --user verify {}",
                             path.display()
                         ))
-                        .now("then retry: ulak service install")
+                        .now(format!("then retry: {retry}"))
                         .into_err());
                 }
             }
@@ -447,6 +485,349 @@ fn wait_until_gone(label: &str) -> bool {
             return false;
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+// ─── restart ────────────────────────────────────────────────────────
+
+/// How long a restarted service gets to write its first heartbeat. It
+/// beats before it does anything slow, so this is margin, not a wait.
+const RESTART_GRACE: Duration = Duration::from_secs(10);
+
+/// What `restart` may do, decided from the switch, the agent on disk and
+/// the binary being typed — nothing that needs the system's answer.
+#[derive(Debug, PartialEq)]
+enum Relaunch {
+    /// `[service] auto = false`: the agent would start and exit at once.
+    Off,
+    NotInstalled,
+    /// The agent names a binary that is not there any more.
+    Vanished(PathBuf),
+    /// Relaunch the agent. `elsewhere` is the binary it names when that
+    /// is not the ulak being typed, so the old build it brings back is said.
+    Go {
+        elsewhere: Option<PathBuf>,
+    },
+}
+
+/// Pure for the reason `service_word` is: the reading half goes through
+/// `machine_config()` and the user's login items, and a test must never
+/// reach either — let alone `launchctl`.
+fn relaunch(auto: bool, unit: Option<&str>, kind: Kind, this: Option<&Path>) -> Relaunch {
+    if !auto {
+        return Relaunch::Off;
+    }
+    let Some(text) = unit else {
+        return Relaunch::NotInstalled;
+    };
+    match unit_program(text, kind) {
+        Some(program) if !program.exists() => Relaunch::Vanished(program),
+        Some(program) if this.is_some_and(|this| this != program) => Relaunch::Go {
+            elsewhere: Some(program),
+        },
+        _ => Relaunch::Go { elsewhere: None },
+    }
+}
+
+/// How a relaunch ended, read from the heartbeat once it has had its
+/// chance.
+#[derive(Debug, PartialEq)]
+enum CameBack {
+    /// A process that started after the relaunch is beating.
+    Fresh {
+        pid: u32,
+        version: String,
+    },
+    /// The beat is older than the relaunch and its process lives: a
+    /// service run by hand holds the lock, and the agent stepped aside.
+    HandRun(u32),
+    Silent,
+}
+
+fn came_back(beat: Option<&Beat>, since: u64, pid_is_ours: bool) -> CameBack {
+    match beat {
+        Some(b) if pid_is_ours && b.started_unix >= since => CameBack::Fresh {
+            pid: b.pid,
+            version: b.version.clone(),
+        },
+        Some(b) if pid_is_ours => CameBack::HandRun(b.pid),
+        _ => CameBack::Silent,
+    }
+}
+
+/// Stop the installed service and start it again — after an upgrade,
+/// when it is wedged, or because its log should start over.
+pub fn restart() -> Result<ExitCode> {
+    let kind = kind()?;
+    let path = unit_path(kind)?;
+    let unit = std::fs::read_to_string(&path).ok();
+    let this = std::env::current_exe().and_then(|p| p.canonicalize()).ok();
+    let global = config::global_config_path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "your global config".into());
+    let elsewhere = match relaunch(
+        config::machine_config().service.auto,
+        unit.as_deref(),
+        kind,
+        this.as_deref(),
+    ) {
+        Relaunch::Off => {
+            return Err(fail!(
+                "[service] auto = false, so the installed service would start and exit at once — there is nothing to restart"
+            )
+            .now(format!(
+                "turn it back on: set [service] auto = true in {global}, then: ulak service restart"
+            ))
+            .now("or run it by hand in this terminal: ulak service run --foreground")
+            .into_err());
+        }
+        Relaunch::NotInstalled => {
+            return Err(fail!(
+                "no background service is installed on this machine, so there is nothing to restart"
+            )
+            .now("install and start it: ulak service install")
+            .into_err());
+        }
+        Relaunch::Vanished(gone) => {
+            return Err(fail!(
+                "the installed service runs {}, which is not there any more",
+                gone.display()
+            )
+            .now("point it at this ulak and start it: ulak service install")
+            .into_err());
+        }
+        Relaunch::Go { elsewhere } => elsewhere,
+    };
+    if let Some(program) = &elsewhere {
+        ui::info(&format!(
+            "the service runs {}, not this ulak — restarting that one",
+            program.display()
+        ));
+        ui::dim("to run this ulak instead: ulak service install");
+    }
+
+    let log = log_path()?;
+    rotate_log(&log);
+    let since = crate::intent::now_unix();
+    load(kind, &path, "ulak service restart")?;
+
+    let deadline = std::time::Instant::now() + RESTART_GRACE;
+    let ended = loop {
+        let beat = read_beat();
+        let ours = beat.as_ref().is_some_and(|b| is_ulak(b.pid));
+        let ended = came_back(beat.as_ref(), since, ours);
+        if matches!(ended, CameBack::Fresh { .. }) || std::time::Instant::now() >= deadline {
+            break ended;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    match ended {
+        CameBack::Fresh { pid, version } => {
+            ui::ok(&format!("the service restarted (pid {pid}, v{version})"));
+            ui::dim("what it says: ulak service logs -f");
+            Ok(ExitCode::SUCCESS)
+        }
+        CameBack::HandRun(pid) => {
+            ui::warn(&format!(
+                "a ulak service started by hand (pid {pid}) is still in charge, so the installed one stepped aside — stop it with Ctrl-C in its terminal, then: ulak service restart"
+            ));
+            Ok(ExitCode::FAILURE)
+        }
+        CameBack::Silent => {
+            ui::warn(&format!(
+                "the service was restarted but has not reported within {}s — what it says: ulak service logs",
+                RESTART_GRACE.as_secs()
+            ));
+            Ok(ExitCode::FAILURE)
+        }
+    }
+}
+
+// ─── the log ────────────────────────────────────────────────────────
+
+/// How often `--follow` looks for new lines: well under a person's
+/// patience, and a `stat` plus a zero-byte read when nothing moved.
+const FOLLOW_EVERY: Duration = Duration::from_millis(250);
+
+/// How much of the log is read per step backwards when finding the last
+/// lines, so a log that grew for months costs what its tail costs.
+const TAIL_CHUNK: u64 = 64 * 1024;
+
+/// `ulak service logs`: the last `lines` of the installed service's log
+/// on stdout, then — with `follow` — what it writes next, until Ctrl-C.
+///
+/// The bytes are passed through as the service wrote them, never
+/// decoded: a log line is not this command's to re-encode. A reader that
+/// went away (`| head`) ends the command as successfully as Ctrl-C does.
+pub fn logs(lines: usize, follow: bool) -> Result<ExitCode> {
+    let path = log_file()?;
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let installed = kind().and_then(unit_path).is_ok_and(|unit| unit.exists());
+            return Err(no_log(&path, installed));
+        }
+        Err(e) => return Err(unreadable_log(&path, &e)),
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    if follow {
+        // Ctrl-C and a polite kill end the loop at its next look instead
+        // of killing the process mid-write.
+        for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+            signal_hook::flag::register(signal, Arc::clone(&stop)).map_err(|e| {
+                fail!("cannot watch for Ctrl-C ({e})")
+                    .now("read the log without following it: ulak service logs")
+                    .into_err()
+            })?;
+        }
+        ui::dim(&format!("following {}   (Ctrl-C stops)", path.display()));
+    } else {
+        ui::dim(&path.display().to_string());
+    }
+    let mut out = std::io::stdout().lock();
+    match logs_in(&path, file, lines, follow.then_some(&*stop), &mut out) {
+        Ok(()) => Ok(ExitCode::SUCCESS),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(ExitCode::SUCCESS),
+        Err(e) => Err(unreadable_log(&path, &e)),
+    }
+}
+
+/// Why there is no log, and the step that produces one. Only the
+/// installed agent writes the file — a hand-run service prints to its
+/// own terminal — so the step is starting the agent, never running one
+/// by hand.
+fn no_log(path: &Path, installed: bool) -> anyhow::Error {
+    let failure = fail!(
+        "the background service has not written a log on this machine yet ({} does not exist)",
+        path.display()
+    );
+    if installed {
+        failure
+            .now("the service is installed but has not run since: ulak service restart")
+            .into_err()
+    } else {
+        failure
+            .now(
+                "only the installed service writes it — install and start it: ulak service install",
+            )
+            .into_err()
+    }
+}
+
+fn unreadable_log(path: &Path, e: &std::io::Error) -> anyhow::Error {
+    fail!("cannot read the service log {} ({e})", path.display())
+        .now(format!("check its permissions: ls -l {}", path.display()))
+        .into_err()
+}
+
+/// The command with its terminal and signals taken out: `stop` is `None`
+/// for a plain tail, and the flag a follow polls otherwise.
+fn logs_in(
+    path: &Path,
+    mut file: File,
+    lines: usize,
+    stop: Option<&AtomicBool>,
+    out: &mut impl Write,
+) -> std::io::Result<()> {
+    let (tail, end) = tail_in(&mut file, lines)?;
+    out.write_all(&tail)?;
+    out.flush()?;
+    let Some(stop) = stop else { return Ok(()) };
+    let mut follow = Follow {
+        ino: file.metadata()?.ino(),
+        file,
+        offset: end,
+    };
+    while !stop.load(Ordering::Relaxed) {
+        follow.poll(path, out)?;
+        std::thread::sleep(FOLLOW_EVERY);
+    }
+    Ok(())
+}
+
+/// The last `n` lines of `bytes`. A final newline ends the last line
+/// rather than starting an empty one, the way `tail -n` counts.
+fn last_lines(bytes: &[u8], n: usize) -> &[u8] {
+    if n == 0 {
+        return &[];
+    }
+    let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    let mut seen = 0;
+    for (i, b) in body.iter().enumerate().rev() {
+        if *b == b'\n' {
+            seen += 1;
+            if seen == n {
+                return &bytes[i + 1..];
+            }
+        }
+    }
+    bytes
+}
+
+/// The last `n` lines of the file, read backwards in `TAIL_CHUNK`s, and
+/// the offset they end at — where a follow picks up.
+fn tail_in(file: &mut File, n: usize) -> std::io::Result<(Vec<u8>, u64)> {
+    let end = file.metadata()?.len();
+    let mut buf: Vec<u8> = Vec::new();
+    let mut start = end;
+    // One newline more than lines wanted: the one before the first line.
+    while n > 0 && start > 0 && buf.iter().filter(|b| **b == b'\n').count() <= n {
+        let step = TAIL_CHUNK.min(start);
+        start -= step;
+        // At most TAIL_CHUNK, so the cast cannot truncate.
+        let mut chunk = vec![0; step as usize];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut chunk)?;
+        chunk.extend_from_slice(&buf);
+        buf = chunk;
+    }
+    Ok((last_lines(&buf, n).to_vec(), end))
+}
+
+/// A followed log: the file as opened, which inode that was, and how far
+/// into it has been written out.
+struct Follow {
+    file: File,
+    ino: u64,
+    offset: u64,
+}
+
+impl Follow {
+    /// One look: whatever was appended since the last, written out.
+    ///
+    /// A path that now names another inode was replaced — `install` and
+    /// `restart` rotate the log aside before the new service opens a
+    /// fresh one — so the old file's last lines are drained and the new
+    /// one is read from its top. A file shorter than what was already
+    /// read was truncated, and is read again from its top. A path that
+    /// is briefly missing is between those two steps: the next look sees
+    /// the new file.
+    fn poll(&mut self, path: &Path, out: &mut impl Write) -> std::io::Result<()> {
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.ino() != self.ino => {
+                self.drain(out)?;
+                self.file = File::open(path)?;
+                self.ino = meta.ino();
+                self.offset = 0;
+            }
+            Ok(meta) if meta.len() < self.offset => self.offset = 0,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        self.drain(out)
+    }
+
+    fn drain(&mut self, out: &mut impl Write) -> std::io::Result<()> {
+        self.file.seek(SeekFrom::Start(self.offset))?;
+        let mut buf = Vec::new();
+        self.file.read_to_end(&mut buf)?;
+        if !buf.is_empty() {
+            out.write_all(&buf)?;
+            out.flush()?;
+            self.offset += buf.len() as u64;
+        }
+        Ok(())
     }
 }
 
@@ -1418,6 +1799,259 @@ mod tests {
         // minutes long before three figures.
         assert_eq!(span(90), "1m");
         assert_eq!(span(5400), "1h");
+    }
+
+    /// Restart relaunches what is installed and refuses everything else
+    /// with the command that does fit: nothing for `auto = false`, the
+    /// install for no agent or a vanished binary. Decided on the pure
+    /// half — a test must never reach `launchctl`.
+    #[test]
+    fn restart_relaunches_only_an_installed_agent_with_a_binary_behind_it() {
+        let here = std::env::current_exe().unwrap();
+        let unit = |kind, exe: &Path| unit_text(kind, exe, Path::new("/tmp/service.log"));
+        for kind in [Kind::Launchd, Kind::Systemd] {
+            let mine = unit(kind, &here);
+            assert_eq!(
+                relaunch(false, Some(&mine), kind, Some(&here)),
+                Relaunch::Off,
+                "auto = false wins: the agent would exit at once"
+            );
+            assert_eq!(relaunch(false, None, kind, Some(&here)), Relaunch::Off);
+            assert_eq!(
+                relaunch(true, None, kind, Some(&here)),
+                Relaunch::NotInstalled
+            );
+            assert_eq!(
+                relaunch(true, Some(&mine), kind, Some(&here)),
+                Relaunch::Go { elsewhere: None }
+            );
+            let gone = Path::new("/nonexistent/ulak-was-here/ulak");
+            assert_eq!(
+                relaunch(true, Some(&unit(kind, gone)), kind, Some(&here)),
+                Relaunch::Vanished(gone.to_path_buf())
+            );
+            // Another ulak that exists: relaunched, and named.
+            let other = Path::new("/bin/sh");
+            assert_eq!(
+                relaunch(true, Some(&unit(kind, other)), kind, Some(&here)),
+                Relaunch::Go {
+                    elsewhere: Some(other.to_path_buf())
+                }
+            );
+            // This binary unknown: nothing to compare, nothing to say.
+            assert_eq!(
+                relaunch(true, Some(&unit(kind, other)), kind, None),
+                Relaunch::Go { elsewhere: None }
+            );
+        }
+    }
+
+    /// The heartbeat is what tells a relaunch that took from one a
+    /// hand-run service stepped in front of: only a beat that STARTED
+    /// after the relaunch is the agent's.
+    #[test]
+    fn a_restart_is_done_only_once_a_newer_process_beats() {
+        let mut beat = a_beat(); // started 1000
+        assert_eq!(
+            came_back(Some(&beat), 1000, true),
+            CameBack::Fresh {
+                pid: 4242,
+                version: env!("CARGO_PKG_VERSION").into()
+            }
+        );
+        assert_eq!(came_back(Some(&beat), 1001, true), CameBack::HandRun(4242));
+        assert_eq!(
+            came_back(Some(&beat), 1000, false),
+            CameBack::Silent,
+            "a pid that is not ours is no service at all"
+        );
+        assert_eq!(came_back(None, 1000, true), CameBack::Silent);
+        beat.started_unix = 2000;
+        assert!(matches!(
+            came_back(Some(&beat), 1001, true),
+            CameBack::Fresh { .. }
+        ));
+    }
+
+    /// "Restart never installs" is a promise about what the body does
+    /// NOT call, so it is pinned on the source: no unit is written, and
+    /// a failed relaunch names the command that was typed.
+    #[test]
+    fn restart_writes_no_agent_and_retries_as_itself() {
+        let mine = include_str!("agent.rs");
+        let at = mine.find("pub fn restart()").expect("restart exists");
+        let body = &mine[at..][..mine[at..].find("\n}\n").expect("restart ends")];
+        assert!(!body.contains("write_private"), "restart wrote a file");
+        assert!(!body.contains("install("), "restart installed");
+        assert!(body.contains(r#"load(kind, &path, "ulak service restart")"#));
+        let rotate = body.find("rotate_log(&log)").expect("restart rotates");
+        let load = body.find("load(kind").expect("restart loads");
+        assert!(
+            rotate < load,
+            "the log can only be rotated before the system reopens it"
+        );
+    }
+
+    #[test]
+    fn the_last_lines_are_counted_the_way_tail_counts_them() {
+        let log = b"one\ntwo\nthree\n";
+        assert_eq!(last_lines(log, 2), b"two\nthree\n");
+        assert_eq!(last_lines(log, 3), log);
+        assert_eq!(last_lines(log, 50), log, "fewer lines than asked: all");
+        assert_eq!(last_lines(log, 0), b"", "0 is no backlog at all");
+        assert_eq!(
+            last_lines(b"one\ntwo", 1),
+            b"two",
+            "an unfinished line counts"
+        );
+        assert_eq!(last_lines(b"", 5), b"");
+        assert_eq!(last_lines(b"\n\n", 1), b"\n", "an empty line is a line");
+    }
+
+    fn log_with(lines: usize) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("service.log");
+        let text: String = (0..lines).map(|i| format!("line {i:06}\n")).collect();
+        std::fs::write(&path, text).unwrap();
+        (dir, path)
+    }
+
+    /// A tail longer than one read step backwards is still exact, and the
+    /// offset it hands a follow is the end of what it read.
+    #[test]
+    fn a_tail_across_read_steps_is_exact_and_ends_where_the_file_did() {
+        // 12 bytes a line: 20 000 lines is ~3.7 chunks.
+        let (_dir, path) = log_with(20_000);
+        let mut file = File::open(&path).unwrap();
+        let (tail, end) = tail_in(&mut file, 6_000).unwrap();
+        assert_eq!(end, std::fs::metadata(&path).unwrap().len());
+        let text = String::from_utf8(tail).unwrap();
+        assert_eq!(text.lines().count(), 6_000);
+        assert!(text.starts_with("line 014000\n"), "{}", &text[..24]);
+        assert!(text.ends_with("line 019999\n"));
+
+        let (none, end) = tail_in(&mut file, 0).unwrap();
+        assert!(none.is_empty());
+        assert_eq!(
+            end,
+            20_000 * 12,
+            "with no backlog a follow starts at the end"
+        );
+    }
+
+    /// The bytes are passed through as written, never decoded: a log line
+    /// with invalid UTF-8 must arrive exactly as the service wrote it.
+    #[test]
+    fn a_plain_tail_writes_the_bytes_untouched_and_does_not_follow() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("service.log");
+        std::fs::write(&path, b"a\n\xff\xfe odd\nlast\n").unwrap();
+        let mut out = Vec::new();
+        logs_in(&path, File::open(&path).unwrap(), 2, None, &mut out).unwrap();
+        assert_eq!(out, b"\xff\xfe odd\nlast\n");
+    }
+
+    /// A follow whose stop flag is already up — Ctrl-C before the first
+    /// look — prints the backlog and returns instead of looping.
+    #[test]
+    fn a_follow_that_is_told_to_stop_returns_after_the_backlog() {
+        let (_dir, path) = log_with(3);
+        let stop = AtomicBool::new(true);
+        let mut out = Vec::new();
+        logs_in(&path, File::open(&path).unwrap(), 1, Some(&stop), &mut out).unwrap();
+        assert_eq!(out, b"line 000002\n");
+    }
+
+    fn follow(path: &Path) -> Follow {
+        let file = File::open(path).unwrap();
+        Follow {
+            ino: file.metadata().unwrap().ino(),
+            offset: file.metadata().unwrap().len(),
+            file,
+        }
+    }
+
+    fn append(path: &Path, text: &str) {
+        let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        f.write_all(text.as_bytes()).unwrap();
+    }
+
+    /// One look at a time, so appending, truncating and replacing the
+    /// file are each pinned without a thread or a sleep.
+    #[test]
+    fn a_follow_sees_appends_a_truncation_and_a_replaced_file() {
+        let (dir, path) = log_with(2);
+        let mut f = follow(&path);
+        let mut out = Vec::new();
+
+        f.poll(&path, &mut out).unwrap();
+        assert!(out.is_empty(), "nothing new, nothing printed");
+
+        append(&path, "three\n");
+        f.poll(&path, &mut out).unwrap();
+        assert_eq!(out, b"three\n");
+
+        // Truncated in place, then written again: read from the top.
+        out.clear();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        append(&path, "fresh\n");
+        f.poll(&path, &mut out).unwrap();
+        assert_eq!(out, b"fresh\n");
+
+        // Rotated aside the way `install` and `restart` do it: what the
+        // old file still held is printed, then the new file from its top.
+        out.clear();
+        append(&path, "last words\n");
+        std::fs::rename(&path, dir.path().join("service.log.1")).unwrap();
+        f.poll(&path, &mut out).unwrap();
+        assert_eq!(out, b"last words\n", "missing for a moment is not an error");
+        std::fs::write(&path, "new service\n").unwrap();
+        f.poll(&path, &mut out).unwrap();
+        assert_eq!(out, b"last words\nnew service\n");
+        append(&path, "and more\n");
+        f.poll(&path, &mut out).unwrap();
+        assert_eq!(out, b"last words\nnew service\nand more\n");
+    }
+
+    /// A reader that went away is the end of the command, not an error.
+    #[test]
+    fn a_closed_pipe_surfaces_as_broken_pipe_for_logs_to_end_quietly() {
+        struct Closed;
+        impl Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (_dir, path) = log_with(3);
+        let err = logs_in(&path, File::open(&path).unwrap(), 2, None, &mut Closed).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    /// No log yet says why, and the step depends on whether an agent is
+    /// there to start — never running a service by hand, which prints
+    /// to its own terminal and would leave the file absent.
+    #[test]
+    fn a_missing_log_says_what_writes_it_and_how_to_start_that() {
+        let path = Path::new("/state/service/service.log");
+        let said = ui::flatten(&no_log(path, false));
+        assert!(
+            said.contains("/state/service/service.log does not exist"),
+            "{said}"
+        );
+        assert!(said.contains("ulak service install"), "{said}");
+        let said = ui::flatten(&no_log(path, true));
+        assert!(said.contains("ulak service restart"), "{said}");
+        for installed in [false, true] {
+            let said = ui::flatten(&no_log(path, installed));
+            assert!(!said.contains("--foreground"), "{said}");
+        }
     }
 
     #[test]

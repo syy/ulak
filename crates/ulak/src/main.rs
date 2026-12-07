@@ -166,6 +166,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             ServiceCommand::Run { foreground } => service::run(foreground),
             ServiceCommand::Install { no_start } => agent::install(!no_start),
             ServiceCommand::Uninstall => agent::uninstall(),
+            ServiceCommand::Restart => agent::restart(),
+            ServiceCommand::Logs { lines, follow } => agent::logs(lines, follow),
         },
         Command::Config { json } => configcmd::run(&globals, json),
         Command::Status { stack, .. } => commands::status(&globals, stack.as_deref()),

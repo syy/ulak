@@ -191,7 +191,7 @@ for every key and what it runs on the server.
 | `ulak shim ...` | Let project scripts use the remote Docker daemon. |
 | `ulak clean [stack]` | Remove the selected remote workspace when no stack uses it. |
 | `ulak clean --forget-destination <ssh-host>` | Retire what this checkout declared on a server that no longer exists, without contacting it. |
-| `ulak service ...` | Install, remove, or run the local background service. |
+| `ulak service ...` | Install, restart, remove, run, or read the log of the local background service. |
 | `ulak completions <shell>` | Generate Bash, Zsh, or Fish completions. |
 
 `[stack]` is a Compose project name; see [several stacks in one checkout](https://github.com/syy/ulak/blob/main/docs/stacks.md).
@@ -264,8 +264,15 @@ auto = false
 | Command | Purpose |
 |---|---|
 | `ulak service run --foreground` | Run continuous sync and tunnels manually. |
-| `ulak service install` | Install or refresh the service; run after upgrading. |
+| `ulak service install` | Install or refresh the service; run after moving the binary. |
+| `ulak service restart` | Restart the installed service, e.g. after upgrading in place. |
+| `ulak service logs [-n N] [-f]` | Print the last N lines (default 50) of the service log; `-f` follows it. |
 | `ulak service uninstall` | Stop and remove the installed service. |
+
+`restart` installs nothing: without an installed service, or with
+`auto = false`, it says which command to run instead. It runs the binary the
+installed service names and says so when that is not the `ulak` you typed;
+`ulak service install` points it at the current one.
 
 Keep `auto = false` to prevent a later terminal command from reinstalling it.
 Small changes use a persistent SSH connection; larger transfers use rsync.

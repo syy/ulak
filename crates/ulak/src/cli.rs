@@ -304,10 +304,10 @@ pub enum ServiceCommand {
     /// Install (or refresh) the background service on this machine
     ///
     /// ulak does this by itself the first time you run it in a
-    /// terminal, so you rarely need it. Running it again is also how you
-    /// restart the service — after an upgrade, or once the binary has
-    /// moved. Nothing restarts by itself: that would cut somebody's `up`
-    /// in half.
+    /// terminal, so you rarely need it. Run it again once the binary has
+    /// moved, to point the service at the ulak you are typing; for an
+    /// upgrade in place, `ulak service restart` is enough. Nothing
+    /// restarts by itself: that would cut somebody's `up` in half.
     Install {
         /// Write the agent but do not start it now (it starts at your
         /// next login)
@@ -320,6 +320,31 @@ pub enum ServiceCommand {
     /// To prevent automatic installation on the next terminal command,
     /// also set [service] auto = false in the global configuration.
     Uninstall,
+
+    /// Stop the installed service and start it again
+    ///
+    /// After an upgrade, when it has stopped reporting, or to start its
+    /// log over. It runs the binary its agent names; when that is not
+    /// this ulak, it says so — `ulak service install` points it here.
+    /// Installs nothing: with no service installed, or with
+    /// [service] auto = false, it refuses and says what to run instead.
+    Restart,
+
+    /// Print the installed service's log, or follow it
+    ///
+    /// What the service says while nobody is watching: tunnels it opened,
+    /// ports it could not take, files it brought back, the server it
+    /// could not reach. Only the installed service writes this log; one
+    /// run by hand prints to its own terminal.
+    Logs {
+        /// Print the last N lines first (0: none — with -f, only what
+        /// comes next)
+        #[arg(short = 'n', long = "lines", value_name = "N", default_value_t = 50)]
+        lines: usize,
+        /// Keep printing lines as the service writes them (Ctrl-C stops)
+        #[arg(short = 'f', long)]
+        follow: bool,
+    },
 }
 
 #[cfg(test)]
@@ -525,6 +550,52 @@ mod tests {
             Cli::try_parse_from(["ulak", "init", "--raw"]).is_err(),
             "--raw belongs to the commands whose hints it spells"
         );
+    }
+
+    /// `-f` after `service logs` is FOLLOW, the way it is after
+    /// `docker compose logs` — never the root's compose file — and `-n`
+    /// counts lines, 50 unless asked.
+    #[test]
+    fn service_logs_takes_follow_and_a_line_count_and_restart_takes_nothing() {
+        let cli = parse(&["service", "logs", "-f", "-n", "200"]);
+        assert!(cli.file.is_empty(), "-f after logs is not a compose file");
+        let Command::Service {
+            command: ServiceCommand::Logs { lines, follow },
+        } = cli.command
+        else {
+            panic!("expected service logs");
+        };
+        assert_eq!((lines, follow), (200, true));
+
+        let Command::Service {
+            command: ServiceCommand::Logs { lines, follow },
+        } = parse(&["service", "logs"]).command
+        else {
+            panic!("expected service logs");
+        };
+        assert_eq!((lines, follow), (50, false));
+
+        let Command::Service {
+            command: ServiceCommand::Logs { lines, follow },
+        } = parse(&["service", "logs", "--lines=0", "--follow"]).command
+        else {
+            panic!("expected service logs");
+        };
+        assert_eq!((lines, follow), (0, true));
+
+        for refused in [
+            ["ulak", "service", "logs", "-n", "-3"].as_slice(),
+            &["ulak", "service", "logs", "--lines", "many"],
+            &["ulak", "service", "restart", "--now"],
+        ] {
+            assert!(Cli::try_parse_from(refused).is_err(), "{refused:?}");
+        }
+        assert!(matches!(
+            parse(&["service", "restart"]).command,
+            Command::Service {
+                command: ServiceCommand::Restart
+            }
+        ));
     }
 
     /// `--forget-destination` selects by server, so a stack name beside it
