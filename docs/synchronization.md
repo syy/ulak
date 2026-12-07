@@ -6,8 +6,10 @@ This guide covers conflicts, deletion decisions and transfer limitations.
 ## Selection and transfer
 
 For Compose projects, Ulak synchronizes the paths referenced by the server's
-resolved Compose model, including sibling directories. A build context is
-narrowed by its `.dockerignore`. `[sync] exclude` keeps paths local,
+resolved Compose model, including sibling directories. A build context, and
+each local directory in `build.additional_contexts`, is narrowed by the
+`.dockerignore` at its own root; images, `service:` references and URLs in
+`additional_contexts` are left to the builder. `[sync] exclude` keeps paths local,
 `[sync] include` sends paths an exclude or a `.dockerignore` would drop, and
 `[sync] protect` excludes server-owned data from uploads, downloads and
 deletion. Absolute paths and paths under `~` in Compose belong to the server.

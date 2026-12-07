@@ -21,6 +21,16 @@
 //! common-ancestor layout would let `../../shared/x` escape the
 //! bootstrap root and be silently misread as a server path.
 //!
+//! A build reads more than its context: every local
+//! `build.additional_contexts` directory is a `Why::Build` path too, and
+//! each is narrowed by the `.dockerignore` at its own root. Which values
+//! are directories is compose's answer, not a prefix list here — see
+//! `compose::additional_context_path`. That BuildKit applies a named
+//! local context's root `.dockerignore` is read from its source
+//! (`frontend/dockerui/namedcontext.go`), not measured; a nested context
+//! without one keeps everything its parent's file would drop
+//! (`dockerignore::BuildFilter`).
+//!
 //! Why the pushed set can be that small — the compose files and the
 //! env files, nothing else — is measured: `docker compose config`
 //! exits 0 with a bind-mount source, a build context or a `configs:`
@@ -58,8 +68,9 @@ use crate::ssh::{Ssh, sh_quote};
 use crate::ui::{self, fail};
 use crate::walk;
 
-/// Bumping this invalidates every cached footprint.
-const CACHE_VERSION: u32 = 3;
+/// Bumping this invalidates every cached footprint. 4: build
+/// `additional_contexts` entered the footprint.
+const CACHE_VERSION: u32 = 4;
 /// Each round is one ssh + one small rsync; compose only ever reports
 /// one missing file at a time, so this bounds a pathological chain.
 const MAX_ROUNDS: usize = 6;
@@ -659,7 +670,51 @@ fn build(project: &Project, boot: &Boot, model_json: &str, set: &[PathBuf]) -> R
         });
     }
 
-    for r in compose::local_refs(&model) {
+    model_entries(&model, boot, &mut entries, &mut server_refs);
+
+    entries.sort_by(|a, b| a.local.cmp(&b.local).then(a.why.label().cmp(b.why.label())));
+    entries.dedup_by(|a, b| a.local == b.local && a.why == b.why && a.service == b.service);
+    // Harvested while the entries still say WHY each path is here —
+    // `drop_contained` is about to fold most of them into one.
+    let contexts = model_contexts(&entries, &model, boot);
+    let pinned = pinned_paths(&entries);
+    let entries = drop_contained(entries);
+
+    let anchor = common_ancestor(
+        &entries
+            .iter()
+            .map(|e| {
+                if e.is_dir {
+                    e.local.as_path()
+                } else {
+                    e.local.parent().unwrap_or(&e.local)
+                }
+            })
+            .collect::<Vec<_>>(),
+    );
+    let whole_anchor = entries.iter().any(|e| e.is_dir && e.local == anchor);
+
+    Ok(Footprint {
+        anchor,
+        entries,
+        server_refs,
+        whole_anchor,
+        contexts,
+        pinned,
+        model_json: model_json.to_string(),
+    })
+}
+
+/// Every local reference in the model, back-mapped: the ones compose
+/// resolved under the bootstrap root are entries here, the rest live on
+/// the server.
+fn model_entries(
+    model: &compose::Model,
+    boot: &Boot,
+    entries: &mut Vec<Entry>,
+    server_refs: &mut Vec<ServerRef>,
+) {
+    for r in compose::local_refs(model) {
         match boot.back(&r.source) {
             Some(local) => {
                 let exists = local.exists();
@@ -691,38 +746,6 @@ fn build(project: &Project, boot: &Boot, model_json: &str, set: &[PathBuf]) -> R
             }),
         }
     }
-
-    entries.sort_by(|a, b| a.local.cmp(&b.local).then(a.why.label().cmp(b.why.label())));
-    entries.dedup_by(|a, b| a.local == b.local && a.why == b.why && a.service == b.service);
-    // Harvested while the entries still say WHY each path is here —
-    // `drop_contained` is about to fold most of them into one.
-    let contexts = build_contexts(&entries, &dockerfile_map(&model, boot));
-    let pinned = pinned_paths(&entries);
-    let entries = drop_contained(entries);
-
-    let anchor = common_ancestor(
-        &entries
-            .iter()
-            .map(|e| {
-                if e.is_dir {
-                    e.local.as_path()
-                } else {
-                    e.local.parent().unwrap_or(&e.local)
-                }
-            })
-            .collect::<Vec<_>>(),
-    );
-    let whole_anchor = entries.iter().any(|e| e.is_dir && e.local == anchor);
-
-    Ok(Footprint {
-        anchor,
-        entries,
-        server_refs,
-        whole_anchor,
-        contexts,
-        pinned,
-        model_json: model_json.to_string(),
-    })
 }
 
 /// Context root → the Dockerfile that build reads, on THIS machine.
@@ -766,6 +789,32 @@ fn build_contexts(
         })
         .collect();
     out.sort_by(|a, b| a.root.cmp(&b.root));
+    out.dedup();
+    out
+}
+
+/// The build contexts of a model: each context root with the Dockerfile
+/// its build reads, plus every named context root with none.
+///
+/// The second half matters where one root is both: `api` builds `.` with
+/// an `api/Dockerfile.dockerignore`, and `web` names `.` in
+/// `additional_contexts`. Paired only through `dockerfile_map`, `web`'s
+/// context would be narrowed by `api`'s file; BuildKit reads a named
+/// context's root `.dockerignore` alone, and the looser of the two wins
+/// (`dockerignore::BuildFilter::verdict`).
+fn model_contexts(entries: &[Entry], model: &compose::Model, boot: &Boot) -> Vec<BuildContext> {
+    let mut out = build_contexts(entries, &dockerfile_map(model, boot));
+    out.extend(
+        compose::additional_context_dirs(model)
+            .iter()
+            .filter_map(|dir| boot.back(dir))
+            .filter(|root| root.is_dir())
+            .map(|root| BuildContext {
+                root,
+                dockerfile: None,
+            }),
+    );
+    out.sort_by(|a, b| a.root.cmp(&b.root).then(a.dockerfile.cmp(&b.dockerfile)));
     out.dedup();
     out
 }
@@ -1455,6 +1504,169 @@ mod tests {
                 .all(|e| e.local == Path::new("/repo") && e.why == Why::Build),
             "every entry is now the anchor itself, labelled build: {:?}",
             collapsed.iter().map(|e| &e.local).collect::<Vec<_>>()
+        );
+    }
+
+    /// `additional_contexts` as compose resolves them, through the
+    /// bootstrap back-mapping: a sibling directory and a context that
+    /// CONTAINS the service's own (the monorepo shape, `root: ..`) are
+    /// build paths here, narrowed by their own `.dockerignore`; an image,
+    /// a stage, a service or a URL is neither an entry nor a server path.
+    #[test]
+    fn additional_build_contexts_enter_the_footprint_and_remote_ones_do_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        for dir in ["api", "libs/build-cache", "../shared"] {
+            std::fs::create_dir_all(repo.join(dir)).unwrap();
+        }
+        std::fs::write(repo.join("api/Dockerfile"), "FROM scratch\n").unwrap();
+        std::fs::write(repo.join("libs/.dockerignore"), "build-cache\n").unwrap();
+        std::fs::write(repo.join(".dockerignore"), "libs\nnotes\n").unwrap();
+        let shared = tmp.path().join("shared");
+        let boot = Boot { abs: "/b".into() };
+        let on_boot = |p: &Path| format!("/b{}", p.display());
+        let model = compose::parse_model(
+            &serde_json::json!({"services": {"api": {"build": {
+                "context": on_boot(&repo.join("api")),
+                "dockerfile": "Dockerfile",
+                "additional_contexts": {
+                    "libs": on_boot(&repo.join("libs")),
+                    "shared": on_boot(&shared),
+                    "root": on_boot(&repo),
+                    "server": "/srv/elsewhere",
+                    "img": "docker-image://alpine:3.20",
+                    "stage": "target:base",
+                    "svc": "service:db",
+                    "web": "https://github.com/docker/buildx.git",
+                }
+            }}}})
+            .to_string(),
+        )
+        .unwrap();
+        let (mut entries, mut server_refs) = (Vec::new(), Vec::new());
+        model_entries(&model, &boot, &mut entries, &mut server_refs);
+
+        let mut builds: Vec<PathBuf> = entries
+            .iter()
+            .inspect(|e| assert!(e.why == Why::Build && e.is_dir && e.exists))
+            .map(|e| e.local.clone())
+            .collect();
+        builds.sort();
+        assert_eq!(
+            builds,
+            [
+                repo.clone(),
+                repo.join("api"),
+                repo.join("libs"),
+                shared.clone()
+            ]
+        );
+        assert_eq!(
+            server_refs
+                .iter()
+                .map(|r| r.source.as_str())
+                .collect::<Vec<_>>(),
+            ["/srv/elsewhere"],
+            "only an absolute path compose did not resolve here is the server's"
+        );
+
+        let contexts = model_contexts(&entries, &model, &boot);
+        assert_eq!(
+            contexts
+                .iter()
+                .map(|c| (c.root.clone(), c.dockerfile.clone()))
+                .collect::<Vec<_>>(),
+            [
+                (repo.clone(), None),
+                (repo.join("api"), Some(repo.join("api/Dockerfile"))),
+                (repo.join("libs"), None),
+                (shared.clone(), None),
+            ]
+        );
+        let filter = BuildFilter::new(&contexts, &pinned_paths(&entries));
+        use crate::dockerignore::Verdict;
+        assert_eq!(
+            filter.verdict(&repo.join("libs/util.rs"), false),
+            Verdict::Keep,
+            "the root's file drops libs, but the named context reads it"
+        );
+        assert!(matches!(
+            filter.verdict(&repo.join("libs/build-cache"), true),
+            Verdict::Drop { .. }
+        ));
+        assert!(matches!(
+            filter.verdict(&repo.join("notes"), true),
+            Verdict::Drop { .. }
+        ));
+        assert_eq!(
+            filter.verdict(&repo.join("api/main.rs"), false),
+            Verdict::Keep
+        );
+
+        let collapsed = drop_contained(entries);
+        assert_eq!(
+            collapsed
+                .iter()
+                .map(|e| e.local.clone())
+                .collect::<Vec<_>>(),
+            [repo, shared],
+            "the containing context swallows the ones inside it"
+        );
+    }
+
+    /// One root, two roles: `api` builds the repo with a Dockerfile that
+    /// has its own ignore file, and `web` names the same repo as a context.
+    /// The named context keeps what only `api`'s file drops.
+    #[test]
+    fn a_named_context_is_not_narrowed_by_another_builds_dockerfile_ignore() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("api")).unwrap();
+        std::fs::create_dir_all(repo.join("web")).unwrap();
+        std::fs::write(repo.join("api/Dockerfile"), "FROM scratch\n").unwrap();
+        std::fs::write(repo.join("api/Dockerfile.dockerignore"), "assets\ncache\n").unwrap();
+        std::fs::write(repo.join(".dockerignore"), "cache\n").unwrap();
+        let boot = Boot { abs: "/b".into() };
+        let on_boot = |p: &Path| format!("/b{}", p.display());
+        let model = compose::parse_model(
+            &serde_json::json!({"services": {
+                "api": {"build": {"context": on_boot(&repo), "dockerfile": "api/Dockerfile"}},
+                "web": {"build": {
+                    "context": on_boot(&repo.join("web")),
+                    "additional_contexts": {"repo": on_boot(&repo)}
+                }}
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let (mut entries, mut server_refs) = (Vec::new(), Vec::new());
+        model_entries(&model, &boot, &mut entries, &mut server_refs);
+        let contexts = model_contexts(&entries, &model, &boot);
+        assert_eq!(
+            contexts
+                .iter()
+                .map(|c| (c.root.clone(), c.dockerfile.clone()))
+                .collect::<Vec<_>>(),
+            [
+                (repo.clone(), None),
+                (repo.clone(), Some(repo.join("api/Dockerfile"))),
+                // Compose's own default, filled in when the model omits it.
+                (repo.join("web"), Some(repo.join("web/Dockerfile"))),
+            ]
+        );
+        let filter = BuildFilter::new(&contexts, &pinned_paths(&entries));
+        use crate::dockerignore::Verdict;
+        assert_eq!(
+            filter.verdict(&repo.join("assets"), true),
+            Verdict::Keep,
+            "only api's Dockerfile ignore drops it, and web reads the repo"
+        );
+        assert!(
+            matches!(
+                filter.verdict(&repo.join("cache"), true),
+                Verdict::Drop { .. }
+            ),
+            "both builds drop it"
         );
     }
 

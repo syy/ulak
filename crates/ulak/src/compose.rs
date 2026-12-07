@@ -145,6 +145,64 @@ pub struct Build {
     /// not, so the caller has to be ready for either.
     #[serde(default)]
     pub dockerfile: Option<String>,
+    /// Named contexts, `name → value`. The value is a local directory
+    /// only when compose resolved it to one (`additional_context_path`).
+    #[serde(default, deserialize_with = "mapping")]
+    pub additional_contexts: BTreeMap<String, String>,
+}
+
+/// A Compose mapping in either spelling. `config --format json` prints an
+/// object — measured on Compose v5.5.0, the YAML list form
+/// `- name=./libs` comes back as `{"name": "/abs/libs"}` — but a model
+/// that cannot be read stops every command, so a list of `name=value`
+/// strings is accepted too rather than failing on a resolver that
+/// prints the input's shape.
+fn mapping<'de, D>(de: D) -> Result<BTreeMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match serde_json::Value::deserialize(de)? {
+        serde_json::Value::Object(o) => o
+            .into_iter()
+            .filter_map(|(k, v)| match v {
+                serde_json::Value::String(s) => Some((k, s)),
+                _ => None,
+            })
+            .collect(),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .filter_map(|item| item.split_once('='))
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        _ => BTreeMap::new(),
+    })
+}
+
+/// The directory an `additional_contexts` value names on disk, or None
+/// when the builder resolves it somewhere else.
+///
+/// Compose already made that decision, and this reads its answer rather
+/// than repeating a prefix list: every value it treats as a path comes
+/// back ABSOLUTE, and every other one comes back as typed. Measured on
+/// Compose v5.5.0 with `docker compose config --format json` over
+/// `additional_contexts: {libs: ../ac/libs, sib: ./libs, abs: /etc,
+/// img: docker-image://alpine:3.20, svc: service:b,
+/// url: https://github.com/docker/buildx.git,
+/// gitssh: git@github.com:docker/buildx.git, gh: github.com/docker/buildx,
+/// oci: oci-layout://./layout:v1@sha256:abc, tgt: target:base}`: the
+/// first three came back absolute, the next six untouched. `--build-context`
+/// (`buildflags::resolved_elsewhere`) reads raw argv and cannot lean on
+/// that, which is why the two rules are not one function.
+///
+/// Two consequences worth knowing. `target:base` is Bake's spelling and
+/// not Compose's: compose resolved it to `<project>/target:base`, a path
+/// that is then simply missing, exactly as compose will hand it to the
+/// build. And an `oci-layout://` directory stays relative to wherever
+/// compose runs, which no back-mapping can place, so it is left to the
+/// server like any other URL.
+pub fn additional_context_path(value: &str) -> Option<&str> {
+    value.starts_with('/').then_some(value)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -578,15 +636,22 @@ pub fn local_refs(model: &Model) -> Vec<LocalRef> {
                 });
             }
         }
-        if let Some(build) = &service.build
-            && let Some(ctx) = &build.context
-        {
-            refs.push(LocalRef {
-                service: name.clone(),
-                kind: RefKind::Build,
-                source: ctx.clone(),
-                writable: false,
-            });
+        if let Some(build) = &service.build {
+            // A named context is read by the same build as the main one,
+            // so it travels for the same reason and is narrowed the same
+            // way: by the `.dockerignore` at its own root.
+            let named = build
+                .additional_contexts
+                .values()
+                .filter_map(|v| additional_context_path(v));
+            for source in build.context.as_deref().into_iter().chain(named) {
+                refs.push(LocalRef {
+                    service: name.clone(),
+                    kind: RefKind::Build,
+                    source: source.to_string(),
+                    writable: false,
+                });
+            }
         }
     }
     for (name, cfg) in &model.configs {
@@ -610,6 +675,26 @@ pub fn local_refs(model: &Model) -> Vec<LocalRef> {
         }
     }
     refs
+}
+
+/// Every local `additional_contexts` directory, as the model spells it.
+///
+/// `local_refs` already reports them as builds; this list exists because
+/// a named context is narrowed by the `.dockerignore` at its own root and
+/// never by a `<dockerfile>.dockerignore`, even when another build uses
+/// the same root as its main context with such a file.
+pub fn additional_context_dirs(model: &Model) -> Vec<String> {
+    let mut out: Vec<String> = model
+        .services
+        .values()
+        .filter_map(|s| s.build.as_ref())
+        .flat_map(|b| b.additional_contexts.values())
+        .filter_map(|v| additional_context_path(v))
+        .map(str::to_string)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Every build's context together with the Dockerfile it reads.
@@ -660,6 +745,80 @@ mod tests {
                 ("/m/app".to_string(), "Dockerfile".to_string()),
             ]
         );
+    }
+
+    /// The values compose resolved to directories travel as builds; the
+    /// ones it passed through as typed are the builder's to fetch.
+    #[test]
+    fn additional_contexts_travel_only_when_compose_resolved_them_to_a_path() {
+        let m = parse_model(
+            r#"{"services": {
+                 "api": {"build": {
+                   "context": "/w/repo/api",
+                   "additional_contexts": {
+                     "libs": "/w/repo/libs",
+                     "shared": "/w/shared",
+                     "root": "/w/repo",
+                     "img": "docker-image://alpine:3.20",
+                     "stage": "target:base",
+                     "svc": "service:db",
+                     "web": "https://github.com/docker/buildx.git",
+                     "plain": "http://example.test/ctx.tar",
+                     "git": "git://example.test/repo.git",
+                     "ssh": "ssh://git@example.test/repo.git",
+                     "gitssh": "git@github.com:docker/buildx.git",
+                     "gh": "github.com/docker/buildx",
+                     "layout": "oci-layout://./layout:v1@sha256:abc"
+                   }
+                 }},
+                 "worker": {"build": {
+                   "context": "/w/repo/worker",
+                   "additional_contexts": ["dep=/w/repo/dep", "img=docker-image://busybox"]
+                 }}
+               }}"#,
+        )
+        .unwrap();
+        let mut builds: Vec<(String, String)> = local_refs(&m)
+            .into_iter()
+            .inspect(|r| {
+                assert_eq!(r.kind, RefKind::Build);
+                assert!(!r.writable, "a build only reads its contexts");
+            })
+            .map(|r| (r.service, r.source))
+            .collect();
+        builds.sort();
+        assert_eq!(
+            builds,
+            [
+                ("api", "/w/repo"),
+                ("api", "/w/repo/api"),
+                ("api", "/w/repo/libs"),
+                ("api", "/w/shared"),
+                ("worker", "/w/repo/dep"),
+                ("worker", "/w/repo/worker"),
+            ]
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+        );
+        for remote in [
+            "docker-image://alpine:3.20",
+            "target:base",
+            "service:db",
+            "https://github.com/docker/buildx.git",
+            "git@github.com:docker/buildx.git",
+            "github.com/docker/buildx",
+            "oci-layout://./layout:v1@sha256:abc",
+            "ssh://git@example.test/repo.git",
+        ] {
+            assert_eq!(additional_context_path(remote), None, "{remote}");
+        }
+        assert_eq!(additional_context_path("/w/libs"), Some("/w/libs"));
+        // A model without the key, or with one this does not understand,
+        // still reads.
+        let m = parse_model(
+            r#"{"services": {"a": {"build": {"context": "/w/a", "additional_contexts": 7}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(local_refs(&m).len(), 1);
     }
 
     #[test]
