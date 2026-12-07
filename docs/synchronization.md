@@ -27,8 +27,11 @@ about the conflict and skips the file until the copies match.
 
 To resolve a conflict:
 
-1. Find the warning in `ulak sync` output or in `service/service.log` under
-   Ulak's state directory (`$XDG_STATE_HOME/ulak`, by default `~/.local/state/ulak`).
+1. Find the file in `ulak sync` output. For conflicts the background service
+   holds, `ulak status` lists the files, the dashboard's stack preview shows
+   them, and `ulak docker compose` commands repeat the service's note. The
+   full warning is in `service/service.log` under Ulak's state directory
+   (`$XDG_STATE_HOME/ulak`, by default `~/.local/state/ulak`).
 2. Find the server copy at the path named in the warning, inside the remote
    workspace shown by `ulak status`.
 3. Make both copies contain the result you want, then run `ulak sync`.

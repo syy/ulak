@@ -1279,6 +1279,24 @@ fn preview(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
+/// The files the service holds as sync conflicts, as many as fit and the
+/// rest counted. The note names a few in a sentence; this is the list a
+/// user goes looking for. No line at all when nothing is held.
+fn conflicts_line(conflicts: &[String], width: usize) -> Option<Line<'static>> {
+    if conflicts.is_empty() {
+        return None;
+    }
+    let (shown, rest) = words_fitting(conflicts, "  ", width.saturating_sub(10));
+    let mut l = vec![
+        Span::styled(format!(" {:<8} ", "conflict"), Style::new().fg(BAD)),
+        Span::raw(shown),
+    ];
+    if rest > 0 {
+        l.push(Span::styled(format!("  +{rest}"), dim()));
+    }
+    Some(Line::from(l))
+}
+
 fn field(name: &str, value: impl Into<Span<'static>>) -> Vec<Span<'static>> {
     vec![Span::styled(format!(" {name:<8} "), dim()), value.into()]
 }
@@ -1414,6 +1432,7 @@ fn preview_lines(app: &App, row: Row, width: usize) -> (String, Vec<Line<'static
                         Style::new().fg(BUSY),
                     ));
                 }
+                lines.extend(conflicts_line(&st.conflicts, width));
             }
             if group.driver.is_none() && !group.key.is_empty() {
                 lines.push(Line::styled(
@@ -1570,6 +1589,7 @@ fn stack_preview(app: &App, row: Row, width: usize) -> (String, Vec<Line<'static
                 Style::new().fg(BUSY),
             ));
         }
+        lines.extend(conflicts_line(&st.conflicts, width));
     }
     if dest != app.dest {
         lines.push(Line::styled(
@@ -3510,6 +3530,36 @@ mod tests {
             hints(&a).contains(&("o".to_string(), "ports".to_string())),
             "{:?}",
             hints(&a)
+        );
+    }
+
+    /// A conflict the service holds is on the stack's preview, by name,
+    /// and a stack with none reads exactly as it did.
+    #[test]
+    fn a_stacks_preview_names_the_files_held_as_conflicts() {
+        let mut a = app();
+        declare(&mut a, "demo", true, &[(8080, "web", true)]);
+        a.on_key(key('5'), Instant::now());
+        let quiet = render(&a, 120, 24);
+        assert!(!quiet.contains("conflict"), "{quiet}");
+
+        a.local.statuses[0].1.conflicts = (0..6).map(|i| format!("src/file{i}.rs")).collect();
+        let (_, lines) = stack_preview(&a, Row::Here, 60);
+        let text: Vec<String> = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        let line = text
+            .iter()
+            .find(|l| l.starts_with(" conflict "))
+            .unwrap_or_else(|| panic!("{text:?}"));
+        assert!(line.contains("src/file0.rs"), "{line}");
+        assert!(line.contains("  +"), "what does not fit is counted: {line}");
+        assert!(line.width() <= 60, "{line}");
+        let shown = render(&a, 120, 24);
+        assert!(
+            shown.contains(" conflict src/file0.rs  src/file1.rs"),
+            "{shown}"
         );
     }
 

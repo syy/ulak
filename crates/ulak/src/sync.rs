@@ -145,6 +145,13 @@
 //! writes no extra state, and a claim with no agreed content stays the
 //! ledger's word rather than turning into a send that never landed.
 //!
+//! A held conflict is a successful reconcile, so it is reported as data,
+//! not only as a warning: `SyncReport::conflicts` names every leaf the
+//! push held with neither copy chosen (`conflicts_among`) or held for a
+//! refusal. A warm session keeps the last full survey's list, adds what a
+//! watcher notice finds diverged and drops what a guarded send or an
+//! equal notice settles (`settle_conflicts`); only those prove it.
+//!
 //! A claimed row deleted here whose server copy changed since the last
 //! agreed content (`moved_on_the_server`) is not deleted and does not stop
 //! the sync: the server's edit wins. A server copy ulak itself sent
@@ -242,6 +249,13 @@ pub struct SyncReport {
     /// has — recorded so status and doctor can say so instead of letting
     /// it drift quietly.
     pub pending_deletions: usize,
+    /// Files held because both ends moved since the content they last
+    /// agreed on (or have none on record under `no_history = "hold"`),
+    /// or because the server moved under a send: both copies kept and
+    /// neither chosen. Sorted and deduplicated. A held file is still a
+    /// successful reconcile, so without this the service reported
+    /// nothing and the conflict lived only in its log.
+    pub conflicts: Vec<String>,
 }
 
 /// A successfully reconciled selection, held only by the service that
@@ -253,6 +267,9 @@ pub struct Session {
     observed: std::collections::BTreeMap<PathBuf, crate::selection::Stamp>,
     ledger: Option<crate::selection::Stamp>,
     pending_deletions: usize,
+    /// The last full survey's conflicts, kept current by the warm turns
+    /// that see a path settle or diverge (`settle_conflicts`).
+    conflicts: std::collections::BTreeSet<String>,
     children: std::collections::BTreeMap<PathBuf, std::collections::BTreeSet<std::ffi::OsString>>,
     owned: std::collections::BTreeSet<PathBuf>,
     stream: Option<crate::stream::Client>,
@@ -308,6 +325,21 @@ impl Session {
 fn ledger_stamp(state: &crate::config::WorkspaceStateKey) -> Option<crate::selection::Stamp> {
     crate::intent::workspace_state_dir_path(state)
         .and_then(|p| crate::selection::Stamp::read(&p.join("ledger")))
+}
+
+/// A warm turn sent these paths past the content guard, which proves the
+/// server still held the last agreed copy: none of them is a conflict
+/// any longer. Only a full survey or a watcher notice adds one.
+fn settle_conflicts<'a>(
+    session: &mut Session,
+    anchor: &std::path::Path,
+    sent: impl IntoIterator<Item = &'a PathBuf>,
+) {
+    for path in sent {
+        if let Some(name) = crate::invocation::anchor_rel(anchor, path) {
+            session.conflicts.remove(&name);
+        }
+    }
 }
 
 /// Accelerate known leaves and bounded structural batches. Capturing BEFORE the transfer is
@@ -395,6 +427,9 @@ pub fn reconcile_changes(
         });
         match result {
             Ok(events) => {
+                // Sent under the guard of the last agreed content, so none
+                // of these is held any longer.
+                settle_conflicts(session, &fp.anchor, changed.keys());
                 session.observed.extend(changed);
                 let mut report = render_events(&events, opts.quiet);
                 report.pending_deletions = session.pending_deletions;
@@ -402,6 +437,7 @@ pub fn reconcile_changes(
                 // At most one bounded reverse batch follows each local batch.
                 let reverse = pull_changes(project, fp, ssh, opts, session)?;
                 report.pulled += reverse.pulled;
+                report.conflicts = reverse.conflicts;
                 return Ok(report);
             }
             Err(e) => {
@@ -490,6 +526,7 @@ pub fn reconcile_changes(
         observed,
         ledger: ledger_stamp(&state),
         pending_deletions: report.pending_deletions,
+        conflicts: report.conflicts.iter().cloned().collect(),
         children,
         owned,
         stream: channel,
@@ -719,7 +756,15 @@ fn reconcile_structure(
     session.common = Some(common);
     session.pending_deletions = report.pending_deletions;
     crate::invocation::record_pending_deletions(&state, report.pending_deletions);
-    report.pulled += pull_changes(project, fp, ssh, opts, session)?.pulled;
+    let sent: Vec<PathBuf> = selected
+        .iter()
+        .filter_map(|raw| std::str::from_utf8(raw).ok())
+        .map(|name| fp.anchor.join(name))
+        .collect();
+    settle_conflicts(session, &fp.anchor, sent.iter());
+    let reverse = pull_changes(project, fp, ssh, opts, session)?;
+    report.pulled += reverse.pulled;
+    report.conflicts = reverse.conflicts;
     Ok(Some(report))
 }
 
@@ -775,6 +820,9 @@ fn pull_changes(
         }
         if session.observed.contains_key(&path) {
             if notice.matches(&path).is_some() {
+                // Both ends now hold the same bytes: whatever conflict
+                // the path was in, someone made the copies agree.
+                session.conflicts.remove(&notice.path);
                 continue;
             }
             let local = crate::baseline::fingerprint(&path)?;
@@ -785,8 +833,10 @@ fn pull_changes(
                     "sync conflict: {} — both copies are preserved",
                     notice.path
                 ));
+                session.conflicts.insert(notice.path.clone());
                 continue;
             }
+            session.conflicts.remove(&notice.path);
             existing.push(notice.path.as_bytes().to_vec());
             acknowledge.push(notice);
         } else if !session.owned.contains(&path) && current.is_none() {
@@ -801,6 +851,7 @@ fn pull_changes(
     }
     let mut report = SyncReport {
         pending_deletions: session.pending_deletions,
+        conflicts: session.conflicts.iter().cloned().collect(),
         ..SyncReport::default()
     };
     if existing.is_empty() && invented.is_empty() {
@@ -1475,6 +1526,8 @@ struct Survey {
     returning_when_listed: std::collections::BTreeSet<String>,
     common: crate::baseline::State,
     cache: crate::hashcache::Cache,
+    /// The leaves this survey's push held as conflicts.
+    conflicts: std::collections::BTreeSet<String>,
 }
 
 /// Above this many exact names, one traversing rsync is cheaper than the
@@ -1539,6 +1592,7 @@ impl Survey {
             returning_when_listed,
             common,
             cache,
+            conflicts: std::collections::BTreeSet::new(),
         })
     }
 
@@ -1655,6 +1709,31 @@ fn pull_selection(
         }
     }
     (held, selected)
+}
+
+/// The held leaves that are conflicts: neither end may take the other's
+/// copy. A leaf the push holds because the server is ahead is not one —
+/// the pull brings it home — and neither is a save caught mid-read.
+fn conflicts_among(
+    held: &[String],
+    base: &crate::baseline::Contents,
+    local: &crate::baseline::Contents,
+    remote: &crate::baseline::Contents,
+) -> Vec<String> {
+    let mut out: Vec<String> = held
+        .iter()
+        .filter(|p| {
+            !crate::baseline::may_pull(
+                base.get(*p).and_then(Option::as_ref),
+                local.get(*p).and_then(Option::as_ref),
+                remote.get(*p).and_then(Option::as_ref),
+            )
+        })
+        .cloned()
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 pub fn run_sync(
@@ -1852,6 +1931,7 @@ fn push(
         &rsync_bin, project, fp, ssh, survey, &state, deadline, channel,
     )?;
     let mut report = render_events(&events, opts.quiet);
+    report.conflicts = survey.conflicts.iter().cloned().collect();
     // Judged BEFORE the budget counts the rows: the judgements only read
     // the server and retire claims, so they are safe even when the
     // deletions then wait over budget, and a row the sync keeps must not
@@ -2224,16 +2304,11 @@ fn push_and_claim(
         &survey.local,
         &survey.remote,
     );
-    for p in &held {
-        if !crate::baseline::may_pull(
-            survey.common.get(p),
-            survey.local.get(p).and_then(Option::as_ref),
-            survey.remote.get(p).and_then(Option::as_ref),
-        ) {
-            ui::warn(&format!(
-                "sync conflict: {p} — both copies are preserved; make their contents agree to resume syncing this file"
-            ));
-        }
+    for p in conflicts_among(&held, &survey.common.entries, &survey.local, &survey.remote) {
+        ui::warn(&format!(
+            "sync conflict: {p} — both copies are preserved; make their contents agree to resume syncing this file"
+        ));
+        survey.conflicts.insert(p);
     }
     survey
         .common
@@ -2346,6 +2421,7 @@ fn push_and_claim(
                                 "sync conflict: {p} — the server's copy of it {reason} since the survey; both copies are preserved and the next sync decides again"
                             ));
                             held.push(p.clone());
+                            survey.conflicts.insert(p.clone());
                         }
                         for_rsync = rest;
                     }
@@ -3503,7 +3579,8 @@ pub fn push_no_delete(project: &Project, fp: &Footprint, ssh: &Ssh) -> Result<(S
     )?;
     survey.finish()?;
     let pending = !doomed_files(project, &state, &fp.anchor, &survey.plan.kept).is_empty();
-    let report = render_events(&events, true);
+    let mut report = render_events(&events, true);
+    report.conflicts = survey.conflicts.iter().cloned().collect();
     Ok((report, pending))
 }
 
@@ -5997,8 +6074,18 @@ mod tests {
         assert_eq!(selected, ["edited", "new", "restore", "unknown"]);
         assert_eq!(held, ["conflict", "generated"]);
 
-        let (held, selected) = pull_selection(&base, &local, &remote);
+        let (_, selected) = pull_selection(&base, &local, &remote);
         assert_eq!(selected, ["generated"]);
+        // Of the push's holds, only the ones the pull may not take either
+        // are conflicts: server output on an unedited copy comes home.
+        let (held, _) = push_selection(crate::config::NoHistory::Hold, &base, &local, &remote);
+        assert_eq!(
+            conflicts_among(&held, &base, &local, &remote),
+            ["conflict", "unknown"]
+        );
+        let (held, _) = push_selection(crate::config::NoHistory::Send, &base, &local, &remote);
+        assert_eq!(conflicts_among(&held, &base, &local, &remote), ["conflict"]);
+        let (held, _) = pull_selection(&base, &local, &remote);
         assert_eq!(held, ["conflict", "edited", "new", "unknown", "vanished"]);
 
         // Directories: named only when absent or re-moded on the server.
@@ -6693,6 +6780,7 @@ mod tests {
             returning_when_listed: Default::default(),
             common: crate::baseline::State::load(&state, local.path()).unwrap(),
             cache,
+            conflicts: Default::default(),
         };
         let rp = remote.path().join("new.rs");
         std::fs::write(&rp, b"server's own work").unwrap();
@@ -6746,6 +6834,7 @@ mod tests {
             returning_when_listed: Default::default(),
             common: crate::baseline::State::load(&state, &project.anchor).unwrap(),
             cache,
+            conflicts: Default::default(),
         }
     }
 
@@ -6854,6 +6943,138 @@ mod tests {
                 .get("new.rs"),
             sent.as_ref(),
             "the record names what the server holds"
+        );
+    }
+
+    /// A file held as a conflict is a fact of the report, not only a line
+    /// in the log: the service has no terminal, and a successful reconcile
+    /// that held a file used to leave `ulak status` saying nothing. Both
+    /// copies stay exactly as they were.
+    #[test]
+    fn a_conflict_the_push_holds_is_reported_and_both_copies_are_kept() {
+        let local = tempfile::tempdir().unwrap();
+        let remote = tempfile::tempdir().unwrap();
+        let (mut project, mut ssh) = helper_project(local.path());
+        project.config.sync.no_history = crate::config::NoHistory::Hold;
+        ssh.offline();
+        let _lock = crate::lockfile::WorkspaceLock::acquire(project.workspace_id()).unwrap();
+        let state = project.state_key(&ssh.dest);
+        let lp = local.path().join("new.rs");
+        let rp = remote.path().join("new.rs");
+        std::fs::write(&lp, b"mine").unwrap();
+        std::fs::write(&rp, b"the server's").unwrap();
+        let theirs = crate::baseline::fingerprint(&rp).unwrap();
+        let mut survey = one_file_survey(&project, &ssh, theirs);
+        push_and_claim(
+            &PathBuf::from("rsync-not-invoked"),
+            &project,
+            &inventory_footprint(local.path()),
+            &ssh,
+            &mut survey,
+            &state,
+            &crate::proc::Budget::new(crate::proc::RECONCILE),
+            &mut Some(crate::stream::local_helper(remote.path())),
+        )
+        .expect("a held file is not a failed push");
+        assert_eq!(
+            survey.conflicts.iter().collect::<Vec<_>>(),
+            ["new.rs"],
+            "no shared history under hold: neither copy is chosen"
+        );
+        assert_eq!(std::fs::read(&lp).unwrap(), b"mine");
+        assert_eq!(std::fs::read(&rp).unwrap(), b"the server's");
+    }
+
+    /// The server moving between the survey and the send is a conflict
+    /// too: the helper refuses, nothing lands, and the report names it.
+    #[test]
+    fn a_send_the_server_moved_under_is_reported_as_a_conflict() {
+        let local = tempfile::tempdir().unwrap();
+        let remote = tempfile::tempdir().unwrap();
+        let (project, mut ssh) = helper_project(local.path());
+        ssh.offline();
+        let _lock = crate::lockfile::WorkspaceLock::acquire(project.workspace_id()).unwrap();
+        let state = project.state_key(&ssh.dest);
+        let lp = local.path().join("new.rs");
+        let rp = remote.path().join("new.rs");
+        std::fs::write(&rp, b"agreed").unwrap();
+        let agreed = crate::baseline::fingerprint(&rp).unwrap();
+        std::fs::write(&lp, b"my edit").unwrap();
+        let mut survey = one_file_survey(&project, &ssh, agreed.clone());
+        survey
+            .common
+            .record(crate::baseline::Contents::from([("new.rs".into(), agreed)]))
+            .unwrap();
+        // After the survey read it: the guard no longer holds.
+        std::fs::write(&rp, b"the server moved").unwrap();
+        push_and_claim(
+            &PathBuf::from("rsync-not-invoked"),
+            &project,
+            &inventory_footprint(local.path()),
+            &ssh,
+            &mut survey,
+            &state,
+            &crate::proc::Budget::new(crate::proc::RECONCILE),
+            &mut Some(crate::stream::local_helper(remote.path())),
+        )
+        .expect("a refused send is held, not failed");
+        assert_eq!(survey.conflicts.iter().collect::<Vec<_>>(), ["new.rs"]);
+        assert_eq!(std::fs::read(&rp).unwrap(), b"the server moved");
+        assert_eq!(std::fs::read(&lp).unwrap(), b"my edit");
+    }
+
+    /// The quiet warm turn — no local change, no server notice — is the
+    /// tick the service runs most. It must keep reporting what the last
+    /// survey held, or the note would clear itself on the next tick while
+    /// both copies still differ.
+    #[test]
+    fn a_quiet_warm_turn_keeps_reporting_the_held_conflicts() {
+        let local = tempfile::tempdir().unwrap();
+        let (project, mut ssh) = helper_project(local.path());
+        ssh.offline();
+        let held: std::collections::BTreeSet<String> =
+            ["a.rs", "web/b.ts"].map(String::from).into_iter().collect();
+        let mut session = Session {
+            conflicts: held.clone(),
+            pending_deletions: 2,
+            ..Session::default()
+        };
+        let report = pull_changes(
+            &project,
+            &inventory_footprint(local.path()),
+            &ssh,
+            &SyncOptions {
+                dry_run: false,
+                max_delete_override: None,
+                quiet: true,
+                over_budget: OverBudget::Report,
+            },
+            &mut session,
+        )
+        .expect("nothing to exchange, so nothing to reach the server for");
+        assert_eq!(report.conflicts, ["a.rs", "web/b.ts"]);
+        assert_eq!(report.pending_deletions, 2);
+        assert_eq!(session.conflicts, held, "the session keeps them too");
+    }
+
+    /// A warm turn that sent a path past the content guard settles its
+    /// conflict; every other conflict the session holds stays reported
+    /// until something proves it settled.
+    #[test]
+    fn a_warm_send_settles_only_the_conflicts_it_sent() {
+        let anchor = PathBuf::from("/w/repo");
+        let mut session = Session {
+            conflicts: ["a.rs", "dir/b.rs", "c.rs"]
+                .map(String::from)
+                .into_iter()
+                .collect(),
+            ..Session::default()
+        };
+        let sent = [anchor.join("dir/b.rs"), anchor.join("untracked.rs")];
+        settle_conflicts(&mut session, &anchor, sent.iter());
+        assert_eq!(
+            session.conflicts.iter().collect::<Vec<_>>(),
+            ["a.rs", "c.rs"]
         );
     }
 
@@ -7575,6 +7796,7 @@ mod tests {
                 returning_when_listed,
                 common: crate::baseline::State::load(&state, local.path()).unwrap(),
                 cache: crate::hashcache::Cache::open(&state, local.path()),
+                conflicts: Default::default(),
             };
             let mut channel = Some(crate::stream::local_helper(server.path()));
             let budget = crate::proc::Budget::new(crate::proc::RECONCILE);
@@ -8260,6 +8482,7 @@ mod tests {
                         returning_when_listed: Default::default(),
                         common,
                         cache: crate::hashcache::Cache::open(&state, local.path()),
+                        conflicts: Default::default(),
                     };
                     let failed = push_and_claim(
                         &PathBuf::from("rsync-not-invoked"),

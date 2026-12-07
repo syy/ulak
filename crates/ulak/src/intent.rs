@@ -148,6 +148,15 @@ pub struct Status {
     /// What the service could not do, in one sentence.
     #[serde(default)]
     pub note: Option<String>,
+    /// Workspace-relative files the last reconcile held as sync conflicts
+    /// (`sync::SyncReport::conflicts`), sorted. Kept apart from `note`,
+    /// which carries one sentence and yields to a down link or a stopped
+    /// stack. A new `#[serde(default)]` field, SCHEMA unchanged, for the
+    /// reason on `TunnelState::service_running`: the reader refuses a
+    /// NEWER schema, so bumping it would blank an older `ulak status`,
+    /// and an older file without the field reads as no conflicts.
+    #[serde(default)]
+    pub conflicts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1289,6 +1298,7 @@ mod tests {
             last_sync_unix: 99,
             pulled_total: 3,
             note: Some("5432 is taken on this machine".into()),
+            conflicts: vec!["src/a.rs".into(), "src/b.rs".into()],
         };
         write_atomic(&path, &st).unwrap();
 
@@ -1300,6 +1310,24 @@ mod tests {
         assert_eq!(back.tunnels[1].service_running, Some(false));
         assert_eq!(back.pulled_total, 3);
         assert_eq!(back.note.as_deref(), Some("5432 is taken on this machine"));
+        assert_eq!(back.conflicts, ["src/a.rs", "src/b.rs"]);
+    }
+
+    /// A status an older service wrote has no conflict list, and it reads
+    /// as none — at the schema it was written with, which this field did
+    /// not bump.
+    #[test]
+    fn a_status_without_the_conflict_list_reads_as_no_conflicts() {
+        let (_tmp, dir) = sandbox();
+        let path = dir.join(STATUS);
+        std::fs::write(
+            &path,
+            format!(r#"{{"schema": {SCHEMA}, "connection": "up", "note": "x"}}"#),
+        )
+        .unwrap();
+        let st: Status = read(&path).expect("an older writer's file must parse");
+        assert!(st.conflicts.is_empty());
+        assert_eq!(st.note.as_deref(), Some("x"));
     }
 
     /// A status written by an OLDER service says nothing about which

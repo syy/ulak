@@ -123,7 +123,8 @@ entire repository by default.
 
 Local edits go to the server; files created or changed by containers come back.
 If both sides changed a file differently since their last agreed content, Ulak
-keeps both copies and reports a conflict. It does not merge files.
+keeps both copies and reports a conflict; `ulak status` lists the files the
+background service holds. It does not merge files.
 
 **Without recorded common content, `[sync] no_history = "send"` is the default:
 the local copy replaces a differing server copy, with a warning.** Set it to

@@ -742,6 +742,10 @@ struct Live {
     last_sync: u64,
     pulled_total: u64,
     trouble: Option<String>,
+    /// The files the last successful reconcile held as conflicts. A
+    /// failed reconcile leaves it as it was: an error proves nothing
+    /// was resolved.
+    conflicts: Vec<String>,
     /// Warnings already spoken. The service runs for weeks; saying the
     /// same thing every fifteen seconds is how a log becomes unreadable.
     said: BTreeSet<String>,
@@ -769,6 +773,8 @@ impl Live {
             last_sync: previous.as_ref().map(|s| s.last_sync_unix).unwrap_or(0),
             pulled_total: previous.as_ref().map(|s| s.pulled_total).unwrap_or(0),
             trouble: None,
+            // Until the reconcile a fresh service owes says otherwise.
+            conflicts: previous.map(|s| s.conflicts).unwrap_or_default(),
             said: BTreeSet::new(),
             watched: Vec::new(),
         }
@@ -1418,14 +1424,11 @@ impl Dest {
                         report.pushed, report.deleted, report.pulled
                     ));
                 }
-                if report.pending_deletions > 0 {
-                    let budget = format!("--max-delete={}", report.pending_deletions);
-                    let sync = crate::management::root_command(&m.project, &["sync", &budget]);
-                    m.trouble = Some(format!(
-                        "{} file(s) the project no longer has are still on the server (over the deletion budget) — clear them when ready: {sync}",
-                        report.pending_deletions,
-                    ));
-                }
+                m.trouble =
+                    reconcile_trouble(&report.conflicts, report.pending_deletions, |tail| {
+                        crate::management::root_command(&m.project, tail)
+                    });
+                m.conflicts = report.conflicts;
             }
             Err(e) => {
                 let msg = ui::flatten(&e);
@@ -1482,10 +1485,61 @@ impl Dest {
                     last_sync_unix: m.last_sync,
                     pulled_total: m.pulled_total,
                     note,
+                    conflicts: m.conflicts.clone(),
                 },
             );
         }
     }
+}
+
+/// The stack's own trouble after a successful reconcile, in one note.
+///
+/// A conflict leads: it is a file whose edits reach neither end, and
+/// unlike a pending deletion nothing a later sync does on its own will
+/// settle it. `ulak sync` alone does not either — it holds the file again
+/// — so the next step names what settles it first. Both facts are kept
+/// when both hold; `note` is the one sentence `stack_complaint` repeats.
+fn reconcile_trouble(
+    conflicts: &[String],
+    pending_deletions: usize,
+    root_command: impl Fn(&[&str]) -> String,
+) -> Option<String> {
+    let held = conflict_note(conflicts, &root_command(&["sync"]));
+    let pending = (pending_deletions > 0).then(|| {
+        let budget = format!("--max-delete={pending_deletions}");
+        let sync = root_command(&["sync", &budget]);
+        format!(
+            "{pending_deletions} file(s) the project no longer has are still on the server (over the deletion budget) — clear them when ready: {sync}"
+        )
+    });
+    match (held, pending) {
+        (Some(held), Some(pending)) => Some(format!("{held}; also {pending}")),
+        (held, pending) => held.or(pending),
+    }
+}
+
+/// How many conflicted files the one-sentence note names before it
+/// counts the rest; `ulak status` lists them all.
+const NAMED_CONFLICTS: usize = 3;
+
+/// One sentence for a non-empty conflict list, naming the first few.
+fn conflict_note(conflicts: &[String], sync: &str) -> Option<String> {
+    if conflicts.is_empty() {
+        return None;
+    }
+    let mut names = conflicts
+        .iter()
+        .take(NAMED_CONFLICTS)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if conflicts.len() > NAMED_CONFLICTS {
+        names.push_str(&format!(" and {} more", conflicts.len() - NAMED_CONFLICTS));
+    }
+    Some(format!(
+        "sync conflict in {} file(s): {names} — both copies are kept and neither is synced; make the local and server copies agree, then: {sync}",
+        conflicts.len()
+    ))
 }
 
 /// The probe's liveness answer, stamped onto the tunnel report the CLI
@@ -2095,5 +2149,52 @@ mod tests {
         assert!(!watch.covers(Path::new("/p/logs")));
         assert!(watch.covers(Path::new("/p/logs2/output.txt")));
         assert!(watch.covers(Path::new("/p/src/main.rs")));
+    }
+
+    fn root(tail: &[&str]) -> String {
+        format!("ulak {} shop", tail.join(" "))
+    }
+
+    /// A reconcile that held files is a success with trouble: the note
+    /// names the count, the first files and what settles them, and a
+    /// clean reconcile clears it.
+    #[test]
+    fn a_held_conflict_becomes_the_stacks_note_and_a_clean_reconcile_clears_it() {
+        let conflicts: Vec<String> = ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs"]
+            .map(String::from)
+            .to_vec();
+        let note = reconcile_trouble(&conflicts, 0, root).expect("a conflict is trouble");
+        assert!(
+            note.starts_with("sync conflict in 5 file(s): a.rs, b.rs, c.rs and 2 more"),
+            "{note}"
+        );
+        assert!(
+            note.contains("make the local and server copies agree")
+                && note.ends_with("then: ulak sync shop"),
+            "a bare sync holds the file again, so the step that settles it comes first: {note}"
+        );
+        assert!(
+            !note.starts_with(STACK_DOWN),
+            "`up` must not swallow it as the stopped-stack note"
+        );
+        let one = reconcile_trouble(&["only.rs".to_string()], 0, root).unwrap();
+        assert!(
+            one.starts_with("sync conflict in 1 file(s): only.rs — "),
+            "{one}"
+        );
+
+        assert_eq!(reconcile_trouble(&[], 0, root), None);
+        let pending = reconcile_trouble(&[], 2, root).unwrap();
+        assert!(
+            pending.starts_with("2 file(s) the project no longer has")
+                && pending.ends_with("ulak sync --max-delete=2 shop"),
+            "{pending}"
+        );
+        let both = reconcile_trouble(&conflicts[..1], 2, root).unwrap();
+        assert!(
+            both.starts_with("sync conflict in 1 file(s): a.rs")
+                && both.contains("; also 2 file(s) the project no longer has"),
+            "neither fact hides the other: {both}"
+        );
     }
 }

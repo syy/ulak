@@ -264,10 +264,53 @@ fn fleet_detail(status: Option<&crate::intent::Status>, s: &ui::Style) -> String
     if shut > 0 {
         out.push_str(&format!("{} · {shut} not tunneled{}", s.red, s.off));
     }
+    if !st.conflicts.is_empty() {
+        out.push_str(&format!(
+            "{} · {} sync conflict(s){}",
+            s.red,
+            st.conflicts.len(),
+            s.off
+        ));
+    }
     if let Some(note) = &st.note {
         out.push_str(&format!("\n       {}{note}{}", s.dim, s.off));
     }
     out
+}
+
+/// How many conflicted files `status` lists before it counts the rest.
+const LISTED_CONFLICTS: usize = 10;
+
+/// The `conflicts` rows of `status`: every held file up to a bound, under
+/// one label, so the note's "a.rs, b.rs and 4 more" has its full answer
+/// one line down. Nothing at all when nothing is held.
+fn conflict_lines(conflicts: &[String], s: &ui::Style) -> Vec<String> {
+    let mut lines: Vec<String> = conflicts
+        .iter()
+        .take(LISTED_CONFLICTS)
+        .enumerate()
+        .map(|(i, path)| {
+            let label = if i == 0 {
+                format!("{}conflicts{} ", s.bold, s.off)
+            } else {
+                " ".repeat("conflicts ".len())
+            };
+            format!(
+                "{label}{}{path}{}   {}(both copies kept){}",
+                s.red, s.off, s.dim, s.off
+            )
+        })
+        .collect();
+    if conflicts.len() > LISTED_CONFLICTS {
+        lines.push(format!(
+            "{}{}+{} more{}",
+            " ".repeat("conflicts ".len()),
+            s.dim,
+            conflicts.len() - LISTED_CONFLICTS,
+            s.off
+        ));
+    }
+    lines
 }
 
 /// One open tunnel as `status` lists it. A function rather than the
@@ -423,6 +466,9 @@ pub fn status(globals: &[String], stack: Option<&str>) -> Result<ExitCode> {
             }
             if let Some(note) = &st.note {
                 ui::warn(note);
+            }
+            for line in conflict_lines(&st.conflicts, &s) {
+                println!("{line}");
             }
         }
     }
@@ -1055,6 +1101,37 @@ mod tests {
             !tunnel_line(&t, &plain()).contains("no container"),
             "an older service's report does not know, and must not cry wolf"
         );
+    }
+
+    /// Held files are listed by name under one label and bounded; the
+    /// fleet row counts them. With none held neither says a word, so a
+    /// healthy stack reads exactly as it did.
+    #[test]
+    fn status_lists_held_conflicts_and_says_nothing_without_them() {
+        let plain = plain();
+        assert!(conflict_lines(&[], &plain).is_empty());
+        let two = ["src/a.rs".to_string(), "web/b.ts".to_string()];
+        assert_eq!(
+            conflict_lines(&two, &plain),
+            [
+                "conflicts src/a.rs   (both copies kept)",
+                "          web/b.ts   (both copies kept)",
+            ]
+        );
+        let many: Vec<String> = (0..13).map(|i| format!("f{i:02}")).collect();
+        let lines = conflict_lines(&many, &plain);
+        assert_eq!(lines.len(), LISTED_CONFLICTS + 1);
+        assert_eq!(lines.last().map(String::as_str), Some("          +3 more"));
+
+        let mut st = crate::intent::Status {
+            connection: "up".into(),
+            ..Default::default()
+        };
+        let quiet = fleet_detail(Some(&st), &plain);
+        assert!(!quiet.contains("conflict"), "{quiet}");
+        st.conflicts = two.to_vec();
+        let line = fleet_detail(Some(&st), &plain);
+        assert!(line.contains(" · 2 sync conflict(s)"), "{line}");
     }
 
     #[test]
