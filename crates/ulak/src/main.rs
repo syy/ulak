@@ -25,6 +25,7 @@ mod hashcache;
 mod hashid;
 mod init;
 mod intent;
+mod inventory;
 mod invocation;
 mod ledger;
 mod link;
@@ -36,7 +37,11 @@ mod passthrough;
 #[cfg(test)]
 mod pictures;
 mod policy;
+mod preview;
 mod proc;
+mod removal;
+mod resolve;
+mod rsync;
 mod runspec;
 mod selection;
 mod service;
@@ -51,6 +56,7 @@ mod ui;
 mod verbs;
 mod view;
 mod walk;
+mod workspace;
 
 use std::process::ExitCode;
 
@@ -179,7 +185,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         } => {
             // Checked before anything connects: a refusal here costs no
             // round trip and changes nothing.
-            let resolve = sync::resolution(&keep_local, &keep_remote, dry_run)?;
+            let resolve = crate::resolve::resolution(&keep_local, &keep_remote, dry_run)?;
             let mut command_args = Vec::new();
             if dry_run {
                 command_args.push("--dry-run".to_string());

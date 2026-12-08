@@ -1,5 +1,12 @@
 //! The sync engine: one selection policy, bulk rsync and small-file streaming.
 //!
+//! Neighbouring modules own the parts this engine calls but does not
+//! decide: resolve.rs (the copy a person chose), preview.rs (the dry
+//! run's decisions and report), workspace.rs (the server directory's
+//! identity and layout), inventory.rs (the server's file listing),
+//! removal.rs (the removal script and its receipt) and rsync.rs (the
+//! local binary, its floor, its itemized output and its failures).
+//!
 //! Profile: one rsync from the ANCHOR with --delay-updates
 //! --partial-dir. Bulk pushes and existing-file pulls use the literal
 //! excludes from walk.rs; creation pulls select unclaimed leaves through
@@ -153,20 +160,9 @@
 //! equal notice settles (`settle_conflicts`); only those prove it.
 //!
 //! A person settles a held conflict by naming the copy to keep
-//! (`ulak sync --keep-local/--keep-remote`, `Resolve`), and only then is
-//! one chosen. `take_sides` judges every name before either leg moves a
-//! byte and refuses the lot if one has not diverged on this survey (both
-//! copies moved since they last agreed, or none is on record): any other
-//! file already has a direction, and a deletion on either end is never a
-//! conflict. A kept local copy goes through the one push with the
-//! server copy AS SURVEYED standing in for its ancestor
-//! (`Survey::overwrite`), so it is guarded, claimed and recorded like any
-//! send, and held again if the server moved since. The stand-in is never
-//! written to the common record. A kept server copy comes home over the
-//! channel alone and lands under the survey's local stamp (`take_theirs`);
-//! the pull's `--update` would silently keep a newer local edit. Either
-//! way the record advances only on a receipt or an observed agreement,
-//! and a name it did not reach fails the command after the sync.
+//! (`ulak sync --keep-local/--keep-remote`); resolve.rs owns judging the
+//! names and taking the chosen side, through this module's one push and
+//! its channel.
 //!
 //! A claimed row deleted here whose server copy changed since the last
 //! agreed content (`moved_on_the_server`) is not deleted and does not stop
@@ -201,25 +197,20 @@
 //! claim keeps it out of the pull's creating pass. Neither stops the sync,
 //! and no directory row above either kind is removed that round
 //! (`spare_dirs_above`). The removal script keeps any row with a symlink
-//! on its way as well (`removal_script`). A read the helper never answers
-//! is an SSH failure like any other. A dry run makes the same split
-//! without retiring anything (`preview_deletions`). A `[sync] protect`
-//! path is never doomed, even when it was claimed before it was protected
-//! (`doomed_files`).
+//! on its way as well (`removal::removal_script`). A read the helper
+//! never answers is an SSH failure like any other. A dry run makes the
+//! same split without retiring anything (`preview::preview_deletions`).
+//! A `[sync] protect` path is never doomed, even when it was claimed
+//! before it was protected (`doomed_files`).
 //! A removal the server confirms leaves no agreed content behind
 //! (`forget_removed`). The warm path's rsync fallback reads its doomed
 //! rows after its upload, right before the removal, and steps aside to the
 //! full reconcile for a row the server changed, whether that read or the
 //! helper's refused unlink finds it.
 //!
-//! A dry run is the same survey with nothing written (`Survey::read`):
-//! neither digest cache is saved, the workspace is not created (a missing
-//! one reads as a server holding nothing), and no selection is recorded,
-//! claimed or sent. `preview_sync` makes every decision with the
-//! functions above, so the preview names the pushes, the pulls (with the
-//! deleted rows whose server copy comes home), the deletions and the held
-//! conflicts the real sync would reach over the same survey. A
-//! resolution is refused rather than previewed (`dry_run_refusal`).
+//! A dry run is the same survey with nothing written (`Survey::read`,
+//! `dry_run`); preview.rs decides and words what the real sync would do
+//! over it, with the selections and judgements above, and retires nothing.
 //!
 //! Deletion budget: the doomed set is known exactly and up front, so
 //! within budget it is applied, and over budget it is either confirmed
@@ -232,16 +223,21 @@
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
 
 use crate::config::Project;
 use crate::footprint::Footprint;
+use crate::inventory::{inventory_in_background, inventory_scope, remote_files};
 use crate::ledger;
-use crate::ssh::{Ssh, sh_quote};
+use crate::preview::{Said, preview_lines, preview_sync};
+use crate::removal::{Removal, parse_removal, removal_script};
+use crate::resolve::{KEEP_LOCAL, KEEP_REMOTE, Resolve, dry_run_refusal, take_sides};
+use crate::rsync::{Event, local_rsync, map_rsync_failure, parse_itemized};
+use crate::ssh::Ssh;
 use crate::ui::{self, fail};
 use crate::walk;
+use crate::workspace::{Layout, ensure_workspace, workspace_exists};
 
 pub struct SyncOptions {
     pub dry_run: bool,
@@ -264,7 +260,7 @@ pub enum OverBudget {
 }
 
 /// What one sync did. A dry run's report counts what the real sync would
-/// do over the same survey (`Preview::report`): directories in `pushed`
+/// do over the same survey (`preview::Preview::report`): directories in `pushed`
 /// and `deleted`, every file coming home in `pulled`, and no
 /// `pending_deletions`, since nothing was listed and left.
 #[derive(Debug, Default)]
@@ -1453,7 +1449,7 @@ fn transfer(
 /// the rsync that follows, and when that retirement cannot reach the
 /// server `channel_send` fails instead. Either way the rsync pass takes
 /// the batch as before.
-enum Sent {
+pub(crate) enum Sent {
     Applied(crate::stream::Applied),
     Refused(Vec<(String, String)>),
     Unavailable,
@@ -1462,7 +1458,7 @@ enum Sent {
 
 /// One exchange over the survey's channel, opened on first use and handed
 /// to the warm session afterwards.
-fn channel_send(
+pub(crate) fn channel_send(
     project: &Project,
     ssh: &Ssh,
     channel: &mut Option<crate::stream::Client>,
@@ -1558,33 +1554,33 @@ fn fresh_claims(written: &[Vec<u8>], claimed: impl Fn(&str) -> bool) -> Vec<Stri
 /// time under `--checksum`. Wider than `EXACT_PASS_LIMIT`, the traversing
 /// pass takes over — the module header records why a long files-from list
 /// is the wrong shape for rsync.
-struct Survey {
-    plan: walk::WalkReport,
-    local: crate::baseline::Contents,
-    remote: crate::baseline::Contents,
+pub(crate) struct Survey {
+    pub(crate) plan: walk::WalkReport,
+    pub(crate) local: crate::baseline::Contents,
+    pub(crate) remote: crate::baseline::Contents,
     /// The synced directories' modes, `d:<mode>` or None, on each end.
     /// Never common content: only the push reads them, to name what is
     /// missing or re-moded on the server.
-    local_dirs: crate::baseline::Contents,
-    remote_dirs: crate::baseline::Contents,
+    pub(crate) local_dirs: crate::baseline::Contents,
+    pub(crate) remote_dirs: crate::baseline::Contents,
     /// The server's file inventory for the creating pull, taken alongside
     /// the fingerprints when a pull will follow. What the push creates in
     /// the meantime is claimed by then and filtered out by the ledger.
-    listing: Option<Vec<u8>>,
+    pub(crate) listing: Option<Vec<u8>>,
     /// The names returning (`baseline::State::returning`) when `listing`
     /// was asked for. A listing shows the server without a returning file
     /// only for a mark made before it (`returns_the_server_lost`); the
     /// push's judgement that marks a file reads the server after it.
     returning_when_listed: std::collections::BTreeSet<String>,
-    common: crate::baseline::State,
-    cache: crate::hashcache::Cache,
+    pub(crate) common: crate::baseline::State,
+    pub(crate) cache: crate::hashcache::Cache,
     /// The leaves this survey's push held as conflicts.
     conflicts: std::collections::BTreeSet<String>,
     /// Server copies a person chose to overwrite (`--keep-local`), by the
     /// content the survey read them at. The push judges those names as
     /// if that copy were the common ancestor (`ancestors`); it is never
     /// written to `common`, whose `compact` would persist it.
-    overwrite: std::collections::BTreeMap<String, String>,
+    pub(crate) overwrite: std::collections::BTreeMap<String, String>,
 }
 
 /// Above this many exact names, one traversing rsync is cheaper than the
@@ -1714,7 +1710,7 @@ impl Survey {
     /// The ancestors the push judges by: the common record, with each
     /// server copy in `overwrite` standing in for its name's. Borrowed
     /// as it is unless a person chose a side.
-    fn ancestors(&self) -> std::borrow::Cow<'_, crate::baseline::Contents> {
+    pub(crate) fn ancestors(&self) -> std::borrow::Cow<'_, crate::baseline::Contents> {
         if self.overwrite.is_empty() {
             return std::borrow::Cow::Borrowed(&self.common.entries);
         }
@@ -1784,7 +1780,7 @@ fn gathered(
 /// that the server moved — so neither copy is chosen. A leaf gone from
 /// disk since the walk is neither: there is nothing to send and nothing
 /// to hold.
-fn push_selection(
+pub(crate) fn push_selection(
     no_history: crate::config::NoHistory,
     base: &crate::baseline::Contents,
     local: &crate::baseline::Contents,
@@ -1811,7 +1807,7 @@ fn push_selection(
 /// The synced directories a push must still name: absent on the server,
 /// or carrying a different mode. rsync creates a named directory with its
 /// mode and without recursing, so an unchanged one costs nothing to omit.
-fn dir_selection(
+pub(crate) fn dir_selection(
     local: &crate::baseline::Contents,
     remote: &crate::baseline::Contents,
 ) -> Vec<String> {
@@ -1824,7 +1820,7 @@ fn dir_selection(
 
 /// The mirror for the way down: server output may land only on a local
 /// copy that still IS the common ancestor; an unsent edit is held.
-fn pull_selection(
+pub(crate) fn pull_selection(
     base: &crate::baseline::Contents,
     local: &crate::baseline::Contents,
     remote: &crate::baseline::Contents,
@@ -1845,7 +1841,7 @@ fn pull_selection(
 /// The held leaves that are conflicts: neither end may take the other's
 /// copy. A leaf the push holds because the server is ahead is not one —
 /// the pull brings it home — and neither is a save caught mid-read.
-fn conflicts_among(
+pub(crate) fn conflicts_among(
     held: &[String],
     base: &crate::baseline::Contents,
     local: &crate::baseline::Contents,
@@ -1865,362 +1861,6 @@ fn conflicts_among(
     out.sort();
     out.dedup();
     out
-}
-
-/// The conflicts a person settled by naming the copy to keep:
-/// `ulak sync --keep-local PATH` and `--keep-remote PATH`. Each name is
-/// anchor-relative, as the conflict warning and `ulak status` print it.
-/// Built only by `resolution`, so every name is normalized and no name
-/// is on both sides.
-#[derive(Debug, Default, Clone, PartialEq)]
-pub struct Resolve {
-    local: std::collections::BTreeSet<String>,
-    remote: std::collections::BTreeSet<String>,
-}
-
-const KEEP_LOCAL: &str = "--keep-local";
-const KEEP_REMOTE: &str = "--keep-remote";
-
-/// The flags as typed, checked before anything connects: relative names
-/// inside the project, one side per name, and never a preview.
-pub fn resolution(keep_local: &[String], keep_remote: &[String], dry_run: bool) -> Result<Resolve> {
-    let mut resolve = Resolve::default();
-    for raw in keep_local {
-        resolve.local.insert(conflict_name(KEEP_LOCAL, raw)?);
-    }
-    for raw in keep_remote {
-        resolve.remote.insert(conflict_name(KEEP_REMOTE, raw)?);
-    }
-    if dry_run && !resolve.is_empty() {
-        return Err(dry_run_refusal(resolve.flag()));
-    }
-    if let Some(both) = resolve.local.intersection(&resolve.remote).next() {
-        return Err(
-            fail!("{both} is named by both {KEEP_LOCAL} and {KEEP_REMOTE}")
-                .now(format!(
-                    "keep one copy of it: {KEEP_LOCAL} {both} sends this machine's, \
-                     {KEEP_REMOTE} {both} brings the server's home"
-                ))
-                .into_err(),
-        );
-    }
-    Ok(resolve)
-}
-
-/// A resolution changes both copies of a file, which a preview must not
-/// do and cannot show truthfully.
-fn dry_run_refusal(flag: &str) -> anyhow::Error {
-    fail!("{flag} cannot be combined with --dry-run: choosing a copy is not previewed")
-        .now("preview the rest of the sync with ulak sync --dry-run")
-        .now(format!(
-            "then settle the conflict with ulak sync {flag} PATH, which changes only the files it names"
-        ))
-        .into_err()
-}
-
-/// One typed name, spelled the way the survey keys it: `./a//b/` is
-/// `a/b`. Absolute names and `..` are refused rather than resolved
-/// against the working directory, because the name a conflict warning
-/// prints is relative to the synchronized root, not to where it is typed.
-fn conflict_name(flag: &str, raw: &str) -> Result<String> {
-    use std::path::Component;
-    let mut parts = Vec::new();
-    for component in std::path::Path::new(raw).components() {
-        match component {
-            // Typed as a String, so every part is UTF-8 already.
-            Component::Normal(part) => parts.push(part.to_str().unwrap_or_default().to_owned()),
-            Component::CurDir => {}
-            Component::RootDir | Component::Prefix(_) => {
-                return Err(fail!("{flag} {raw}: the path must be relative")
-                    .now("name the file as the conflict warning or ulak status prints it, relative to the project's synchronized root")
-                    .into_err());
-            }
-            Component::ParentDir => {
-                return Err(fail!("{flag} {raw}: the path may not contain ..")
-                    .now("name the file as the conflict warning or ulak status prints it, relative to the project's synchronized root")
-                    .into_err());
-            }
-        }
-    }
-    if parts.is_empty() {
-        return Err(fail!("{flag} {raw:?} names no file")
-            .now("name the file as the conflict warning or ulak status prints it")
-            .into_err());
-    }
-    Ok(parts.join("/"))
-}
-
-impl Resolve {
-    pub fn is_empty(&self) -> bool {
-        self.local.is_empty() && self.remote.is_empty()
-    }
-
-    /// The flag a refusal quotes: whichever was typed.
-    fn flag(&self) -> &'static str {
-        if self.local.is_empty() {
-            KEEP_REMOTE
-        } else {
-            KEEP_LOCAL
-        }
-    }
-
-    /// Every name with the flag that named it, in sorted order.
-    fn named(&self) -> impl Iterator<Item = (&String, &'static str)> {
-        self.local
-            .iter()
-            .map(|p| (p, KEEP_LOCAL))
-            .chain(self.remote.iter().map(|p| (p, KEEP_REMOTE)))
-    }
-
-    /// A `[sync] protect` path is the server's alone: never sent, never
-    /// brought home, so it can never be a conflict to settle.
-    fn refuse_protected(&self, protect: &[String]) -> Result<()> {
-        for (p, flag) in self.named() {
-            if walk::protected(protect, p) {
-                return Err(fail!("{flag} {p}: the path is under [sync] protect")
-                    .now("protected paths belong to the server and never sync, so they cannot conflict")
-                    .now("remove the entry from [sync] protect in ulak.toml first if this file should sync")
-                    .into_err());
-            }
-        }
-        Ok(())
-    }
-
-    /// The names whose conflict this sync settled, said by name; the
-    /// rest are returned. Settled means recorded: the common record holds
-    /// exactly the server copy the survey now knows, which only a
-    /// confirmed send, a confirmed landing or an observed agreement
-    /// writes (a conflict starts with the server copy away from the record).
-    fn settled(&self, survey: &Survey, quiet: bool) -> Vec<String> {
-        let mut unresolved = Vec::new();
-        for (p, flag) in self.named() {
-            let agreed = survey
-                .remote
-                .get(p)
-                .and_then(Option::as_ref)
-                .is_some_and(|r| survey.common.get(p) == Some(r));
-            if !agreed {
-                unresolved.push(p.clone());
-            } else if !quiet {
-                ui::ok(&format!(
-                    "{p}: conflict resolved — kept {}",
-                    if flag == KEEP_LOCAL {
-                        "this machine's copy"
-                    } else {
-                        "the server's copy"
-                    }
-                ));
-            }
-        }
-        unresolved
-    }
-
-    fn fail_unresolved(&self, unresolved: &[String], project: &Project) -> Result<()> {
-        if unresolved.is_empty() {
-            return Ok(());
-        }
-        let mut retry = vec!["sync"];
-        for p in unresolved {
-            retry.push(if self.local.contains(p) {
-                KEEP_LOCAL
-            } else {
-                KEEP_REMOTE
-            });
-            retry.push(p.as_str());
-        }
-        Err(fail!(
-            "the conflict in {} was not resolved; both copies are preserved",
-            unresolved.join(", ")
-        )
-        .now("a copy changed while this sync ran; the warnings above name it")
-        .now(format!(
-            "try again: {}",
-            crate::management::root_command(project, &retry)
-        ))
-        .into_err())
-    }
-}
-
-/// Whether a side may be chosen for a name: both copies exist, differ,
-/// and neither is the content they last agreed on — both moved since, or
-/// none is on record. That is every conflict the push holds, and also a
-/// divergence without history that `[sync] no_history = "send"` would
-/// settle for the local copy. Anything else has a direction already,
-/// and `unchosen` says which.
-fn diverged(base: Option<&String>, local: &String, remote: &String) -> bool {
-    local != remote && base != Some(local) && base != Some(remote)
-}
-
-/// The refusal for a name that is not diverged, saying what a plain sync
-/// does with it, so the way out never undoes the copy that was asked for.
-fn unchosen(flag: &str, p: &str, base: Option<&String>, local: &String) -> anyhow::Error {
-    let plain = if base == Some(local) {
-        "only the server changed it, so ulak sync without the flag brings the server's copy home"
-    } else {
-        "only this machine changed it, so ulak sync without the flag sends this machine's copy"
-    };
-    fail!("{flag} {p}: the file is not in conflict")
-        .now(plain)
-        .now("to keep the other copy instead, make it match by hand first")
-        .into_err()
-}
-
-/// Settle the conflicts a person named, before either leg moves a byte.
-///
-/// Every name is judged first and one that is not a conflict refuses the
-/// whole sync: a typo must not resolve half the list, and an unconflicted
-/// file never needs a side chosen. A deletion on either end is never a
-/// conflict (module header): the server's edit already wins over a local
-/// deletion, and a pull never deletes a local file.
-///
-/// `--keep-local` names go into `Survey::overwrite`, so the ONE push
-/// (`push_and_claim`) sends them guarded on the server copy as surveyed:
-/// claimed, receipted and recorded like any other send, and held again if
-/// the server moved since. `--keep-remote` names come home here, over the
-/// channel only, and land through `stream::land` under the stamp the
-/// survey read the local copy at. The pull's rsync refresh carries
-/// `--update`, which would quietly keep a newer local edit, so it is not
-/// a way home for a choice.
-fn take_sides(
-    project: &Project,
-    fp: &Footprint,
-    ssh: &Ssh,
-    resolve: &Resolve,
-    survey: &mut Survey,
-    doomed: &[String],
-    channel: &mut Option<crate::stream::Client>,
-) -> Result<()> {
-    if resolve.is_empty() {
-        return Ok(());
-    }
-    let mut overwrite = std::collections::BTreeMap::new();
-    for (p, flag) in resolve.named() {
-        let base = survey.common.get(p);
-        let remote = survey.remote.get(p).and_then(Option::as_ref);
-        let Some(local) = survey.local.get(p) else {
-            return Err(if doomed.contains(p) {
-                fail!("{flag} {p}: the file is deleted here, which is not a conflict")
-                    .now("without the flag, ulak sync deletes the server copy, or brings it back when the server changed it since the last sync")
-                    .now("to keep the server's copy, restore the file here before syncing")
-                    .into_err()
-            } else {
-                fail!("{flag} {p}: not a file this project synchronizes")
-                    .now("name the file as the conflict warning or ulak status prints it")
-                    .now("files outside the Compose footprint or under [sync] exclude never conflict")
-                    .into_err()
-            });
-        };
-        let Some(local) = local.as_ref() else {
-            return Err(
-                fail!("{flag} {p}: the file disappeared here while ulak sync read it")
-                    .now("run the command again once it is back")
-                    .into_err(),
-            );
-        };
-        let Some(remote) = remote else {
-            return Err(fail!("{flag} {p}: the server has no copy, which is not a conflict")
-                .now("without the flag, ulak sync sends this machine's copy back")
-                .now("Ulak never deletes a local file; delete it yourself to keep the server's deletion")
-                .into_err());
-        };
-        if local == remote {
-            return Err(fail!("{flag} {p}: both copies already agree")
-                .now("run ulak sync without the flag")
-                .into_err());
-        }
-        if !diverged(base, local, remote) {
-            return Err(unchosen(flag, p, base, local));
-        }
-        if flag == KEEP_LOCAL {
-            overwrite.insert(p.clone(), remote.clone());
-        }
-    }
-    let theirs: Vec<String> = resolve.remote.iter().cloned().collect();
-    take_theirs(project, fp, ssh, survey, &theirs, channel)?;
-    survey.overwrite = overwrite;
-    Ok(())
-}
-
-/// Bring the server's copy of each conflicted name home, over the channel
-/// alone (`take_sides`). A copy lands only while the server still holds
-/// what the survey read and the local file still carries the survey's
-/// stamp; either moving leaves both copies and the name unresolved. A
-/// batch the channel cannot carry fails before anything lands.
-fn take_theirs(
-    project: &Project,
-    fp: &Footprint,
-    ssh: &Ssh,
-    survey: &mut Survey,
-    names: &[String],
-    channel: &mut Option<crate::stream::Client>,
-) -> Result<()> {
-    if names.is_empty() {
-        return Ok(());
-    }
-    let mut batch = crate::stream::Batch::new();
-    if names.iter().any(|p| batch.read(p.clone()).is_none()) {
-        return Err(fail!(
-            "{KEEP_REMOTE} names {} files; one sync brings home at most 64",
-            names.len()
-        )
-        .now("resolve them over several runs of ulak sync")
-        .into_err());
-    }
-    let applied = match channel_send(project, ssh, channel, batch)? {
-        Sent::Applied(applied) => applied,
-        Sent::Refused(refused) => {
-            let named: Vec<String> = refused
-                .iter()
-                .map(|(p, why)| format!("{p} ({why})"))
-                .collect();
-            return Err(fail!(
-                "{KEEP_REMOTE} could not bring the server's copy home: {}",
-                named.join(", ")
-            )
-            .now("only regular files up to 1 MiB come home this way")
-            .now("copy the server's file over the local one yourself, then run ulak sync")
-            .into_err());
-        }
-        Sent::Unavailable | Sent::Lost => {
-            return Err(fail!(
-                "{KEEP_REMOTE} needs the persistent transfer channel, which did not answer"
-            )
-            .now("nothing was brought home; run the command again")
-            .into_err());
-        }
-    };
-    let mut agreed = crate::baseline::Contents::new();
-    for pulled in &applied.pulled {
-        let surveyed = survey.remote.get(&pulled.path).and_then(Option::as_ref);
-        if surveyed != Some(&pulled.content) {
-            ui::warn(&format!(
-                "{}: the server's copy changed since this sync compared it; both copies are preserved",
-                pulled.path
-            ));
-            continue;
-        }
-        let Some(expected) = survey.cache.stamp_of(&pulled.path) else {
-            ui::warn(&format!(
-                "{}: the server's copy was not brought home — the local entry is not a regular file; both copies are preserved",
-                pulled.path
-            ));
-            continue;
-        };
-        if crate::stream::land(&fp.anchor, pulled, Some(expected))?.is_some() {
-            agreed.insert(pulled.path.clone(), Some(pulled.content.clone()));
-        } else {
-            // `land` names an unsafe path itself; a guard that no longer
-            // holds is silent there.
-            ui::warn(&format!(
-                "{}: the server's copy was not brought home — the local copy changed since this sync compared it, or its path is not safe to write; both copies are preserved",
-                pulled.path
-            ));
-        }
-    }
-    survey.common.record(agreed.clone())?;
-    survey.local.extend(agreed.clone());
-    survey.remote.extend(agreed);
-    Ok(())
 }
 
 pub fn run_sync(
@@ -2324,194 +1964,6 @@ fn dry_run(
         ));
     }
     Ok(report)
-}
-
-/// What a dry run found a real sync would do, in the order it would.
-/// Every list is sorted; a directory ends in `/`.
-#[derive(Debug, Default, PartialEq)]
-struct Preview {
-    /// Files and directories the push would send (`push_selection`,
-    /// `dir_selection`).
-    push: Vec<String>,
-    /// The pushes that replace a differing server copy with no agreed
-    /// content on record, under `[sync] no_history = "send"`.
-    over_history: Vec<String>,
-    /// Files the pull would bring home: server output over an unchanged
-    /// local copy (`pull_selection`), server-born files absent here, and
-    /// deleted files whose server copy comes home instead.
-    pull: Vec<String>,
-    /// Files and directories the removal would take off the server.
-    delete: Vec<String>,
-    /// A line for each claimed deletion a real sync keeps, saying why.
-    kept: Vec<String>,
-    /// Files held with both copies kept and neither chosen
-    /// (`conflicts_among`), including no-history divergence under
-    /// `[sync] no_history = "hold"`.
-    conflicts: Vec<String>,
-}
-
-impl Preview {
-    /// The report a dry run returns: what a real sync would count, with
-    /// no deletion pending, since none was listed and left.
-    fn report(&self) -> SyncReport {
-        SyncReport {
-            pushed: self.push.len(),
-            deleted: self.delete.len(),
-            pulled: self.pull.len(),
-            pending_deletions: 0,
-            conflicts: self.conflicts.clone(),
-        }
-    }
-}
-
-/// Every decision a dry run shows, made over one survey by the functions
-/// the real sync decides with, and nothing sent: `push_selection` and
-/// `dir_selection` for the way up, `pull_selection` and the creating
-/// pass's `selection::unclaimed` for the way down, `conflicts_among` for
-/// what is held, and `preview_deletions` for the removal. `copies` is
-/// None when the server's copies of the doomed rows could not be read;
-/// every row is then listed. `absent_here` is the creating pass's
-/// `--ignore-existing`, asked of this machine's tree.
-fn preview_sync(
-    no_history: crate::config::NoHistory,
-    survey: &Survey,
-    claimed: &[Vec<u8>],
-    doomed: Vec<String>,
-    doomed_dirs: Vec<String>,
-    copies: Option<&crate::baseline::Copies>,
-    absent_here: impl Fn(&str) -> bool,
-) -> Result<Preview> {
-    let base = survey.ancestors();
-    let (held, mut push) = push_selection(no_history, &base, &survey.local, &survey.remote);
-    let over_history = sent_without_history(&push, &base, &survey.local, &survey.remote)
-        .into_iter()
-        .cloned()
-        .collect();
-    let conflicts = conflicts_among(&held, &base, &survey.local, &survey.remote);
-    push.extend(
-        dir_selection(&survey.local_dirs, &survey.remote_dirs)
-            .into_iter()
-            .map(|d| format!("{d}/")),
-    );
-    push.sort();
-    let (pull_held, refresh) =
-        pull_selection(&survey.common.entries, &survey.local, &survey.remote);
-    let excluded = crate::selection::Excludes::new(
-        survey
-            .plan
-            .excludes
-            .iter()
-            .cloned()
-            .chain(pull_held.iter().map(|p| p.as_bytes().to_vec())),
-    );
-    let created = crate::selection::unclaimed(
-        survey.listing.as_deref().unwrap_or_default(),
-        claimed,
-        &excluded,
-    )?;
-    let (deletions, doomed_dirs) = match copies {
-        Some(copies) => (
-            preview_deletions(doomed, &survey.common, copies),
-            spare_dirs_above(doomed_dirs, copies),
-        ),
-        None => (
-            DeletionPreview {
-                delete: doomed,
-                ..Default::default()
-            },
-            doomed_dirs,
-        ),
-    };
-    let mut pull: Vec<String> = refresh
-        .into_iter()
-        .chain(
-            created
-                .into_iter()
-                .filter_map(|n| String::from_utf8(n).ok())
-                .filter(|n| absent_here(n)),
-        )
-        .chain(
-            deletions
-                .home
-                .into_iter()
-                .filter(|n| !excluded.contains(n.as_bytes())),
-        )
-        .collect();
-    pull.sort();
-    pull.dedup();
-    let mut delete = deletions.delete;
-    delete.extend(doomed_dirs.into_iter().map(|d| format!("{d}/")));
-    delete.sort();
-    Ok(Preview {
-        push,
-        over_history,
-        pull,
-        delete,
-        kept: deletions.kept,
-        conflicts,
-    })
-}
-
-/// One line of a dry run's report, by how it is shown.
-#[derive(Debug, PartialEq)]
-enum Said {
-    Heading(String),
-    Item(String),
-    Warn(String),
-}
-
-/// A dry run's report, split from the printing so it is tested without a
-/// terminal. `keep_local` and `keep_remote` are the resolution commands as
-/// this project spells them.
-fn preview_lines(preview: &Preview, keep_local: &str, keep_remote: &str) -> Vec<Said> {
-    fn section(out: &mut Vec<Said>, heading: String, mark: &str, names: &[String]) {
-        if names.is_empty() {
-            return;
-        }
-        out.push(Said::Heading(heading));
-        out.extend(names.iter().map(|p| Said::Item(format!("{mark} {p}"))));
-    }
-    let mut out = Vec::new();
-    section(
-        &mut out,
-        format!("would push {} to the server:", preview.push.len()),
-        "+",
-        &preview.push,
-    );
-    section(
-        &mut out,
-        format!("would pull {} from the server:", preview.pull.len()),
-        "<",
-        &preview.pull,
-    );
-    section(
-        &mut out,
-        format!("would delete {} on the server:", preview.delete.len()),
-        "-",
-        &preview.delete,
-    );
-    // Said beside the deletions they are not.
-    out.extend(preview.kept.iter().cloned().map(Said::Item));
-    section(
-        &mut out,
-        format!(
-            "would hold {} conflict(s), keeping both copies and choosing neither:",
-            preview.conflicts.len()
-        ),
-        "!",
-        &preview.conflicts,
-    );
-    if !preview.conflicts.is_empty() {
-        out.push(Said::Item(format!(
-            "settle a conflict with {keep_local} (send this machine's copy) or {keep_remote} (bring the server's home)"
-        )));
-    }
-    out.extend(preview.over_history.iter().map(|p| {
-        Said::Warn(format!(
-            "sync: {p} — no shared history; a real sync sends the local copy over the server's (set [sync] no_history = \"hold\" to keep both instead)"
-        ))
-    }));
-    out
 }
 
 /// The ledger's doomed files (`ledger::doomed`) less every `[sync] protect`
@@ -2729,7 +2181,7 @@ fn judge_doomed(
 /// `doomed` split by baseline.py's verdicts: the rows whose server copy
 /// was read, the rows the server restructured, and the rows held this
 /// round.
-fn split_verdicts(
+pub(crate) fn split_verdicts(
     doomed: Vec<String>,
     copies: &crate::baseline::Copies,
 ) -> (Vec<String>, Vec<String>, Vec<String>) {
@@ -2871,7 +2323,10 @@ fn held_warning(
 /// judge now, and `rmdir -p` resolves every component of the path it is
 /// given: a row under a parent the server turned into a symlink removed
 /// an empty directory from wherever the symlink pointed.
-fn spare_dirs_above(doomed_dirs: Vec<String>, copies: &crate::baseline::Copies) -> Vec<String> {
+pub(crate) fn spare_dirs_above(
+    doomed_dirs: Vec<String>,
+    copies: &crate::baseline::Copies,
+) -> Vec<String> {
     doomed_dirs
         .into_iter()
         .filter(|dir| {
@@ -3183,7 +2638,7 @@ fn moved_on_the_server(
 
 /// `doomed` split by `moved_on_the_server`: the rows whose deletion
 /// stands, and the rows the server changed since the last agreed content.
-fn split_moved(
+pub(crate) fn split_moved(
     doomed: Vec<String>,
     common: &crate::baseline::State,
     remote: &crate::baseline::Contents,
@@ -3316,54 +2771,6 @@ fn forget_removed(common: &mut crate::baseline::State, removed: &[String]) -> Re
     common.record(gone)
 }
 
-/// What a dry run says of the doomed rows, split by the same judgements
-/// as `judge_doomed` without retiring anything — a dry run writes nothing.
-#[derive(Debug, Default, PartialEq)]
-struct DeletionPreview {
-    /// The rows a real sync would delete.
-    delete: Vec<String>,
-    /// The rows whose server copy a real sync would bring home instead:
-    /// changed on the server since they last agreed (`retire_moved`), or
-    /// the server's own file under a send that never landed
-    /// (`retire_never_landed`). Both claims are retired, so the pull's
-    /// creating pass lands them.
-    home: Vec<String>,
-    /// A line for each row a real sync keeps, saying why.
-    kept: Vec<String>,
-}
-
-/// The doomed rows as a real sync would judge them over `copies`. Split
-/// from the printing for the reason `slipped_past_the_ignores` is.
-fn preview_deletions(
-    doomed: Vec<String>,
-    common: &crate::baseline::State,
-    copies: &crate::baseline::Copies,
-) -> DeletionPreview {
-    let (doomed, restructured, held) = split_verdicts(doomed, copies);
-    let (foreign, doomed) = split_never_landed(doomed, common, &copies.remote);
-    let (doomed, moved) = split_moved(doomed, common, &copies.remote);
-    let kept = restructured
-        .iter()
-        .map(|p| format!("kept: {p} (the server changed the structure of its path: {}; ulak leaves it there and stops tracking it)", copies.structural[p]))
-        .chain(held.iter().map(|p| {
-            format!("kept: {p} (the server's copy cannot be read right now: {}; the next sync tries again)", copies.held[p].why)
-        }))
-        .chain(foreign.iter().map(|p| {
-            format!("kept: {p} (ulak's own send of it never landed; the server's file comes home)")
-        }))
-        .chain(moved.iter().map(|p| {
-            format!("kept: {p} (changed on the server since it was last synced; the server's copy comes home)")
-        }))
-        .collect();
-    let mut home: Vec<String> = foreign.into_iter().chain(moved).collect();
-    home.sort();
-    DeletionPreview {
-        delete: doomed,
-        home,
-        kept,
-    }
-}
-
 /// Whether a claimed row stands only on a send whose receipt was lost
 /// (`baseline::State::unconfirmed`) and the server holds something else
 /// under the name: the send never landed, the claim was never true, and
@@ -3427,7 +2834,7 @@ fn attempted(
 
 /// `doomed` split by `never_landed`: the rows it names first, then the
 /// rows whose deletion stands.
-fn split_never_landed(
+pub(crate) fn split_never_landed(
     doomed: Vec<String>,
     common: &crate::baseline::State,
     remote: &crate::baseline::Contents,
@@ -3469,7 +2876,7 @@ fn retire_never_landed(
 /// The leaves a push sends over a differing server copy with no common
 /// content on record — what `[sync] no_history = "send"` decided. Split
 /// from the warning for the reason `slipped_past_the_ignores` is.
-fn sent_without_history<'a>(
+pub(crate) fn sent_without_history<'a>(
     names: impl IntoIterator<Item = &'a String>,
     base: &crate::baseline::Contents,
     local: &crate::baseline::Contents,
@@ -4055,167 +3462,6 @@ fn delete_remote(
     ))
 }
 
-/// The removal round as a script no FILENAME can escape.
-///
-/// The two lists used to travel as the bodies of quoted heredocs, and a
-/// file named exactly `ULAK_DOOMED` — a legal name walk.rs syncs without
-/// a murmur, and one that sorts ahead of most rows — ended the heredoc
-/// early. Every remaining doomed path was then read by the remote shell
-/// as a COMMAND, with the workspace as its cwd: the deletions after it
-/// silently did not happen (they retry forever, and nothing says so),
-/// and a row spelling `scripts/deploy.sh` ran. There is no terminator to
-/// hit now — the paths arrive as single-quoted positional parameters,
-/// which the shell reads as data whatever they say.
-///
-/// The `case` guard stays for what quoting does not answer: a row that
-/// names something OUTSIDE the workspace. It rejects only a `..` PATH
-/// COMPONENT, never the substring — `v1..v2.patch` and `2024..2025.csv`
-/// are legal names, and a substring test left them doomed on every sync
-/// forever while the summary claimed the workspace was clean.
-///
-/// `linked` keeps a row when any directory on its way is now a symlink,
-/// checked right before its `rm -f` or `rmdir -p`: both resolve every
-/// component, so a row under a parent the server replaced with a symlink
-/// reached through it, and `rmdir -p` removed an empty directory from
-/// wherever it pointed. The judgement already leaves such rows alone
-/// (`spare_dirs_above`); this holds even when the server changes the path
-/// after the judgement, or a directory row outlives the file row that
-/// revealed the symlink.
-fn removal_script(remote_dir: &str, doomed: &[String], doomed_dirs: &[String]) -> String {
-    // "" and /* keep the rm inside the workspace; the four `..` shapes
-    // are the traversal, spelled as components so a name that merely
-    // CONTAINS two dots is not caught with them.
-    const OUTSIDE: &str = "\"\"|/*|..|../*|*/../*|*/..";
-    let mut script = format!("cd {} || exit 1\nn=0\n", sh_quote(remote_dir));
-    // Every proper prefix of $1, deepest first; the row's own last
-    // component is left out, since `rm -f` removes a symlink leaf itself.
-    script.push_str(
-        "linked() {\n\
-         q=$1\n\
-         while :; do\n\
-         case $q in */*) q=${q%/*} ;; *) return 1 ;; esac\n\
-         [ -L \"$q\" ] && return 0\n\
-         done\n\
-         }\n",
-    );
-    script.push_str(&set_args(doomed));
-    script.push_str(&format!(
-        "for p in \"$@\"; do\n\
-         case \"$p\" in {OUTSIDE}) printf 'ULAK_KEPT_FILE %s\\n' \"$p\"; continue ;; esac\n\
-         if linked \"$p\"; then printf 'ULAK_KEPT_FILE %s\\n' \"$p\"; continue; fi\n\
-         if rm -f -- \"$p\"; then n=$((n+1)); else printf 'ULAK_KEPT_FILE %s\\n' \"$p\"; fi\n\
-         d=${{p%/*}}\n\
-         [ \"$d\" != \"$p\" ] && rmdir -p -- \"$d\" 2>/dev/null\n\
-         done\n"
-    ));
-    script.push_str(&set_args(doomed_dirs));
-    // A directory the file loop's `rmdir -p` already took is GONE, not
-    // kept — so "still a directory" is the test, never the exit code.
-    script.push_str(&format!(
-        "for p in \"$@\"; do\n\
-         case \"$p\" in {OUTSIDE}) printf 'ULAK_KEPT_DIR %s\\n' \"$p\"; continue ;; esac\n\
-         if linked \"$p\"; then printf 'ULAK_KEPT_DIR %s\\n' \"$p\"; continue; fi\n\
-         if rmdir -p -- \"$p\" 2>/dev/null; then n=$((n+1))\n\
-         elif [ -d \"$p\" ]; then printf 'ULAK_KEPT_DIR %s\\n' \"$p\"\n\
-         fi\n\
-         done\n"
-    ));
-    script.push_str("printf 'DELETED %s\\n' \"$n\"\n");
-    script
-}
-
-/// One list, as the shell's positional parameters — one path per line so
-/// a workspace retiring ten thousand rows does not arrive as a single
-/// megabyte-long line.
-fn set_args(paths: &[String]) -> String {
-    let mut out = String::from("set --");
-    for p in paths {
-        out.push_str(" \\\n");
-        out.push_str(&quoted_row(p));
-    }
-    out.push('\n');
-    out
-}
-
-/// A doomed row as one shell word, with no exceptions.
-///
-/// `ssh::sh_quote` deliberately leaves a leading `~/` UNQUOTED, because
-/// `-v ~/data:/app` is how a user names the server's home and the tilde
-/// has to survive to the far shell. A doomed row is a path inside the
-/// workspace and must never expand to anything else: a directory really
-/// may be named `~`, and that hole would aim the `rm` at the remote home
-/// directory instead. Quoted whole, it cannot.
-fn quoted_row(path: &str) -> String {
-    format!("'{}'", path.replace('\'', "'\\''"))
-}
-
-/// What a removal round actually achieved.
-struct Removal {
-    /// Files and directories together, for the summary line.
-    count: usize,
-    /// The doomed FILES the server really lost.
-    files: Vec<String>,
-    /// The doomed DIRECTORIES the server really lost.
-    dirs: Vec<String>,
-    /// Doomed FILES the server still holds: listed for deletion, not
-    /// applied. `status` and `doctor` read this number, so reporting it
-    /// as zero is the workspace quietly drifting while both say it is
-    /// clean. Directories are deliberately not counted — a `rmdir` the
-    /// container's own work refused is the right answer, not a deletion
-    /// anyone is waiting for.
-    kept_files: usize,
-}
-
-/// Read the script's answer: the count, and — by subtraction from what it
-/// says it KEPT — the paths that really went. Every ledger row is
-/// newline-free (walk.rs), so a marker plus the path is one unambiguous
-/// line.
-///
-/// The trailing `DELETED` line is the receipt, and without it nothing is
-/// un-claimed. Subtracting from a truncated answer would read silence as
-/// "all of them went" and hand the workspace a set of files with nobody
-/// claiming them — the failure this whole module is here to prevent, in
-/// the one place that has real licence to remove a row.
-fn parse_removal(stdout: &str, doomed: &[String], doomed_dirs: &[String]) -> Removal {
-    let mut finished = None;
-    let mut kept_files: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-    let mut kept_dirs: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-    for line in stdout.lines() {
-        if let Some(rest) = line.strip_prefix("ULAK_KEPT_FILE ") {
-            kept_files.insert(rest);
-        } else if let Some(rest) = line.strip_prefix("ULAK_KEPT_DIR ") {
-            kept_dirs.insert(rest);
-        } else if let Some(rest) = line.strip_prefix("DELETED ") {
-            finished = Some(rest.trim().parse().unwrap_or(0));
-        }
-    }
-    let Some(count) = finished else {
-        return Removal {
-            count: 0,
-            files: Vec::new(),
-            dirs: Vec::new(),
-            // No receipt is no confirmation, so every doomed file is
-            // still up there as far as anyone here knows.
-            kept_files: doomed.len(),
-        };
-    };
-    let files: Vec<String> = doomed
-        .iter()
-        .filter(|p| !kept_files.contains(p.as_str()))
-        .cloned()
-        .collect();
-    Removal {
-        count,
-        kept_files: doomed.len() - files.len(),
-        files,
-        dirs: doomed_dirs
-            .iter()
-            .filter(|d| !kept_dirs.contains(d.as_str()))
-            .cloned()
-            .collect(),
-    }
-}
-
 /// Doctor's pre-flight push: transfers content, NEVER deletes anything.
 /// The bool reports whether server-side deletions are pending.
 ///
@@ -4480,169 +3726,6 @@ fn rescanned_plan(
     Ok(Some((plan, scopes)))
 }
 
-/// Enumerate only footprint roots, without following symlinks. `find`
-/// supplies names, never ownership or deletion decisions. The byte index
-/// in selection.rs makes those decisions locally. Directory exclusions
-/// are pruned remotely so a protected database or ignored dependency tree
-/// is not scanned merely to discover that none of it may come home.
-fn remote_files(
-    project: &Project,
-    fp: &Footprint,
-    ssh: &Ssh,
-    excludes: &[Vec<u8>],
-    deadline: &crate::proc::Budget,
-) -> Result<Vec<u8>> {
-    let (cmd, script) = inventory_command(project, fp, ssh, excludes);
-    inventory_run(cmd, script, ssh.dest.clone(), deadline)
-}
-
-/// The same listing, started beside the survey's hashing (see `Survey`).
-fn inventory_in_background(
-    project: &Project,
-    fp: &Footprint,
-    ssh: &Ssh,
-    excludes: &[Vec<u8>],
-    deadline: &crate::proc::Budget,
-) -> std::thread::JoinHandle<Result<Vec<u8>>> {
-    let (cmd, script) = inventory_command(project, fp, ssh, excludes);
-    let dest = ssh.dest.clone();
-    let limit = deadline.remaining().min(crate::proc::SCRIPT);
-    std::thread::spawn(move || inventory_run(cmd, script, dest, &crate::proc::Budget::new(limit)))
-}
-
-fn inventory_command(
-    project: &Project,
-    fp: &Footprint,
-    ssh: &Ssh,
-    excludes: &[Vec<u8>],
-) -> (Command, String) {
-    let script = inventory_script(
-        &project.remote_dir(),
-        &project.sync_rules().protect,
-        fp,
-        excludes,
-    );
-    let mut cmd = ssh.command();
-    cmd.arg("--").arg(&ssh.dest).arg("sh -s");
-    (cmd, script)
-}
-
-fn inventory_run(
-    mut cmd: Command,
-    script: String,
-    dest: String,
-    deadline: &crate::proc::Budget,
-) -> Result<Vec<u8>> {
-    let out = crate::proc::run_bounded(
-        &mut cmd,
-        Some(script.into_bytes()),
-        deadline.remaining().min(crate::proc::SCRIPT),
-    )?;
-    crate::audit::record_command("ssh", &cmd, out.status.code());
-    if out.timed_out || !out.status.success() {
-        return Err(fail!(
-            "cannot list sync candidates on {}: {}",
-            dest,
-            String::from_utf8_lossy(&out.stderr).trim()
-        )
-        .now(format!(
-            "check the connection: ssh {} true",
-            sh_quote(&dest)
-        ))
-        .now("rerun ulak sync when the server is available")
-        .into_err());
-    }
-    Ok(out.stdout)
-}
-
-fn inventory_script(
-    remote_dir: &str,
-    protect: &[String],
-    fp: &Footprint,
-    excludes: &[Vec<u8>],
-) -> String {
-    let (roots, pruned) = inventory_scope(protect, fp, excludes);
-    // find -path has glob syntax even when its argv word is shell-quoted.
-    let literal = |p: &str| -> String {
-        p.chars()
-            .flat_map(|c| {
-                if "\\*?[]".contains(c) {
-                    vec!['\\', c]
-                } else {
-                    vec![c]
-                }
-            })
-            .collect()
-    };
-    let mut prune = "-name .ulak-partial".to_string();
-    for p in pruned {
-        prune.push_str(&format!(
-            " -o -path {}",
-            sh_quote(&literal(&format!("./{p}")))
-        ));
-    }
-    let mut script = format!("cd {} || exit\n", sh_quote(remote_dir));
-    for root in roots {
-        let root = sh_quote(&root);
-        script.push_str(&format!("if [ -e {root} ] || [ -L {root} ]; then find {root} \\( {prune} \\) -prune -o ! -type d -print0 || exit; fi\n"));
-    }
-    script
-}
-
-fn inventory_scope(
-    protect: &[String],
-    fp: &Footprint,
-    excludes: &[Vec<u8>],
-) -> (
-    std::collections::BTreeSet<String>,
-    std::collections::BTreeSet<String>,
-) {
-    use std::collections::BTreeSet;
-    let mut roots: BTreeSet<String> = fp
-        .sync_dirs()
-        .iter()
-        .filter_map(|p| crate::invocation::anchor_rel(&fp.anchor, p))
-        .map(|p| {
-            if p == "." {
-                ".".to_string()
-            } else {
-                format!("./{p}")
-            }
-        })
-        .collect();
-    if fp.whole_anchor {
-        roots.insert(".".to_string());
-    }
-    for e in &fp.entries {
-        if !e.is_dir
-            && e.exists
-            && let Some(p) = crate::invocation::anchor_rel(&fp.anchor, &e.local)
-        {
-            roots.insert(format!("./{p}"));
-        }
-    }
-    if roots.contains(".") {
-        roots = BTreeSet::from([".".to_string()]);
-    }
-    let mut pruned: BTreeSet<String> = protect
-        .iter()
-        .filter_map(|p| walk::protect_entry(p))
-        .collect();
-    for p in excludes {
-        if let Ok(p) = std::str::from_utf8(p)
-            && fp.anchor.join(p).is_dir()
-        {
-            pruned.insert(p.to_string());
-        }
-    }
-    roots.retain(|root| {
-        !pruned
-            .iter()
-            .any(|p| walk::protect_covers(p, root.strip_prefix("./").unwrap_or(root)))
-    });
-    (roots, pruned)
-}
-
 fn confirm_deletions(doomed: &[String], budget: crate::config::DeleteBudget) -> Result<bool> {
     if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
         return Ok(false);
@@ -4672,12 +3755,6 @@ fn confirm_deletions(doomed: &[String], budget: crate::config::DeleteBudget) -> 
 }
 
 // ─── rsync invocation ───────────────────────────────────────────────────
-
-#[derive(Debug, PartialEq)]
-enum Event {
-    Push(String),
-    Delete(String),
-}
 
 /// Which way the bytes move. The filter chain is identical both ways —
 /// protected data and ignored noise are as unwelcome coming down as
@@ -4988,40 +4065,6 @@ impl Pass {
     }
 }
 
-/// The %i itemize field is exactly 11 chars (protocol >= 30, guaranteed
-/// by the rsync >= 3.2 floor) plus one separator space — fixed-width
-/// splitting keeps names with leading spaces intact.
-fn parse_itemized(stdout: &str) -> Vec<Event> {
-    let mut events = Vec::new();
-    for line in stdout.lines() {
-        let (Some(flags), Some(path)) = (line.get(..12), line.get(12..)) else {
-            continue;
-        };
-        if path.is_empty() || !flags.ends_with(' ') {
-            continue;
-        }
-        if flags.starts_with("*deleting") {
-            events.push(Event::Delete(path.trim_end_matches('/').to_string()));
-            continue;
-        }
-        let f = flags.as_bytes();
-        // '<' SENT to the remote — ulak always pushes, so this is the
-        // common case and missing it made every sync report "0 changes"
-        // (and watch look asleep). '>' received, 'c' created locally on
-        // the receiver (dirs, symlinks), 'h' hard-linked.
-        if matches!(f[0], b'<' | b'>' | b'c' | b'h') {
-            // Symlink lines read "name -> target"; keep just the name.
-            let path = if f[1] == b'L' {
-                path.split(" -> ").next().unwrap_or(path)
-            } else {
-                path
-            };
-            events.push(Event::Push(path.to_string()));
-        }
-    }
-    events
-}
-
 /// List what moved. The SUMMARY is deliberately separate: deletions are
 /// decided after the push (from the ledger), so summarising here would
 /// announce "0 deletions" and then print the deletions underneath it.
@@ -5077,489 +4120,13 @@ fn budget_note(budget: crate::config::DeleteBudget) -> Option<String> {
         .then(|| format!("deletion budget: {}", crate::config::UNLIMITED))
 }
 
-/// What `ensure_workspace` found on the server, as far as the ledger is
-/// concerned. A re-layout empties the workspace directory, and a claim
-/// about a file that is no longer there is worse than no claim at all —
-/// it is what the pull would refuse to bring home.
-#[derive(Debug, PartialEq, Clone, Copy)]
-enum Layout {
-    /// The workspace on the server is the one we left there.
-    Kept,
-    /// The anchor moved, so the directory was removed and remade empty.
-    Relaid,
-}
-
-/// The same preparation `run_sync` does first, for a command that has
-/// nothing to push but is still going to touch the tree on the server.
-///
-/// `run_sync` was the only way in, so a run that named no local path
-/// skipped it — and with it the one check that says the workspace
-/// directory is ours. `docker run --cidfile x.cid` then went straight
-/// to `mkdir -p` and `rm -f` inside a directory no manifest had been
-/// read from.
-pub fn claim_workspace(ssh: &Ssh, project: &Project) -> Result<()> {
-    ensure_workspace(ssh, project)?;
-    Ok(())
-}
-
-/// Whether the server holds this workspace's project directory, asked
-/// without creating it: a dry run must not do what `ensure_workspace`
-/// does, and baseline.py cannot open a directory that is not there.
-fn workspace_exists(ssh: &Ssh, project: &Project) -> Result<bool> {
-    let out = ssh.run_checked(
-        &format!(
-            "if [ -d {} ]; then echo present; fi",
-            sh_quote(&project.remote_dir())
-        ),
-        "checking the workspace",
-    )?;
-    Ok(out.stdout.trim_ascii() == b"present")
-}
-
-/// Create the 0700 workspace tree AND settle the identity contract in one
-/// round: write our manifest if none exists, then read whichever one is
-/// there and verify it belongs to us before anything mutates.
-fn ensure_workspace(ssh: &Ssh, project: &Project) -> Result<Layout> {
-    let remote_dir = project.remote_dir();
-    let base = ".ulak/workspaces";
-    let namespace_dir = project.remote_namespace_root();
-    let workspace_dir = project.remote_workspace_root();
-    let manifest_path = project.remote_manifest_path();
-    let id = project.workspace_id();
-    let state = project.state_key(&ssh.dest);
-    // The UUID this machine already minted, or one it would mint. It is
-    // NOT persisted yet: which of the two is ours depends on what the
-    // server turns out to be holding, and that is only known below.
-    // A declared identity stands in for this machine's memory. It is not
-    // a bypass: `verify_owner` below still refuses a workspace belonging
-    // to another project. It only answers the one question the server
-    // cannot — "is that one mine?" — which otherwise stops a second CI
-    // run dead, since the fresh state directory has no claim to compare.
-    let declared = crate::config::declared_workspace_uuid()?;
-    let remembered = crate::invocation::recorded_uuid(id);
-    let identity = declared_identity(declared.as_deref(), remembered.as_deref());
-    if let Some(fresh) = identity.record {
-        crate::invocation::record_uuid(id, fresh);
-    }
-    let recorded = identity.known;
-    let mine = match recorded {
-        Some(u) => u.to_string(),
-        None => crate::hashid::uuid_v4()?,
-    };
-    let candidate = crate::manifest::Manifest::candidate(project, &ssh.dest, mine.clone())?;
-    let candidate_json = serde_json::to_string(&candidate).context("cannot serialize manifest")?;
-
-    // No `--` separator: busybox tools lack it, and these paths are ours
-    // (always ".ulak/workspaces/..." — never dash-led).
-    // The previous transfer leases are retired in this same round trip:
-    // every full push passes through here, and rsync must never write
-    // behind a helper that is still applying an earlier batch (stream.rs).
-    let script = format!(
-        "umask 077 && mkdir -p {dir} && chmod 700 {b} {ns} {ws} {dir} && \
-         if [ -f {m} ]; then cat {m}; else printf '%s' {json} > {m} && cat {m}; fi && {fence}",
-        dir = sh_quote(&remote_dir),
-        b = sh_quote(base),
-        ns = sh_quote(&namespace_dir),
-        ws = sh_quote(&workspace_dir),
-        m = sh_quote(&manifest_path),
-        json = sh_quote(&candidate_json),
-        fence = crate::stream::fence_script(&workspace_dir),
-    );
-    let out = ssh.run_checked(&script, "preparing the workspace")?;
-    let clean = crate::management::root_command(project, &["clean"]);
-    let sync = crate::management::root_command(project, &["sync"]);
-    let existing = crate::manifest::parse(&out.stdout, &clean, &sync)?;
-    existing.verify_owner(&candidate, &clean, &sync)?;
-    if recorded.is_none() {
-        // Read BEFORE mark_synced below, or every first sync would look
-        // like an upgrade of a workspace this machine already owned.
-        let ours_before = crate::invocation::ever_synced(&state);
-        let settled = match settle_uuid(&mine, &existing.uuid, ours_before) {
-            Owner::Ours => mine.clone(),
-            Owner::Adopt => existing.uuid.clone(),
-            Owner::Ambiguous => adopt_or_refuse(&existing, &ssh.dest, &mine, id, project)?,
-        };
-        crate::invocation::record_uuid(id, &settled);
-    }
-    let mut layout = Layout::Kept;
-    if !existing.anchor.is_empty() && existing.anchor != candidate.anchor {
-        // Anchors only ever widen — `invocation::workspace_anchor` is
-        // monotone — so a server anchor that CONTAINS this one is never
-        // a layout this invocation should be making. It means the record
-        // it widened against was not current, and there are two ways to
-        // get there: the local state directory is gone (so there was
-        // nothing to widen against), or another ulak settled a wider
-        // anchor in between — the record is read before the workspace
-        // lock is taken and written under it, so two commands started
-        // together both read the old one.
-        //
-        // Relaying out here would `rm -rf` the wider layout the other
-        // side had just pushed, `protect` and all, or — with no terminal
-        // to ask in — refuse in a way that reads like the workspace is
-        // broken. Neither is true: the server is right and this
-        // invocation's paths are simply computed against the wrong base.
-        // Writing the server's anchor down is the whole repair; the same
-        // command run again widens to it and agrees.
-        if server_holds_the_wider_anchor(&existing.anchor, &candidate.anchor) {
-            crate::invocation::record_anchor(id, std::path::Path::new(&existing.anchor));
-            return Err(anchor_moved_under_us(&existing.anchor));
-        }
-        relayout(ssh, project, &existing.anchor, &candidate, &candidate_json)?;
-        layout = Layout::Relaid;
-    }
-    // What the server is laid out under, now that this round has settled
-    // it. Read back by `invocation::workspace_anchor`, so the next
-    // command — which may compute a NARROWER anchor for the same
-    // workspace — widens to this one instead of asking for a relayout
-    // that would undo this one's.
-    crate::invocation::record_anchor(id, &project.anchor);
-    crate::invocation::mark_synced(&state);
-    Ok(layout)
-}
-
-/// What a declaration means for this run: the uuid to proceed under, and
-/// the claim this machine still has to write down.
-#[derive(Debug, PartialEq, Eq)]
-struct Identity<'a> {
-    /// `None` is a workspace this machine can name no uuid for — one has
-    /// to be minted and then settled against the server.
-    known: Option<&'a str>,
-    /// `None` is nothing to write: the state directory already says this.
-    record: Option<&'a str>,
-}
-
-/// The declaration is this machine's memory when it has none, and it is
-/// written down as well as used — a runner whose state DOES survive then
-/// keeps reaching the same workspace once the variable is taken back out
-/// of the pipeline.
-///
-/// Writing it down again unchanged is not free: `record_uuid` truncates
-/// before it writes, so every needless rewrite is a window in which
-/// another ulak reads no claim at all — and a claim read as absent is
-/// what sends a machine to the ownership question below.
-fn declared_identity<'a>(declared: Option<&'a str>, recorded: Option<&'a str>) -> Identity<'a> {
-    let Some(declared) = declared else {
-        return Identity {
-            known: recorded,
-            record: None,
-        };
-    };
-    Identity {
-        known: Some(declared),
-        record: (recorded != Some(declared)).then_some(declared),
-    }
-}
-
-/// Who the workspace on the server belongs to, for a machine that has no
-/// record of it.
-#[derive(Debug, PartialEq)]
-enum Owner {
-    /// The server carries the uuid we just proposed: we created this
-    /// workspace moments ago.
-    Ours,
-    /// The server's manifest predates the local record and this machine
-    /// HAS synced this workspace before — a v0.3 workspace of our own. Adopt
-    /// it rather than declaring our own project foreign to itself.
-    Adopt,
-    /// The server carries a stranger's uuid and this machine has never
-    /// synced the workspace. Nothing on the server can settle this: two
-    /// machines sharing a username and a checkout path produce an
-    /// identical identity AND an identical local_root, which is exactly
-    /// why `verify_owner` waves them both through. Only a human knows.
-    Ambiguous,
-}
-
-/// `synced_before` is the only discriminator that exists here, and it is
-/// not always present — a machine whose state directory was reset has
-/// lost it while its workspace on the server lives on. That case used to
-/// resolve silently to "not mine", which locked the workspace away behind a
-/// message whose only way out was `ulak clean`, i.e. destroying it.
-/// Measured on a real project: a v0.3 workspace this very machine had
-/// created was declared foreign, and the honest answer — "that is mine,
-/// take it back" — did not exist anywhere in the product.
-fn settle_uuid(mine: &str, on_server: &str, synced_before: bool) -> Owner {
-    if on_server == mine {
-        Owner::Ours
-    } else if synced_before {
-        Owner::Adopt
-    } else {
-        Owner::Ambiguous
-    }
-}
-
-/// Ask the human standing here, or stop and say why.
-///
-/// The decision is recorded once and forever after, so it must never be
-/// made by a process nobody is watching: a service with no terminal that
-/// guessed "not mine" would settle the question before its owner ever
-/// saw it — which is precisely how a workspace ends up unreachable except
-/// by deleting it.
-fn adopt_or_refuse(
-    existing: &crate::manifest::Manifest,
-    dest: &str,
-    mine: &str,
-    id: &str,
-    project: &Project,
-) -> Result<String> {
-    use std::io::IsTerminal;
-    let sync = crate::management::root_command(project, &["sync"]);
-    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
-        return Err(fail!(
-            "the workspace for this project already exists on {dest}, created by an Ulak installation that left no record on this machine"
-        )
-        .now(format!(
-            "run this in a terminal, where it can ask you once: {sync}"
-        ))
-        .into_err());
-    }
-    ui::warn(&format!(
-        "this project already has a workspace on {dest}, and this machine has no record of creating it"
-    ));
-    ui::dim(&format!(
-        "it says it was made for {} — that is either THIS machine before its state was reset, or a second machine using the same checkout path",
-        existing.local_root
-    ));
-    ui::dim("adopting means this machine maintains it; refusing means Ulak leaves it alone");
-    if ui::confirm("Is that workspace yours? Adopt it")? {
-        Ok(existing.uuid.clone())
-    } else {
-        ui::warn("left alone — Ulak will not sync or tunnel that workspace from here");
-        if let Some(claim) = crate::intent::workspace_dir_path(id).map(|d| d.join("uuid")) {
-            ui::dim(&format!(
-                "to change your mind: rm {}   then: {sync}",
-                claim.display(),
-            ));
-        }
-        Ok(mine.to_string())
-    }
-}
-
-/// The footprint reached outside its old base, so the anchor moved and
-/// every synced path now sits at a different depth. No silent move.
-/// Doing it quietly would leave a full shadow copy of the old layout
-/// behind — the workspace would double in size and `compose` would keep
-/// reading the stale half.
-fn relayout(
-    ssh: &Ssh,
-    project: &Project,
-    old_anchor: &str,
-    candidate: &crate::manifest::Manifest,
-    candidate_json: &str,
-) -> Result<()> {
-    ui::warn(&format!(
-        "this project now reaches outside its old workspace base:\n  was: {old_anchor}\n  now: {}",
-        candidate.anchor
-    ));
-    ui::dim("the server copy has to be laid out again — local files are not touched");
-    // Which was the whole of what this prompt used to say, and alone it
-    // is misleading in the one direction that costs something. The
-    // `rm -rf` below empties the entire remote workspace, and `protect`
-    // names precisely the paths that live there and NOWHERE else: a
-    // database directory the container writes and ulak deliberately
-    // never pushes, never deletes and never pulls home. "Local files are
-    // not touched" is true of those too, and useless — there is no local
-    // copy to be touched. Naming them is the difference between a
-    // question somebody can answer and one they can only agree to.
-    // Where the server holds them now: under the layout being replaced.
-    let protect = walk::rebase(
-        &project.config.sync,
-        &project.inv.project_dir,
-        std::path::Path::new(old_anchor),
-    )
-    .protect;
-    if !protect.is_empty() {
-        ui::warn(&format!(
-            "server-owned data is emptied with it, and nothing here holds a copy: {}",
-            protect.join(", ")
-        ));
-        ui::dim(&format!(
-            "copy it off first if you need it, e.g.: scp -r {}:{}/{} .",
-            ssh.dest,
-            project.remote_dir_shown(),
-            protect[0]
-        ));
-    }
-    if !ui::confirm("re-lay out the workspace on the server?")? {
-        let sync = crate::management::root_command(project, &["sync"]);
-        return Err(relayout_refused(&sync));
-    }
-    let script = relayout_script(
-        &project.remote_dir(),
-        &project.remote_manifest_path(),
-        candidate_json,
-    );
-    ssh.run_checked(&script, "re-laying out the workspace")?;
-    ui::ok("workspace re-laid out — the next sync fills it");
-    Ok(())
-}
-
-/// Saying no to the re-layout stops the sync, and stopping is only half
-/// an answer.
-///
-/// Whoever refuses is standing at a terminal with a question they did
-/// not expect, and both ways out are real: run it again and say yes, or
-/// keep the old layout by making the reference relative to the project
-/// again. Without the second one, "no" reads as a dead end and the only
-/// way anybody finds out otherwise is by reading this file.
-/// Does the server's anchor CONTAIN the one this invocation computed?
-///
-/// Split out so the decision can be tested without a server, the same
-/// reason `invocation::widen` is split from the read around it. Both are
-/// ancestors of the same project root — the workspace id hashes that
-/// root, so one anchor cannot be a stranger to the other — which is what
-/// makes "contains" the only question worth asking.
-fn server_holds_the_wider_anchor(server: &str, ours: &str) -> bool {
-    !server.is_empty() && std::path::Path::new(ours).starts_with(std::path::Path::new(server))
-}
-
-/// The server is laid out under a wider base than this command worked
-/// out for itself, so its paths would land beside the tree instead of
-/// in it. Nothing is broken and nothing needs re-laying out.
-fn anchor_moved_under_us(server_anchor: &str) -> anyhow::Error {
-    fail!(
-        "this workspace is laid out under {server_anchor} on the server, which is wider than this command worked out on its own"
-    )
-    .now("run the same command again — that base is written down now, and the next run uses it")
-    .into_err()
-}
-
-fn relayout_refused(sync: &str) -> anyhow::Error {
-    fail!(
-        "sync stopped: the workspace still uses the old layout, so the new reference would be missing on the server"
-    )
-    .now(format!("rerun and confirm: {sync}"))
-    .now("or keep the old layout by making the reference relative to the project again")
-    .into_err()
-}
-
-/// The one `rm -rf` ulak ever aims at a workspace, built where it can be
-/// read as a whole and asserted on. It empties the workspace DIRECTORY
-/// and immediately writes the new manifest back, so a link that dies
-/// mid-round leaves a workspace whose manifest still describes it —
-/// never an anchor-less directory the next run would have to guess at.
-fn relayout_script(remote_dir: &str, manifest_path: &str, candidate_json: &str) -> String {
-    format!(
-        "umask 077 && rm -rf {dir} && mkdir -p {dir} && chmod 700 {dir} && printf '%s' {json} > {m}",
-        dir = sh_quote(remote_dir),
-        m = sh_quote(manifest_path),
-        json = sh_quote(candidate_json),
-    )
-}
-
-fn map_rsync_failure(
-    code: Option<i32>,
-    stderr: &str,
-    ssh: &Ssh,
-    sync: &str,
-    doctor: &str,
-) -> anyhow::Error {
-    let stderr = stderr.trim();
-    let brief: String = stderr.lines().take(4).collect::<Vec<_>>().join("\n  ");
-    if stderr.contains("command not found") || stderr.contains("No such file") && code == Some(127)
-    {
-        return fail!("the server has no usable rsync")
-            .now(format!(
-                "install it: ssh {} 'apt-get install -y rsync'  (or your distro's equivalent)",
-                ssh.dest
-            ))
-            .now(format!("then verify with: {doctor}"))
-            .into_err();
-    }
-    // 30: rsync's own --timeout=60 fired. The transfer was alive when it
-    // started, so this is a link that went away mid-flight, not a setup
-    // problem — say that instead of sending the user to doctor.
-    if code == Some(30) {
-        return fail!(
-            "the transfer to {} stalled for 60 seconds and rsync gave up",
-            ssh.dest
-        )
-        .now(format!(
-            "check the link: ssh -o ConnectTimeout=10 {} true",
-            ssh.dest
-        ))
-        .now(format!(
-            "nothing was deleted; rerun when the connection is back: {sync}"
-        ))
-        .into_err();
-    }
-    if code == Some(12) || stderr.contains("protocol") {
-        return fail!("rsync protocol error talking to {}:\n  {brief}", ssh.dest)
-            .now(format!(
-                "check the remote rsync version (need >= 3.2): {doctor}"
-            ))
-            .into_err();
-    }
-    if stderr.contains("No space left") {
-        return fail!("the server disk filled up mid-sync:\n  {brief}")
-            .now(format!(
-                "free space, e.g.: ssh {} 'docker system df && docker system prune'",
-                ssh.dest
-            ))
-            .into_err();
-    }
-    fail!(
-        "rsync failed (exit {}):\n  {brief}",
-        code.map(|c| c.to_string()).unwrap_or_else(|| "?".into())
-    )
-    .now(format!("test the connection: ssh {} true", ssh.dest))
-    .now(format!("run the preflight checks: {doctor}"))
-    .into_err()
-}
-
-// ─── local rsync discovery ──────────────────────────────────────────────
-
-/// ulak prefers Homebrew's rsync EXPLICITLY: on macOS, bare `rsync`
-/// can resolve to Apple's openrsync (protocol 29 — unusable), and PATH
-/// order differs per shell. Design decision, not an accident.
-const RSYNC_CANDIDATES: &[&str] = &["/opt/homebrew/bin/rsync", "/usr/local/bin/rsync", "rsync"];
-
-pub fn local_rsync() -> Result<PathBuf> {
-    static FOUND: OnceLock<Option<PathBuf>> = OnceLock::new();
-    FOUND
-        .get_or_init(|| {
-            RSYNC_CANDIDATES.iter().find_map(|c| {
-                rsync_version(c)
-                    .filter(|v| *v >= (3, 2))
-                    .map(|_| PathBuf::from(c))
-            })
-        })
-        .clone()
-        .ok_or_else(|| {
-            fail!("no rsync >= 3.2 found on this machine (Apple's openrsync is not enough)")
-                .now("macOS: brew install rsync")
-                .now("linux: apt-get install rsync  (or your distro's equivalent)")
-                .into_err()
-        })
-}
-
-pub fn rsync_version(bin: &str) -> Option<(u32, u32)> {
-    let mut cmd = Command::new(bin);
-    cmd.arg("--version");
-    let out = crate::proc::run_bounded(&mut cmd, None, crate::proc::PROBE).ok()?;
-    if !out.status.success() || out.timed_out {
-        return None;
-    }
-    parse_rsync_version(&String::from_utf8_lossy(&out.stdout))
-}
-
-pub fn parse_rsync_version(text: &str) -> Option<(u32, u32)> {
-    // "rsync  version 3.4.4  protocol version 32"
-    // openrsync: "openrsync: protocol version 29\nrsync version 2.6.9 ..."
-    let line = text.lines().find(|l| l.contains("version"))?;
-    if line.contains("openrsync") {
-        return Some((0, 0));
-    }
-    let ver = line
-        .split_whitespace()
-        .skip_while(|w| *w != "version")
-        .nth(1)?;
-    let mut it = ver.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
-    Some((it.next()?, it.next().unwrap_or(0)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::inventory::inventory_script;
+    use crate::preview::{DeletionPreview, preview_deletions};
+    use crate::removal::tests::run_removal;
+    use crate::resolve::resolution;
 
     /// Atomic saves change the containing directory's mtime. After the leaf
     /// was acknowledged, that alone must not schedule another full-tree sync.
@@ -5823,161 +4390,6 @@ mod tests {
         assert!(
             changed_leaves(root, &session, &std::collections::BTreeSet::from([file])).is_none()
         );
-    }
-
-    /// Run a removal round the way the server runs it: `sh -s` with the
-    /// script on stdin (ssh.rs:script_attempt), in a real directory.
-    ///
-    /// The script is the only part of a deletion that a filename gets to
-    /// influence, so it is tested against a shell rather than by reading
-    /// the text back — a claim about what `sh` does with a name is worth
-    /// exactly as much as the shell's answer to it.
-    fn run_removal(
-        dir: &std::path::Path,
-        home: &std::path::Path,
-        doomed: &[&str],
-        doomed_dirs: &[&str],
-    ) -> String {
-        let own = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
-        let script = removal_script(&dir.to_string_lossy(), &own(doomed), &own(doomed_dirs));
-        let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-s").env("HOME", home);
-        let out = crate::proc::run_bounded(&mut cmd, Some(script.into_bytes()), crate::proc::PROBE)
-            .expect("a shell to run the removal script");
-        String::from_utf8_lossy(&out.stdout).into_owned()
-    }
-
-    fn touch(path: &std::path::Path) {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).unwrap();
-        }
-        std::fs::write(path, b"x").unwrap();
-    }
-
-    /// A filename is data, and the payload has to carry it as data.
-    ///
-    /// The doomed lists used to travel as the bodies of quoted heredocs.
-    /// A file named exactly `ULAK_DOOMED` — legal, synced without a
-    /// murmur by walk.rs, and sorted ahead of most rows by the BTreeSet
-    /// the list comes from — ended the heredoc on its own line. Every
-    /// remaining doomed path was then read by the far shell as a COMMAND
-    /// with the workspace as its cwd: the deletions after it silently
-    /// did not happen, and a row spelling a script ran instead.
-    #[test]
-    fn no_filename_can_end_the_removal_payload_or_become_a_command() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path();
-        // `touch pwned` is a legal filename. Read as a command it makes
-        // a file called `pwned`, which is the whole proof: nothing in a
-        // doomed list may ever be executed.
-        for name in ["ULAK_DOOMED", "touch pwned", "after.txt"] {
-            touch(&dir.join(name));
-        }
-        let out = run_removal(
-            dir,
-            dir,
-            &["ULAK_DOOMED", "touch pwned", "after.txt"],
-            &["ULAK_DOOMED_DIRS"],
-        );
-
-        assert!(
-            !dir.join("pwned").exists(),
-            "a doomed row was executed as a command: {out}"
-        );
-        for name in ["ULAK_DOOMED", "touch pwned", "after.txt"] {
-            assert!(
-                !dir.join(name).exists(),
-                "{name} survived the removal round: {out}"
-            );
-        }
-        assert!(out.contains("DELETED 3"), "wrong receipt: {out}");
-        assert!(
-            !out.contains("ULAK_KEPT"),
-            "nothing here should have been kept: {out}"
-        );
-    }
-
-    /// Two dots in a name are not a way out of the workspace.
-    ///
-    /// The guard was `*..*`, a substring test: `v1..v2.patch` and
-    /// `2024..2025.csv` are legal names that sync fine, and deleting one
-    /// locally left it doomed on every sync forever — reported as kept,
-    /// counted as zero pending, so `status` and `doctor` both called the
-    /// workspace clean while it held a file the project had removed.
-    /// What the guard is actually for is a `..` PATH COMPONENT, and that
-    /// still has to be refused whole.
-    #[test]
-    fn a_legal_name_with_two_dots_is_retired_and_a_real_traversal_is_not() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ws = tmp.path().join("workspace");
-        std::fs::create_dir_all(ws.join("sub")).unwrap();
-        touch(&ws.join("v1..v2.patch"));
-        touch(&ws.join("2024..2025.csv"));
-        touch(&ws.join("sneak.txt"));
-        touch(&tmp.path().join("outside.txt"));
-
-        let out = run_removal(
-            &ws,
-            tmp.path(),
-            &[
-                "v1..v2.patch",
-                "2024..2025.csv",
-                "../outside.txt",
-                "sub/../sneak.txt",
-                "/etc/passwd",
-                "..",
-            ],
-            &[],
-        );
-
-        assert!(
-            !ws.join("v1..v2.patch").exists() && !ws.join("2024..2025.csv").exists(),
-            "a legal name with two dots must be retirable: {out}"
-        );
-        assert!(
-            tmp.path().join("outside.txt").exists() && ws.join("sneak.txt").exists(),
-            "a `..` component must never reach the rm: {out}"
-        );
-        assert!(tmp.path().join("workspace").exists(), "`..` itself ran");
-        for kept in [
-            "ULAK_KEPT_FILE ../outside.txt",
-            "ULAK_KEPT_FILE sub/../sneak.txt",
-            "ULAK_KEPT_FILE /etc/passwd",
-            "ULAK_KEPT_FILE ..",
-        ] {
-            assert!(out.contains(kept), "missing {kept} in: {out}");
-        }
-        assert!(out.contains("DELETED 2"), "wrong receipt: {out}");
-    }
-
-    /// A row that reads like a home path is still a path in the
-    /// workspace.
-    ///
-    /// `ssh::sh_quote` leaves a leading `~/` unquoted on purpose, so
-    /// `-v ~/data:/app` still names the server's home. A workspace may
-    /// legally hold a directory called `~`, and quoting these rows that
-    /// way would aim the `rm` at the remote home directory instead —
-    /// where the `case` guard would refuse it, leaving the real file
-    /// undeletable forever.
-    #[test]
-    fn a_row_that_looks_like_a_home_path_stays_inside_the_workspace() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ws = tmp.path().join("workspace");
-        let home = tmp.path().join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        touch(&home.join("notes.txt"));
-        touch(&ws.join("~/notes.txt"));
-
-        let out = run_removal(&ws, &home, &["~/notes.txt"], &[]);
-        assert!(
-            home.join("notes.txt").exists(),
-            "the removal escaped into $HOME: {out}"
-        );
-        assert!(
-            !ws.join("~/notes.txt").exists(),
-            "the workspace's own file was not retired: {out}"
-        );
-        assert!(out.contains("DELETED 1"), "wrong receipt: {out}");
     }
 
     /// The ledger's read-modify-write is only safe because the caller
@@ -6262,50 +4674,6 @@ mod tests {
         line.starts_with("//") || line.starts_with("*") || line.starts_with("/*")
     }
 
-    #[test]
-    fn itemize_parsing() {
-        // Real push output: rsync marks files it SENDS with '<'. (The
-        // '>' shape here is the pull direction, kept so both are
-        // covered — reading it as the only transfer marker was a
-        // measured bug: every sync reported zero changes.)
-        let out = "<f+++++++++ new.txt\n\
-                   <f.st......  leading-space.txt\n\
-                   >f+++++++++ pulled.txt\n\
-                   cd+++++++++ sub/\n\
-                   cL+++++++++ link -> ../target\n\
-                   .d..t...... touched-dir/\n\
-                   *deleting   gone.txt\n\
-                   *deleting   olddir/\n";
-        let events = parse_itemized(out);
-        let pushes: Vec<_> = events
-            .iter()
-            .filter_map(|e| match e {
-                Event::Push(p) => Some(p.as_str()),
-                _ => None,
-            })
-            .collect();
-        let deletes: Vec<_> = events
-            .iter()
-            .filter_map(|e| match e {
-                Event::Delete(p) => Some(p.as_str()),
-                _ => None,
-            })
-            .collect();
-        // .d attr-only line skipped; symlink keeps its name, not target;
-        // fixed-width split preserves the leading space in the name.
-        assert_eq!(
-            pushes,
-            vec![
-                "new.txt",
-                " leading-space.txt",
-                "pulled.txt",
-                "sub/",
-                "link"
-            ]
-        );
-        assert_eq!(deletes, vec!["gone.txt", "olddir"]);
-    }
-
     /// The one trip the ignore rules cannot stop, and it used to be
     /// silent.
     ///
@@ -6406,25 +4774,6 @@ mod tests {
     }
 
     #[test]
-    fn a_server_anchor_that_contains_ours_is_a_stale_read_not_a_relayout() {
-        // Anchors only widen and both are ancestors of the same root, so
-        // "does the server's contain ours?" is the whole question. Yes
-        // means this invocation widened against a record that was not
-        // current — the state directory is gone, or another ulak settled
-        // a wider anchor between this one's read and its lock — and
-        // `rm -rf`-ing the server for that would destroy the wider
-        // layout the other side had just pushed.
-        assert!(server_holds_the_wider_anchor("/w", "/w/repo"));
-        assert!(server_holds_the_wider_anchor("/w", "/w/repo/deep"));
-        // A genuine widening, which is what relayout is actually for.
-        assert!(!server_holds_the_wider_anchor("/w/repo", "/w"));
-        // Component-wise: a shared prefix of NAME is not containment.
-        assert!(!server_holds_the_wider_anchor("/w/rep", "/w/repo"));
-        // A server holding no anchor makes no claim about anything.
-        assert!(!server_holds_the_wider_anchor("", "/w/repo"));
-    }
-
-    #[test]
     fn a_protect_entry_reaches_rsync_anchored_once_however_it_was_spelled() {
         // `walk::rsync_exclude_pattern` prepends the anchoring slash
         // itself, so an entry carrying its own arrived as `P //data` —
@@ -6496,85 +4845,6 @@ mod tests {
                 && ignores < footprint
                 && footprint < wall,
             "filter order broke: {args:?}"
-        );
-    }
-
-    #[test]
-    fn clients_sharing_a_namespace_keep_their_own_uuid_and_an_upgrade_adopts() {
-        // Automatic namespaces keep ordinary clients apart. Two clients
-        // can deliberately configure the same namespace, though, and if
-        // their checkout paths also match the manifest identity and
-        // local_root are IDENTICAL — so only the UUID can tell the claims
-        // apart. With two services running around the clock, the cost of
-        // getting this wrong is a permanent delete/push ping-pong.
-        // Nothing on the server can settle this one, so it is NOT
-        // decided here: it goes to whoever is standing at the terminal,
-        // and to nobody at all when there is no terminal. Measured on a
-        // real project: deciding it silently locked a workspace this very
-        // machine had created behind a message whose only way out was to
-        // destroy it.
-        assert_eq!(settle_uuid("mine", "theirs", false), Owner::Ambiguous);
-
-        // The workspace we just created carries the uuid we proposed.
-        assert_eq!(settle_uuid("mine", "mine", false), Owner::Ours);
-
-        // A v0.3 workspace of OUR OWN: the server's manifest predates the
-        // local record, and refusing it would declare our own project
-        // foreign to itself on the first upgrade.
-        assert_eq!(settle_uuid("mine", "theirs", true), Owner::Adopt);
-    }
-
-    /// The run a declaration exists for is the one with no memory of its
-    /// own: the SECOND job on a wiped runner, whose fresh state directory
-    /// would otherwise mint a uuid, fail to match the one the server kept
-    /// from the first job, and be refused — on a machine with no terminal
-    /// to answer the ownership question in.
-    ///
-    /// Repeating a claim that is already written down is not a write:
-    /// `record_uuid` truncates before it writes, so a rewrite on every
-    /// command is a window in which a concurrent ulak reads no claim at
-    /// all, which is exactly the state that asks the ownership question.
-    #[test]
-    fn a_declared_identity_is_recorded_once_and_not_rewritten_while_it_holds() {
-        assert_eq!(
-            declared_identity(Some("D-1"), None),
-            Identity {
-                known: Some("D-1"),
-                record: Some("D-1"),
-            },
-            "the wiped runner: the declaration is the only memory there is"
-        );
-        assert_eq!(
-            declared_identity(Some("D-1"), Some("D-1")),
-            Identity {
-                known: Some("D-1"),
-                record: None,
-            },
-            "already written down — saying it again only truncates the claim"
-        );
-        assert_eq!(
-            declared_identity(Some("D-2"), Some("D-1")),
-            Identity {
-                known: Some("D-2"),
-                record: Some("D-2"),
-            },
-            "the pipeline names the workspace, not a record left by an older one"
-        );
-        assert_eq!(
-            declared_identity(None, Some("U-1")),
-            Identity {
-                known: Some("U-1"),
-                record: None,
-            },
-            "nothing declared: this machine's own claim stands, untouched"
-        );
-        assert_eq!(
-            declared_identity(None, None),
-            Identity {
-                known: None,
-                record: None,
-            },
-            "a first sync mints its own uuid, and claims nothing before the server answers"
         );
     }
 
@@ -7635,76 +5905,6 @@ mod tests {
             .unwrap()
             .get(name)
             .cloned()
-    }
-
-    #[test]
-    fn a_conflict_name_is_spelled_as_the_survey_keys_it_and_never_leaves_the_project() {
-        let resolve = resolution(
-            &["./src//a.rs/".into(), "src/a.rs".into()],
-            &["b.rs".into()],
-            false,
-        )
-        .unwrap();
-        assert_eq!(
-            resolve.named().collect::<Vec<_>>(),
-            [
-                (&"src/a.rs".to_string(), KEEP_LOCAL),
-                (&"b.rs".to_string(), KEEP_REMOTE)
-            ]
-        );
-        assert!(resolution(&[], &[], false).unwrap().is_empty());
-        for (raw, why) in [
-            ("/etc/passwd", "must be relative"),
-            ("../sibling/a.rs", "may not contain .."),
-            ("src/../../a.rs", "may not contain .."),
-            (".", "names no file"),
-            ("", "names no file"),
-        ] {
-            let refused = resolution(&[raw.into()], &[], false).unwrap_err();
-            let said = ui::flatten(&refused);
-            assert!(said.contains(why), "{raw:?}: {said}");
-            assert!(said.contains("--keep-local"), "the flag as typed: {said}");
-        }
-    }
-
-    #[test]
-    fn one_file_cannot_keep_both_copies_and_a_choice_is_never_previewed() {
-        let both = resolution(&["./a.rs".into()], &["a.rs".into()], false).unwrap_err();
-        let said = ui::flatten(&both);
-        assert!(
-            said.contains("a.rs is named by both --keep-local and --keep-remote"),
-            "{said}"
-        );
-        assert!(said.contains("now:"), "a next step: {said}");
-
-        for (local, remote, flag) in [
-            (vec!["a.rs".to_string()], vec![], "--keep-local"),
-            (vec![], vec!["a.rs".to_string()], "--keep-remote"),
-        ] {
-            let said = ui::flatten(&resolution(&local, &remote, true).unwrap_err());
-            assert!(
-                said.contains(&format!("{flag} cannot be combined with --dry-run")),
-                "{said}"
-            );
-            assert!(said.contains("ulak sync --dry-run"), "{said}");
-        }
-        assert!(
-            resolution(&[], &[], true).unwrap().is_empty(),
-            "a plain preview is still a preview"
-        );
-    }
-
-    #[test]
-    fn a_protected_path_is_never_a_conflict_to_settle() {
-        let protect = vec!["data/".to_string()];
-        let inside = resolution(&[], &["data/db.sqlite".into()], false).unwrap();
-        let said = ui::flatten(&inside.refuse_protected(&protect).unwrap_err());
-        assert!(
-            said.contains("--keep-remote data/db.sqlite: the path is under [sync] protect"),
-            "{said}"
-        );
-        let outside = resolution(&["src/a.rs".into()], &[], false).unwrap();
-        outside.refuse_protected(&protect).unwrap();
     }
 
     /// `--keep-local` sends the named file over the server's diverged
@@ -9615,59 +7815,6 @@ mod tests {
         assert!(!body.contains("for ") && !body.contains("loop"), "{body}");
     }
 
-    /// The removal script keeps any row with a symlink on its way, checked
-    /// right before its `rm -f` or `rmdir -p`, even for a row the judgement
-    /// never saw restructured. Both commands resolve every component, and a
-    /// directory row under a parent the server replaced with a symlink
-    /// removed an empty directory from wherever the symlink pointed. A
-    /// symlink LEAF is still removed itself, and a kept row stays claimed.
-    #[test]
-    fn the_removal_script_keeps_every_row_with_a_symlink_on_its_way() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ws = tmp.path().join("workspace");
-        let volume = tmp.path().join("volume");
-        touch(&volume.join("a.txt"));
-        std::fs::create_dir_all(volume.join("cache")).unwrap();
-        touch(&ws.join("real/b.txt"));
-        std::fs::create_dir_all(ws.join("real/empty")).unwrap();
-        std::os::unix::fs::symlink(&volume, ws.join("data")).unwrap();
-        std::os::unix::fs::symlink(&volume, ws.join("real/link")).unwrap();
-        std::os::unix::fs::symlink(&volume, ws.join("leaf")).unwrap();
-        let files = ["data/a.txt", "leaf", "real/b.txt", "real/link/a.txt"];
-        let dirs = ["data/cache", "real/empty", "real/link/cache"];
-
-        let out = run_removal(&ws, tmp.path(), &files, &dirs);
-        assert!(
-            volume.join("a.txt").exists(),
-            "a file went through a symlink: {out}"
-        );
-        assert!(
-            volume.join("cache").is_dir(),
-            "a directory went through a symlink: {out}"
-        );
-        assert!(
-            std::fs::symlink_metadata(ws.join("leaf")).is_err(),
-            "a symlink leaf is removed itself: {out}"
-        );
-        assert!(
-            !ws.join("real/b.txt").exists() && !ws.join("real/empty").exists(),
-            "{out}"
-        );
-        for kept in [
-            "ULAK_KEPT_FILE data/a.txt",
-            "ULAK_KEPT_FILE real/link/a.txt",
-            "ULAK_KEPT_DIR data/cache",
-            "ULAK_KEPT_DIR real/link/cache",
-        ] {
-            assert!(out.lines().any(|l| l == kept), "{kept} missing: {out}");
-        }
-        let own = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
-        let removal = parse_removal(&out, &own(&files), &own(&dirs));
-        assert_eq!(removal.files, ["leaf", "real/b.txt"]);
-        assert_eq!(removal.dirs, ["real/empty"]);
-        assert_eq!(removal.kept_files, 2);
-    }
-
     /// A directory row is spared while any row under it is left alone this
     /// round, restructured or held, and only such a directory: a prefix
     /// that is not a parent (`datax` beside `data`) still goes.
@@ -10331,57 +8478,6 @@ mod tests {
         }
     }
 
-    /// The report a dry run prints: one heading per kind with every name
-    /// under it, the conflict hint spelled with this project's commands,
-    /// and a warning per file a real sync would send over a server copy
-    /// with no shared history. Nothing to do prints nothing but the
-    /// summary.
-    #[test]
-    fn a_dry_run_report_names_each_kind_under_its_own_heading() {
-        let preview = Preview {
-            push: vec!["src/".into(), "src/a.rs".into()],
-            over_history: vec!["src/a.rs".into()],
-            pull: vec!["out.log".into()],
-            delete: vec!["gone.rs".into()],
-            kept: vec!["kept: moved.rs (changed on the server)".into()],
-            conflicts: vec!["both.rs".into()],
-        };
-        let said = preview_lines(
-            &preview,
-            "ulak sync --keep-local PATH",
-            "ulak sync --keep-remote PATH",
-        );
-        let item = |s: &str| Said::Item(s.to_string());
-        let heading = |s: &str| Said::Heading(s.to_string());
-        assert_eq!(
-            said[..10],
-            [
-                heading("would push 2 to the server:"),
-                item("+ src/"),
-                item("+ src/a.rs"),
-                heading("would pull 1 from the server:"),
-                item("< out.log"),
-                heading("would delete 1 on the server:"),
-                item("- gone.rs"),
-                item("kept: moved.rs (changed on the server)"),
-                heading("would hold 1 conflict(s), keeping both copies and choosing neither:"),
-                item("! both.rs"),
-            ]
-        );
-        assert!(
-            matches!(&said[10], Said::Item(l) if l.contains("ulak sync --keep-local PATH")
-                && l.contains("ulak sync --keep-remote PATH")),
-            "{said:?}"
-        );
-        assert!(
-            matches!(&said[11], Said::Warn(l) if l.starts_with("sync: src/a.rs — no shared history")
-                && l.contains("a real sync sends")),
-            "{said:?}"
-        );
-        assert_eq!(said.len(), 12);
-        assert!(preview_lines(&Preview::default(), "", "").is_empty());
-    }
-
     /// A choice of copy is refused before a dry run connects: the
     /// preview of a sync that settles a conflict cannot be shown
     /// truthfully, so it is not shown at all. `Ssh` here names a host
@@ -10419,17 +8515,24 @@ mod tests {
     fn the_dry_run_path_holds_no_writer() {
         let mine = include_str!("sync.rs");
         let code = &mine[..mine.find("\n#[cfg(test)]").expect("the tests")];
-        let body_of = |head: &str| {
+        // `preview_sync` decides in preview.rs; the dry run itself reads here.
+        let preview = include_str!("preview.rs");
+        let preview = &preview[..preview.find("\n#[cfg(test)]").expect("the tests")];
+        let body_in = |code: &'static str, head: &str| -> &'static str {
             let at = code.find(head).expect(head);
             &code[at..][..code[at..].find("\n}\n").expect("it ends")]
         };
+        let body_of = |head: &str| body_in(code, head);
         let method_of = |head: &str| {
             let at = code.find(head).expect(head);
             &code[at..][..code[at..].find("\n    }\n").expect("it ends")]
         };
         for (name, body) in [
             ("dry_run", body_of("\nfn dry_run(")),
-            ("preview_sync", body_of("\nfn preview_sync(")),
+            (
+                "preview_sync",
+                body_in(preview, "\npub(crate) fn preview_sync("),
+            ),
             ("Survey::read", method_of("\n    fn read(")),
         ] {
             for writer in [
@@ -10533,11 +8636,13 @@ mod tests {
         // Pinned on the source: the dry run counts only what the judgement
         // leaves, and still lists everything when it cannot judge.
         let mine = include_str!("sync.rs");
-        let body_of = |head: &str| {
+        let body_in = |mine: &'static str, head: &str| -> &'static str {
             let at = mine.find(head).expect(head);
             &mine[at..][..mine[at..].find("\n}\n").expect("it ends")]
         };
-        let decided = body_of("\nfn preview_sync(");
+        let body_of = |head: &str| body_in(mine, head);
+        // `preview_sync` decides in preview.rs; `dry_run` stays here.
+        let decided = body_in(include_str!("preview.rs"), "\npub(crate) fn preview_sync(");
         assert!(
             decided
                 .find("preview_deletions(")
@@ -10583,82 +8688,38 @@ mod tests {
 
         // Every function that decides a push by `may_push`, directly or
         // through `push_selection`, and then sends, says so.
-        let mine = include_str!("sync.rs");
-        let code = &mine[..mine.find("\n#[cfg(test)]").expect("the tests")];
+        // The preview decides with the same selections, in preview.rs.
         let mut checked = 0;
-        for needle in [format!("{}(", "may_push"), format!("{}(", "push_selection")] {
-            for (at, _) in code.match_indices(&needle) {
-                if in_a_comment(code, at) || code[..at].trim_end().ends_with("fn") {
-                    continue;
+        for mine in [include_str!("sync.rs"), include_str!("preview.rs")] {
+            let code = &mine[..mine.find("\n#[cfg(test)]").expect("the tests")];
+            for needle in [format!("{}(", "may_push"), format!("{}(", "push_selection")] {
+                for (at, _) in code.match_indices(&needle) {
+                    if in_a_comment(code, at) || code[..at].trim_end().ends_with("fn") {
+                        continue;
+                    }
+                    let head = enclosing_fn(code, at);
+                    let body = &code[head..][..code[head..].find("\n}\n").expect("it ends")];
+                    let decl = body.trim_start().trim_start_matches("pub(crate) ");
+                    // The selection itself sends nothing; its caller is checked.
+                    if decl.starts_with("fn push_selection(") {
+                        continue;
+                    }
+                    // Neither does a dry run's preview, which names the same
+                    // files as ones a real sync would send over.
+                    if decl.starts_with("fn preview_sync(") {
+                        assert!(body.contains("sent_without_history("), "{body}");
+                        continue;
+                    }
+                    assert!(
+                        body.contains("say_what_no_history_sends("),
+                        "a push decided by may_push sends without naming the no-history files:\n{}",
+                        body.lines().nth(1).unwrap_or_default()
+                    );
+                    checked += 1;
                 }
-                let head = enclosing_fn(code, at);
-                let body = &code[head..][..code[head..].find("\n}\n").expect("it ends")];
-                // The selection itself sends nothing; its caller is checked.
-                if body.trim_start().starts_with("fn push_selection(") {
-                    continue;
-                }
-                // Neither does a dry run's preview, which names the same
-                // files as ones a real sync would send over.
-                if body.trim_start().starts_with("fn preview_sync(") {
-                    assert!(body.contains("sent_without_history("), "{body}");
-                    continue;
-                }
-                assert!(
-                    body.contains("say_what_no_history_sends("),
-                    "a push decided by may_push sends without naming the no-history files:\n{}",
-                    body.lines().nth(1).unwrap_or_default()
-                );
-                checked += 1;
             }
         }
         assert!(checked >= 3, "expected three pushes, found {checked}");
-    }
-
-    /// What the ledger is allowed to forget after a removal round.
-    ///
-    /// `rmdir` refusing a directory the container has since filled is the
-    /// right answer, not a failure — but the row has to survive it, or
-    /// nothing may ever try again and the directory stands on the server
-    /// for good. The count stays what the server counted: a directory the
-    /// file loop's `rmdir -p` already took is gone without being counted
-    /// twice.
-    #[test]
-    fn only_what_the_server_confirmed_losing_leaves_the_ledger() {
-        let doomed = vec!["site/a.txt".to_string(), "site/b.txt".to_string()];
-        let doomed_dirs = vec!["site/full".to_string(), "site/empty".to_string()];
-        let out = "ULAK_KEPT_FILE site/b.txt\n\
-                   ULAK_KEPT_DIR site/full\n\
-                   DELETED 2\n";
-        let removal = parse_removal(out, &doomed, &doomed_dirs);
-        assert_eq!(removal.count, 2);
-        assert_eq!(removal.files, vec!["site/a.txt"]);
-        assert_eq!(removal.dirs, vec!["site/empty"]);
-        // The kept FILE is a deletion this sync listed and did not
-        // apply, and this number is the only way status and doctor hear
-        // about it. The kept DIRECTORY is not: a `rmdir` the container's
-        // work refused is the right answer, and counting it would nag
-        // about a deletion no `--max-delete` can ever apply.
-        assert_eq!(removal.kept_files, 1);
-
-        // Nothing kept: everything doomed really went.
-        let removal = parse_removal("DELETED 4\n", &doomed, &doomed_dirs);
-        assert_eq!(removal.files, doomed);
-        assert_eq!(removal.dirs, doomed_dirs);
-        assert_eq!(removal.kept_files, 0);
-
-        // The output was cut off before the receipt. Reading silence as
-        // "all of them went" would leave those files on the server with
-        // nobody claiming them — undeletable, and free to come home.
-        let removal = parse_removal("ULAK_KEPT_FILE site/b.txt\n", &doomed, &doomed_dirs);
-        assert_eq!(removal.count, 0);
-        assert!(
-            removal.files.is_empty() && removal.dirs.is_empty(),
-            "no receipt is not a confirmation"
-        );
-        assert_eq!(
-            removal.kept_files, 2,
-            "no receipt means every doomed file is still up there"
-        );
     }
 
     /// A re-layout starts the ledger over, and nothing else may.
@@ -10725,162 +8786,5 @@ mod tests {
         );
         assert_eq!(budget_note(DeleteBudget::Limit(25)), None);
         assert_eq!(budget_note(DeleteBudget::Limit(0)), None);
-    }
-
-    #[test]
-    fn a_declared_identity_is_read_before_this_machines_own_record() {
-        let mine = include_str!("sync.rs");
-        let at = mine
-            .find("fn ensure_workspace(")
-            .expect("ensure_workspace to still be here");
-        let body = &mine[at..at + mine[at..].find("\n}\n").unwrap_or(0)];
-        let declared = body
-            .find("declared_workspace_uuid")
-            .expect("ensure_workspace to consult the declared identity");
-        let recorded = body
-            .find("recorded_uuid")
-            .expect("ensure_workspace to still read this machine's record");
-        assert!(
-            declared < recorded,
-            "the declared identity must be read before the local record"
-        );
-        // And it must not reach for a fresh uuid when one was declared.
-        let minted = body.find("uuid_v4").expect("the mint to still be here");
-        assert!(
-            declared < minted,
-            "a declared identity must pre-empt minting"
-        );
-    }
-
-    #[test]
-    fn a_re_layout_empties_the_workspace_and_writes_the_manifest_back() {
-        let script = relayout_script(
-            ".ulak/workspaces/alice/abc/my app",
-            ".ulak/workspaces/alice/abc/manifest.json",
-            "{\"uuid\":\"u\"}",
-        );
-        // A name with a space in it must not become two arguments —
-        // `rm -rf .ulak/workspaces/alice/abc/my app` would take the whole
-        // hash directory and then some.
-        assert!(
-            script.contains("rm -rf '.ulak/workspaces/alice/abc/my app'"),
-            "{script}"
-        );
-        assert!(script.contains("umask 077") && script.contains("chmod 700"));
-        // The manifest is written back in the SAME round: a link that
-        // dies here must not leave a workspace whose manifest describes
-        // the layout that was just removed.
-        assert!(
-            script.contains(
-                "printf '%s' '{\"uuid\":\"u\"}' > .ulak/workspaces/alice/abc/manifest.json"
-            ),
-            "{script}"
-        );
-
-        // And saying no stops the sync with both ways out, not just the
-        // obvious one — the user who refuses is the one least likely to
-        // know that keeping the old layout is a choice they still have.
-        let refused = crate::ui::flatten(&relayout_refused("ulak sync"));
-        assert!(
-            refused.contains("rerun and confirm: ulak sync")
-                && refused.contains("relative to the project again"),
-            "{refused}"
-        );
-    }
-
-    /// An error that only says no is a dead end, and rsync's exit codes
-    /// are where a user is least able to work out the next step alone.
-    /// Every branch here names one, and it has to be the RIGHT one:
-    /// "run doctor" is wrong guidance for a link that died mid-transfer,
-    /// and "install rsync" is wrong for a disk that filled up.
-    #[test]
-    fn every_rsync_failure_says_what_to_do_next() {
-        let ssh = Ssh::new("my-server").expect("an ssh handle");
-        let said = |code: Option<i32>, stderr: &str| {
-            crate::ui::flatten(&map_rsync_failure(
-                code,
-                stderr,
-                &ssh,
-                "ulak sync",
-                "ulak doctor",
-            ))
-        };
-
-        let missing = said(Some(127), "bash: line 1: rsync: command not found\n");
-        assert!(
-            missing.contains("no usable rsync") && missing.contains("apt-get install -y rsync"),
-            "{missing}"
-        );
-        assert!(missing.contains("ulak doctor"), "{missing}");
-
-        // 30 is rsync's own --timeout=60. The transfer was alive when it
-        // started, so this is a link that went away mid-flight — sending
-        // the user to doctor would send them looking for a setup problem
-        // that is not there.
-        let stalled = said(Some(30), "io timeout after 60 seconds\n");
-        assert!(
-            stalled.contains("stalled for 60 seconds") && stalled.contains("ConnectTimeout=10"),
-            "{stalled}"
-        );
-        assert!(
-            stalled.contains("nothing was deleted"),
-            "the one thing a user needs to know before rerunning: {stalled}"
-        );
-        assert!(
-            !stalled.contains("no usable rsync"),
-            "a dead link is not a missing binary: {stalled}"
-        );
-
-        let protocol = said(Some(12), "rsync: protocol incompatibility\n");
-        assert!(
-            protocol.contains("protocol error") && protocol.contains(">= 3.2"),
-            "{protocol}"
-        );
-        // Version-skew is announced by the message, not the code, on a
-        // server that answers with something else entirely.
-        let by_text = said(Some(1), "unknown protocol version\n");
-        assert!(by_text.contains("protocol error"), "{by_text}");
-
-        let full = said(
-            Some(11),
-            "rsync: write failed: No space left on device (28)\n",
-        );
-        assert!(
-            full.contains("disk filled up") && full.contains("docker system df"),
-            "{full}"
-        );
-
-        // Anything else still has to hand over a next step and the
-        // stderr that caused it — this is the branch a user reaches with
-        // an exit code nobody has seen before.
-        let other = said(Some(23), "rsync: some files could not be transferred\n");
-        assert!(
-            other.contains("exit 23")
-                && other.contains("some files could not be transferred")
-                && other.contains("ssh my-server true")
-                && other.contains("ulak doctor"),
-            "{other}"
-        );
-        // A signal death has no code at all, and "exit ?" is still an
-        // answer; an unwrap here would abort the sync with a panic.
-        let signalled = said(None, "");
-        assert!(signalled.contains("exit ?"), "{signalled}");
-    }
-
-    #[test]
-    fn version_parsing() {
-        assert_eq!(
-            parse_rsync_version("rsync  version 3.4.4  protocol version 32"),
-            Some((3, 4))
-        );
-        assert_eq!(
-            parse_rsync_version("rsync  version v3.2.7  protocol version 31"),
-            Some((0, 2)) // "v3" fails to parse major — rejected as too old
-        );
-        assert_eq!(
-            parse_rsync_version("openrsync: protocol version 29"),
-            Some((0, 0))
-        );
-        assert_eq!(parse_rsync_version("no such thing"), None);
     }
 }

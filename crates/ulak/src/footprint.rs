@@ -634,7 +634,7 @@ fn bootstrap_config_cmd(project: &Project) -> String {
 fn push_bootstrap(ssh: &Ssh, project: &Project, boot_rel_dir: &str, set: &[PathBuf]) -> Result<()> {
     use std::process::Command;
 
-    let rsync = crate::sync::local_rsync()?;
+    let rsync = crate::rsync::local_rsync()?;
     let mut cmd = Command::new(&rsync);
     cmd.args([
         "--relative",

@@ -613,7 +613,7 @@ fn server_tools(r: &mut Report, facts: &Facts, dest: &str) -> bool {
         "missing (the old hyphenated docker-compose v1 does not count)",
         "install the compose v2 plugin: https://docs.docker.com/compose/install/linux/",
     );
-    let remote_rsync = sync::parse_rsync_version(&facts.rsync);
+    let remote_rsync = crate::rsync::parse_rsync_version(&facts.rsync);
     tools_ok &= server_check(
         remote_rsync.is_some_and(|v| v >= (3, 2)),
         "rsync",
@@ -756,9 +756,9 @@ fn server_verdict(problems: &[String], host: &str) -> (String, String) {
 }
 
 fn local_rsync_row(r: &mut Report) {
-    match sync::local_rsync() {
+    match crate::rsync::local_rsync() {
         Ok(bin) => {
-            let ver = sync::rsync_version(&bin.to_string_lossy())
+            let ver = crate::rsync::rsync_version(&bin.to_string_lossy())
                 .map(|(a, b)| format!("{a}.{b}"))
                 .unwrap_or_else(|| "?".into());
             r.ok("rsync", &format!("{ver}  ({})", bin.display()));
@@ -840,7 +840,7 @@ fn run_workspace(workspace: Workspace, r: &mut Report) -> Result<ExitCode> {
         r.problems
             .push("docker daemon is not reachable without sudo".into());
     }
-    let remote_rsync = sync::parse_rsync_version(&facts.rsync);
+    let remote_rsync = crate::rsync::parse_rsync_version(&facts.rsync);
     if remote_rsync.is_some_and(|v| v >= (3, 2)) {
         let (a, b) = remote_rsync.unwrap();
         r.ok("rsync", &format!("{a}.{b}"));

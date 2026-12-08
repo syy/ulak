@@ -43,6 +43,9 @@ that header when its rationale changes. Modules below are in `crates/ulak/src/`.
 | Build-policy commands' files; the build trace viewer tunnel | `policy.rs`, `trace.rs` |
 | File selection and ignores | `walk.rs`, `dockerignore.rs`, `selection.rs` |
 | Transfers, deletion and claims | `sync.rs`, `ledger.rs` |
+| Conflict resolution; dry-run preview | `resolve.rs`, `preview.rs` |
+| Server workspace identity and layout | `workspace.rs` |
+| Server inventory; removal script; local rsync and its output | `inventory.rs`, `removal.rs`, `rsync.rs` |
 | Common content and digest validity | `baseline.rs` / `baseline.py`, `hashcache.rs` |
 | Small-file transport and safe local landing | `stream.rs` / `stream.py`, `dirfd.rs` |
 | Remote change hints | `observer.rs` / `observer.py` |
@@ -186,5 +189,5 @@ and no emoji or AI co-author lines. Breaking changes use `!` and a
 `main` contains unreleased work. Propose the message and get alignment before committing.
 
 Unix only; use threads and bounded subprocesses, no async runtime. `Cargo.toml`
-owns the MSRV and `sync.rs` the rsync floor; keep README requirements aligned.
+owns the MSRV and `rsync.rs` the rsync floor; keep README requirements aligned.
 CI checks stable and MSRV. Apple's built-in openrsync is deliberately refused.

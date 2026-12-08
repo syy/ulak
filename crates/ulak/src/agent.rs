@@ -101,7 +101,7 @@ const AUDIT: &str = "service";
 
 /// Every binary the service runs locally is `ssh`, `rsync`, `ps`, `kill`.
 /// Three of those are in the system paths and rsync is found by absolute
-/// path (`sync::RSYNC_CANDIDATES`), so this list is hygiene rather than
+/// path (`rsync::RSYNC_CANDIDATES`), so this list is hygiene rather than
 /// life support — measured, launchd hands an agent
 /// `/usr/bin:/bin:/usr/sbin:/sbin` and ulak stopped depending on it.
 const MAC_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";

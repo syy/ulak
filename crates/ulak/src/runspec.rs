@@ -290,7 +290,7 @@ pub fn run(resolved: &Resolved) -> Result<ExitCode> {
         } else {
             // Nothing to push, but the tree still has to exist and still
             // has to be ours before the next line deletes inside it.
-            sync::claim_workspace(&ssh, &project)?;
+            crate::workspace::claim_workspace(&ssh, &project)?;
         }
         lock = Some(guard);
     }

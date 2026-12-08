@@ -604,7 +604,7 @@ mod tests {
     }
 
     /// Each side of a conflict is chosen per file, repeatably, and only on
-    /// `sync`; `sync::resolution` judges the names themselves.
+    /// `sync`; `resolve::resolution` judges the names themselves.
     #[test]
     fn sync_takes_repeatable_keep_local_and_keep_remote_paths() {
         let Command::Sync {

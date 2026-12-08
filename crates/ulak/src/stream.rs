@@ -16,7 +16,7 @@
 //! fresh ssh session ~2, so a new file cost three of each; one exchange
 //! here is one round trip. Large files, new directories and every conflict
 //! still use rsync and the full survey; the one exception is a conflict a
-//! person settles for the server's copy (`sync::take_theirs`), which comes
+//! person settles for the server's copy (`resolve::take_theirs`), which comes
 //! home only through `land`, because rsync's `--update` would keep a newer
 //! local edit without a word. A file a save moves while it is
 //! read does not: rsync would upload whichever version it read, no record
@@ -89,7 +89,7 @@ fn control(workspace: &str) -> String {
 }
 
 /// The one line that retires every helper lease, for the round trip that
-/// prepares a workspace (`sync::ensure_workspace`) as much as for `fence`.
+/// prepares a workspace (`workspace::ensure_workspace`) as much as for `fence`.
 pub fn fence_script(workspace: &str) -> String {
     let root = control(workspace);
     format!(

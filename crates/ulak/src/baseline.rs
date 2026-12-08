@@ -4,7 +4,7 @@
 //! restart. Only content observed equal on both ends advances this record.
 //! A copy that moved away from the recorded common content is a conflict,
 //! never an invitation to choose the other copy; only a person names one
-//! (`sync::Resolve`), and even then this record learns the choice only
+//! (`resolve::Resolve`), and even then this record learns the choice only
 //! once both ends are observed equal. Divergence with no record
 //! at all is held by a pull, and a push follows `[sync] no_history`
 //! (`may_push`; config.rs says why the default sends). Records belong to
