@@ -2226,7 +2226,7 @@ mod tests {
     #[test]
     fn a_host_precheck_reports_a_ready_server_in_json() {
         let mut r = Report::new(true);
-        run_server_with("me@dev-box", &mut r, |_| Ok(ready_facts())).unwrap();
+        let _ = run_server_with("me@dev-box", &mut r, |_| Ok(ready_facts())).unwrap();
         assert_eq!(r.target.as_deref(), Some("me@dev-box"));
         assert_eq!(r.kind, Some("server"));
         assert_eq!(
