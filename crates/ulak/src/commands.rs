@@ -326,16 +326,20 @@ fn conflict_lines(conflicts: &[String], s: &ui::Style) -> Vec<String> {
 /// few lines down shows that service missing and one screen must not
 /// contradict itself. `None` is an older service's report and renders
 /// as it always did. A port `[forward] remap` moved names the server's
-/// port after the service, the one number the local side no longer says.
+/// port after the service, the one number the local side no longer says;
+/// a `[forward] extra` port, which no service owns, reads `server:<port>`
+/// (`intent::forward_target`).
 fn tunnel_line(t: &crate::intent::TunnelState, s: &ui::Style) -> String {
     let nobody = match t.service_running {
         Some(false) => format!("   {}(no container is running for it){}", s.dim, s.off),
         _ => String::new(),
     };
-    let server = t.remote_port.map(|p| format!(":{p}")).unwrap_or_default();
     format!(
-        "localhost:{} {}→{} {}{server}{nobody}",
-        t.port, s.dim, s.off, t.service
+        "localhost:{} {}→{} {}{nobody}",
+        t.port,
+        s.dim,
+        s.off,
+        crate::intent::forward_target(&t.service, t.remote_port)
     )
 }
 
@@ -343,10 +347,29 @@ fn tunnel_line(t: &crate::intent::TunnelState, s: &ui::Style) -> String {
 /// LOCAL number is what `lsof` must be asked about, and a remapped one
 /// also names the server port it was meant to reach.
 fn blocked_line(t: &crate::intent::TunnelState) -> String {
-    let server = t.remote_port.map(|p| format!(":{p}")).unwrap_or_default();
     format!(
-        "{} NOT tunneled ({}{server}) — who holds it: lsof -i :{}",
-        t.port, t.service, t.port
+        "{} NOT tunneled ({}) — who holds it: lsof -i :{}",
+        t.port,
+        crate::intent::forward_target(&t.service, t.remote_port),
+        t.port
+    )
+}
+
+/// One `[forward] reverse` tunnel as `status` lists it: the server's port
+/// first, because that is the one something on the server connects to.
+fn reverse_line(r: &crate::intent::ReverseState, s: &ui::Style) -> String {
+    format!(
+        "server:{} {}→{} localhost:{}",
+        r.remote_port, s.dim, s.off, r.local_port
+    )
+}
+
+/// A reverse tunnel the server refused or dropped. The holder, if any, is
+/// on the SERVER, so that is where the question is asked.
+fn reverse_refused_line(r: &crate::intent::ReverseState, dest: &str) -> String {
+    format!(
+        "server:{} NOT reverse-forwarded (→ localhost:{}) — the server refused it or the connection ended; who holds it there: ssh {dest} ss -ltnp 'sport = :{}'",
+        r.remote_port, r.local_port, r.remote_port
     )
 }
 
@@ -484,8 +507,21 @@ pub fn status(globals: &[String], stack: Option<&str>, json: bool) -> Result<Exi
                 }
                 println!("{}", tunnel_line(t, &s));
             }
+            first = true;
+            for r in st.reverse.iter().filter(|r| r.open) {
+                if first {
+                    print!("{}reverse{}   ", s.bold, s.off);
+                    first = false;
+                } else {
+                    print!("          ");
+                }
+                println!("{}", reverse_line(r, &s));
+            }
             for t in st.tunnels.iter().filter(|t| !t.open) {
                 ui::warn(&blocked_line(t));
+            }
+            for r in st.reverse.iter().filter(|r| !r.open) {
+                ui::warn(&reverse_refused_line(r, &dest));
             }
             if let Some(note) = &st.note {
                 ui::warn(note);
@@ -603,6 +639,10 @@ struct StackJson {
     /// Only while live: a stopped stack's last report is history, and
     /// listing its ports would announce ports nobody holds.
     tunnels: Vec<TunnelJson>,
+    /// `[forward] reverse` tunnels, only while live like `tunnels`;
+    /// absent when there are none, so a stack without them reads as before.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    reverse: Vec<ReverseJson>,
     conflicts: Vec<String>,
     note: Option<String>,
     /// Files the project no longer has that are still on the server;
@@ -616,12 +656,26 @@ struct TunnelJson {
     /// The server's published port; differs from `local_port` only when
     /// `[forward] remap` moved it.
     remote_port: u32,
+    /// Empty for a `[forward] extra` port, which no Compose service owns.
     service: String,
+    /// True for a `[forward] extra` port; absent otherwise.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    extra: bool,
     /// False: the local port is held by something else.
     open: bool,
     /// Whether a container was running behind it at the last probe;
-    /// null from a service too old to say.
+    /// null from a service too old to say, and for an extra port.
     service_running: Option<bool>,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+struct ReverseJson {
+    /// The port the server's loopback listens on.
+    remote_port: u32,
+    /// The port on this machine's loopback it reaches.
+    local_port: u32,
+    /// False: the server refused it, or the ssh holding it ended.
+    open: bool,
 }
 
 /// One stack's row, apart from every read. The same rules as the
@@ -649,6 +703,7 @@ fn stack_json(
                     local_port: t.port,
                     remote_port: t.remote_port.unwrap_or(t.port),
                     service: t.service.clone(),
+                    extra: t.service.is_empty(),
                     open: t.open,
                     service_running: t.service_running,
                 })
@@ -656,6 +711,19 @@ fn stack_json(
         })
         .unwrap_or_default();
     tunnels.sort_by(|a, b| (a.local_port, &a.service).cmp(&(b.local_port, &b.service)));
+    let mut reverse: Vec<ReverseJson> = current
+        .map(|st| {
+            st.reverse
+                .iter()
+                .map(|r| ReverseJson {
+                    remote_port: r.remote_port,
+                    local_port: r.local_port,
+                    open: r.open,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    reverse.sort_by_key(|r| (r.remote_port, r.local_port));
     let mut conflicts = current.map(|st| st.conflicts.clone()).unwrap_or_default();
     conflicts.sort();
     StackJson {
@@ -670,6 +738,7 @@ fn stack_json(
         last_sync_unix: status.map(|st| st.last_sync_unix).filter(|&t| t > 0),
         pulled_total: status.map_or(0, |st| st.pulled_total),
         tunnels,
+        reverse,
         conflicts,
         note: current.and_then(|st| st.note.clone()),
         pending_deletions,
@@ -1682,6 +1751,7 @@ mod tests {
             pulled_total: 3,
             note: Some("2 file(s) are held as sync conflicts".into()),
             conflicts: vec!["src/b.rs".into(), "src/a.rs".into()],
+            reverse: Vec::new(),
         }
     }
 
@@ -1752,6 +1822,115 @@ mod tests {
         );
         assert_eq!(silent.state, "unreported");
         assert_eq!((silent.reported_unix, silent.last_sync_unix), (None, None));
+    }
+
+    /// An extra port reads `server:<port>`, owned by no service; a reverse
+    /// tunnel reads server first, and a refused one is asked about on the
+    /// server, where its holder would be.
+    #[test]
+    fn extra_and_reverse_tunnels_say_which_end_listens() {
+        let extra = crate::intent::TunnelState {
+            port: 18080,
+            service: String::new(),
+            open: true,
+            service_running: None,
+            remote_port: Some(8080),
+        };
+        assert_eq!(
+            tunnel_line(&extra, &plain()),
+            "localhost:18080 → server:8080"
+        );
+        assert_eq!(
+            blocked_line(&crate::intent::TunnelState {
+                open: false,
+                ..extra
+            }),
+            "18080 NOT tunneled (server:8080) — who holds it: lsof -i :18080"
+        );
+        let r = crate::intent::ReverseState {
+            remote_port: 19003,
+            local_port: 9003,
+            open: true,
+        };
+        assert_eq!(reverse_line(&r, &plain()), "server:19003 → localhost:9003");
+        let refused = reverse_refused_line(&r, "devbox");
+        assert!(
+            refused.starts_with("server:19003 NOT reverse-forwarded (→ localhost:9003)")
+                && refused.ends_with("ssh devbox ss -ltnp 'sport = :19003'"),
+            "{refused}"
+        );
+    }
+
+    /// `--json` marks an extra and lists reverse tunnels sorted by server
+    /// port, only while the stack is live; a stack with neither keeps the
+    /// pinned shape below, keys and all.
+    #[test]
+    fn status_json_marks_extras_and_lists_reverse_tunnels_while_live() {
+        let mut st = reported();
+        st.tunnels.push(crate::intent::TunnelState {
+            port: 9000,
+            service: String::new(),
+            open: true,
+            service_running: None,
+            remote_port: Some(9000),
+        });
+        st.reverse = vec![
+            crate::intent::ReverseState {
+                remote_port: 19003,
+                local_port: 9003,
+                open: false,
+            },
+            crate::intent::ReverseState {
+                remote_port: 8000,
+                local_port: 8000,
+                open: true,
+            },
+        ];
+        let row = stack_json(
+            "shop".into(),
+            &desired("shop", true),
+            true,
+            Some(&st),
+            Some(0),
+            None,
+        );
+        let json = serde_json::to_value(&row).unwrap();
+        let tunnels = json["tunnels"].as_array().unwrap();
+        let extra = tunnels
+            .iter()
+            .find(|t| t["local_port"] == 9000)
+            .expect("the extra is listed");
+        assert_eq!(extra["extra"], true);
+        assert_eq!(extra["service"], "");
+        assert_eq!(extra["service_running"], serde_json::Value::Null);
+        assert!(
+            tunnels
+                .iter()
+                .filter(|t| t["local_port"] != 9000)
+                .all(|t| t.get("extra").is_none()),
+            "a published port carries no extra key: {tunnels:?}"
+        );
+        assert_eq!(
+            json["reverse"],
+            serde_json::json!([
+                {"remote_port": 8000, "local_port": 8000, "open": true},
+                {"remote_port": 19003, "local_port": 9003, "open": false}
+            ])
+        );
+
+        let idle = stack_json(
+            "shop".into(),
+            &desired("shop", false),
+            true,
+            Some(&st),
+            Some(0),
+            None,
+        );
+        let json = serde_json::to_value(&idle).unwrap();
+        assert!(
+            json.get("reverse").is_none(),
+            "a stack nobody keeps live lists no reverse tunnels: {json}"
+        );
     }
 
     /// The whole machine-scope document: keys sorted, stacks by name, no

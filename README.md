@@ -337,6 +337,48 @@ shows `localhost:15432 → db:5432`. A remap never takes a local port from a
 service that publishes that number itself: that service keeps it, and the
 conflict is reported.
 
+Compose never reports the ports of a `network_mode: host` service, a
+sidecar's admin UI or a port a process opens at runtime. Name them in
+`[forward] extra` to bring them home anyway:
+
+```toml
+[forward]
+extra = ["8080", "18080:9000"]
+```
+
+Each entry is `PORT` (the same number on both ends) or `LOCAL:SERVER`; the
+tunnel reaches the server's `127.0.0.1`. A bare `PORT` follows `remap`, a
+spelled `LOCAL:SERVER` keeps its local port. `ulak status` shows
+`localhost:18080 → server:9000`, and `o` in `ulak ui` offers it like any other
+port. An extra never takes a local port from a published service, and one
+that repeats a published port is the same tunnel.
+
+`[forward] reverse` runs the other way, from the server to this computer
+(`ssh -R`), for a webhook receiver, a debugger such as Xdebug or Delve, or a
+model served locally:
+
+```toml
+[forward]
+reverse = ["9003", "18000:8000"]
+```
+
+Each entry is `PORT` or `SERVER:LOCAL` — in both lists the first number is the
+end that listens. Ulak asks the server to listen on its `127.0.0.1` only, never
+on a public interface; an sshd configured with `GatewayPorts yes` overrides
+that request and listens on every interface, so check
+`sshd -T | grep -i gatewayports` on a shared server. The listener is reachable
+from processes on the server and from `network_mode: host` containers. A
+container on a bridge network that resolves `host.docker.internal` reaches the
+bridge gateway, not the server's loopback, so it cannot use a reverse tunnel.
+`ulak status` shows `server:18000 → localhost:8000`; a port the server refuses
+(something there already listens) is reported and retried about once a minute. A
+reverse port the stack publishes itself is refused with the reason.
+
+Both are lists: a later layer replaces the whole list, and `[]` clears it. The
+running service picks up an edit, and `forward.auto = false` turns them off
+with everything else. `ULAK_FORWARD_EXTRA` and `ULAK_FORWARD_REVERSE` take
+the same entries, one per line.
+
 A foreground `ulak docker run -p 8080:80 nginx` opens the same kind of tunnel
 for as long as the container holds the terminal: Ulak prints
 `forwarding localhost:8080 → 127.0.0.1:8080 …` on stderr and closes it when
@@ -354,9 +396,9 @@ service maintains, or `ssh -L`.
 make that server port private, and Docker's port rules can bypass UFW.
 `ulak doctor` warns about public bindings.
 
-Forwarding is TCP-only and runs from server to computer. UDP and automatic
-forwarding of `network_mode: host` ports are unsupported. Containers cannot
-use these tunnels to reach services on your computer.
+Forwarding is TCP-only. UDP is unsupported, and `network_mode: host` ports
+are forwarded only when listed in `[forward] extra`. Containers reach services
+on your computer only through `[forward] reverse`, with the limits above.
 
 ## Data safety
 

@@ -45,6 +45,38 @@
 //! as the thing to change. A remap naming a port the stack does not
 //! publish is silent, because the global layer's map legitimately names
 //! ports most projects never publish.
+//!
+//! **An extra is a tunnel no Compose service owns.** `[forward] extra`
+//! names server ports the model cannot show — a `network_mode: host`
+//! service, a sidecar's admin UI — and they join the same set and the same
+//! child as the published ones, so a stack that publishes nothing still
+//! gets its extras. Such a `Tunnel` has an empty `service`, which is also
+//! how every report tells it apart: there is no container to ask whether
+//! it runs, and it reads `server:<port>`. A bare `"8080"` takes the remap;
+//! `"18080:8080"` already chose its local port. An extra never takes a
+//! local port from a published one, and an extra identical to a publish
+//! is the same tunnel, kept once without a word.
+//!
+//! **A reverse tunnel gets its own child, one per entry.** `[forward]
+//! reverse` asks the SERVER to listen (`ssh -R`), and nothing here can
+//! probe a server port the way `TcpListener::bind` probes a local one. With
+//! `ExitOnForwardFailure=yes` a refused `-R` ends its ssh, so sharing the
+//! forward child would let one busy server port take every local port
+//! down with it, and sharing one reverse child would hide which port was
+//! refused. The server end is always `127.0.0.1`. That is a request, not a
+//! guarantee: an sshd with `GatewayPorts yes` binds the wildcard whatever
+//! the client asks (sshd_config(5)), and `README.md` says so. A loopback
+//! listener is reachable from the server itself and `network_mode: host`
+//! containers; a container on a bridge network resolving
+//! `host.docker.internal` reaches the bridge gateway, not loopback.
+//!
+//! Readiness of a reverse is the absence of a refusal: ssh exits when the
+//! server declines the forward, and success says nothing locally. So a
+//! fresh child gets `REVERSE_SETTLE` to be refused before it is reported
+//! open, and a refused one is retried no sooner than `REVERSE_RETRY`, not
+//! on every tick of a service that runs for weeks. Reverse children carry the same
+//! `MARKER` and are recorded in `reverse.pid`, one pid per line, so the
+//! orphan sweep finds them too.
 
 use std::collections::BTreeMap;
 use std::net::TcpListener;
@@ -55,8 +87,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 
 use crate::compose::{self, Model};
+use crate::config::{ExtraPort, ForwardCfg, ReversePort};
 use crate::footprint::Footprint;
-use crate::intent::TunnelState;
+use crate::intent::{ReverseState, TunnelState};
 use crate::proc;
 use crate::ssh::Ssh;
 use crate::ui::fail;
@@ -80,8 +113,24 @@ const MARKER: &str = "SendEnv=ULAK_TUNNEL";
 /// Where a Docker stack's live tunnel child records itself.
 const PID_FILE: &str = "tunnels.pid";
 
+/// Where a stack's reverse children record themselves, one pid per line.
+const REVERSE_PID_FILE: &str = "reverse.pid";
+
+/// How long a fresh reverse child gets to be refused before it counts as
+/// open. Not measured for `-R`: a refusal can only arrive after the
+/// connection and authentication, which `SETTLE`'s ~1 s spawn → LISTEN
+/// measured for `-L`, so this allows twice that. A refusal that comes
+/// later is still caught by `reap` on the next pass.
+const REVERSE_SETTLE: Duration = Duration::from_secs(2);
+
+/// How long a refused reverse tunnel waits before it is tried again: a
+/// fresh connection and authentication each time, so not every tick.
+const REVERSE_RETRY: Duration = Duration::from_secs(60);
+
 /// One tunnel: local 127.0.0.1:`local_port` → remote `connect_ip:remote_port`.
-/// The two ports are equal unless `[forward] remap` moved the local end.
+/// The two ports are equal unless `[forward] remap` moved the local end,
+/// or a `[forward] extra` entry chose another. `service` is empty for an
+/// extra, which no Compose service owns.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tunnel {
     pub local_port: u32,
@@ -93,6 +142,8 @@ pub struct Tunnel {
 /// What the compose model asks for, and everything worth saying about it.
 pub struct Plan {
     pub wanted: Vec<Tunnel>,
+    /// `[forward] reverse`, less any server port the stack publishes.
+    pub reverse: Vec<ReversePort>,
     /// Said by the caller, once, when they change — the service runs for
     /// weeks and must not repeat itself every fifteen seconds.
     pub warnings: Vec<String>,
@@ -102,17 +153,23 @@ pub struct Plan {
 /// resolved from — already on this machine, so no second round-trip. The
 /// caller supplies the exact doctor command because a service may report this
 /// while the user's shell is standing in an unrelated checkout, and the
-/// stack's merged `[forward] remap`.
-pub fn plan(fp: &Footprint, doctor: &str, remap: &BTreeMap<u16, u16>) -> Result<Plan> {
+/// stack's merged `[forward]` settings.
+pub fn plan(fp: &Footprint, doctor: &str, forward: &ForwardCfg) -> Result<Plan> {
     if fp.model_json.is_empty() {
         return Err(fail!("the compose model is not available yet")
             .now(format!("resolve it: {doctor}"))
             .into_err());
     }
     let model = compose::parse_model(&fp.model_json)?;
-    let (wanted, mut warnings) = tunnels_from_model(&model, remap);
+    let (wanted, mut warnings) = tunnels_from_model(&model, &forward.remap, &forward.extra);
+    let (reverse, refused) = reverse_from_model(&model, &forward.reverse);
+    warnings.extend(refused);
     warnings.extend(public_exposure(&model));
-    Ok(Plan { wanted, warnings })
+    Ok(Plan {
+        wanted,
+        reverse,
+        warnings,
+    })
 }
 
 /// A live tunnel set, owned by this process. Dropping it closes the
@@ -203,14 +260,14 @@ impl Tunnels {
                 service: t.service.clone(),
                 open: true,
                 service_running: None,
-                remote_port: t.remapped(),
+                remote_port: t.reported_remote(),
             })
             .chain(self.blocked.iter().map(|t| TunnelState {
                 port: t.local_port,
                 service: t.service.clone(),
                 open: false,
                 service_running: None,
-                remote_port: t.remapped(),
+                remote_port: t.reported_remote(),
             }))
             .collect();
         states.sort_by_key(|t| t.port);
@@ -293,6 +350,22 @@ impl Tunnel {
     pub fn remapped(&self) -> Option<u32> {
         (self.local_port != self.remote_port).then_some(self.remote_port)
     }
+
+    /// A `[forward] extra` port: no Compose service owns it.
+    pub fn is_extra(&self) -> bool {
+        self.service.is_empty()
+    }
+
+    /// `TunnelState::remote_port`: the server's port whenever a report
+    /// cannot say it from the service name — always for an extra, whose
+    /// target reads `server:<port>`, otherwise only when remapped.
+    pub fn reported_remote(&self) -> Option<u32> {
+        if self.is_extra() {
+            Some(self.remote_port)
+        } else {
+            self.remapped()
+        }
+    }
 }
 
 impl Drop for Tunnels {
@@ -365,6 +438,210 @@ fn tunnel_failure(ssh: &Ssh, status: Option<std::process::ExitStatus>) -> anyhow
         .into_err()
 }
 
+// ─── reverse tunnels ────────────────────────────────────────────────
+
+/// A stack's live reverse tunnels, one ssh child per entry (see the
+/// header). Dropping it closes every server port it holds.
+pub struct Reverses {
+    entries: Vec<ReverseChild>,
+    stack_id: String,
+    pid_file: Option<PathBuf>,
+}
+
+struct ReverseChild {
+    port: ReversePort,
+    /// `None` once the server refused it, or before it was ever spawned.
+    child: Option<Child>,
+    /// When it last failed; a refused entry is retried at `REVERSE_RETRY`.
+    failed: Option<Instant>,
+}
+
+impl Reverses {
+    /// Ask the server for every port in `wanted`. Answers the set and
+    /// what to say about entries the server refused within the settle
+    /// window; a refused entry stays in the set, closed, to be retried.
+    pub fn open(ssh: &Ssh, stack_id: &str, wanted: Vec<ReversePort>) -> (Reverses, Vec<String>) {
+        let mut set = Reverses {
+            entries: wanted
+                .into_iter()
+                .map(|port| ReverseChild {
+                    port,
+                    child: None,
+                    failed: None,
+                })
+                .collect(),
+            stack_id: stack_id.to_string(),
+            pid_file: None,
+        };
+        let said = set.spawn(ssh, |_| true);
+        (set, said)
+    }
+
+    /// The entries this set was built for, compared as `(server, local)`
+    /// pairs, so a `[forward] reverse` edit is a different set.
+    pub fn covers(&self, wanted: &[ReversePort]) -> bool {
+        let mut mine: Vec<ReversePort> = self.entries.iter().map(|e| e.port).collect();
+        let mut theirs = wanted.to_vec();
+        mine.sort_unstable();
+        theirs.sort_unstable();
+        mine == theirs
+    }
+
+    /// Notice children that ended since the last look. Answers what to
+    /// say about each; empty when nothing changed.
+    pub fn reap(&mut self, ssh: &Ssh) -> Vec<String> {
+        let mut said = Vec::new();
+        for e in &mut self.entries {
+            let Some(child) = &mut e.child else { continue };
+            let Ok(Some(status)) = child.try_wait() else {
+                continue;
+            };
+            e.child = None;
+            e.failed = Some(Instant::now());
+            said.push(reverse_refused(&ssh.dest, e.port, status.code()));
+        }
+        if !said.is_empty() {
+            self.remember();
+        }
+        said
+    }
+
+    /// Try the refused entries again once `REVERSE_RETRY` has passed.
+    /// Answers whether anything was retried, and what to say.
+    pub fn revive(&mut self, ssh: &Ssh) -> (bool, Vec<String>) {
+        let due = |e: &ReverseChild| {
+            e.child.is_none() && e.failed.is_none_or(|at| at.elapsed() >= REVERSE_RETRY)
+        };
+        if !self.entries.iter().any(due) {
+            return (false, Vec::new());
+        }
+        (true, self.spawn(ssh, due))
+    }
+
+    /// What `status` shows: open while the child that holds the server
+    /// port is alive.
+    pub fn states(&self) -> Vec<ReverseState> {
+        self.entries
+            .iter()
+            .map(|e| ReverseState {
+                remote_port: u32::from(e.port.remote),
+                local_port: u32::from(e.port.local),
+                open: e.child.is_some(),
+            })
+            .collect()
+    }
+
+    /// Spawn a child for each chosen entry, record every live pid, and
+    /// give the new ones `REVERSE_SETTLE` to be refused.
+    fn spawn(&mut self, ssh: &Ssh, chosen: impl Fn(&ReverseChild) -> bool) -> Vec<String> {
+        let mut said = Vec::new();
+        let mut fresh = Vec::new();
+        for (i, e) in self.entries.iter_mut().enumerate() {
+            if e.child.is_some() || !chosen(e) {
+                continue;
+            }
+            let mut cmd = reverse_command(ssh, e.port);
+            match cmd.spawn() {
+                Ok(child) => {
+                    crate::audit::record_command("ssh", &cmd, None); // long-lived child
+                    e.child = Some(child);
+                    e.failed = None;
+                    fresh.push(i);
+                }
+                Err(err) => {
+                    e.failed = Some(Instant::now());
+                    said.push(format!(
+                        "server port {} NOT reverse-forwarded (→ localhost:{}) — cannot spawn ssh: {err}",
+                        e.port.remote, e.port.local
+                    ));
+                }
+            }
+        }
+        // Recorded before the settle wait, for `Tunnels::open`'s reason:
+        // a child this process is killed before recording is invisible
+        // to every later sweep.
+        self.remember();
+        let deadline = Instant::now() + REVERSE_SETTLE;
+        while !fresh.is_empty() && Instant::now() < deadline {
+            fresh.retain(|&i| {
+                self.entries[i]
+                    .child
+                    .as_mut()
+                    .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+            });
+            if fresh.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        said.extend(self.reap(ssh));
+        said
+    }
+
+    /// Rewrite `reverse.pid` with every live child, or remove it.
+    fn remember(&mut self) {
+        let pids: Vec<String> = self
+            .entries
+            .iter()
+            .filter_map(|e| e.child.as_ref().map(|c| c.id().to_string()))
+            .collect();
+        let Some(path) = pid_path_named(&self.stack_id, REVERSE_PID_FILE) else {
+            return;
+        };
+        if pids.is_empty() {
+            let _ = std::fs::remove_file(&path);
+            self.pid_file = None;
+        } else if crate::invocation::write_private(&path, pids.join("\n").as_bytes()).is_ok() {
+            self.pid_file = Some(path);
+        }
+    }
+}
+
+impl Drop for Reverses {
+    fn drop(&mut self) {
+        for e in &mut self.entries {
+            if let Some(child) = &mut e.child {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        if let Some(path) = &self.pid_file {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// What to say when the server refused, or later dropped, a reverse
+/// tunnel: the likely holder on the server, and that it will be retried.
+fn reverse_refused(dest: &str, port: ReversePort, code: Option<i32>) -> String {
+    let code = code.map(|c| format!(" (ssh exit {c})")).unwrap_or_default();
+    format!(
+        "server port {r} NOT reverse-forwarded (→ localhost:{l}) — the ssh holding it ended{code}; something on the server may already listen on 127.0.0.1:{r} (who: ssh {dest} ss -ltnp 'sport = :{r}'), or its sshd refuses forwarding (AllowTcpForwarding); retried about once a minute",
+        r = port.remote,
+        l = port.local
+    )
+}
+
+/// The ssh invocation for one reverse tunnel: its own unmultiplexed
+/// connection, ended by the server's refusal.
+fn reverse_command(ssh: &Ssh, port: ReversePort) -> std::process::Command {
+    let mut cmd = ssh.direct_command();
+    cmd.args(["-o", "ExitOnForwardFailure=yes"]);
+    cmd.args(["-o", MARKER]);
+    cmd.arg("-N");
+    cmd.arg("-R").arg(r_spec(port));
+    cmd.arg("--").arg(&ssh.dest);
+    cmd.stdin(Stdio::null());
+    cmd
+}
+
+/// One -R spec. The server end is spelled `127.0.0.1` every time: an
+/// empty bind address means "the server's default", and a `*` or
+/// `0.0.0.0` would offer this machine's port to the server's network.
+fn r_spec(port: ReversePort) -> String {
+    format!("127.0.0.1:{}:127.0.0.1:{}", port.remote, port.local)
+}
+
 /// One -L spec; IPv6 connect addresses need brackets or ssh rejects
 /// the whole forwarding set at startup.
 fn l_spec(t: &Tunnel) -> String {
@@ -379,7 +656,11 @@ fn l_spec(t: &Tunnel) -> String {
 // ─── orphan defence ─────────────────────────────────────────────────
 
 fn pid_path(stack_id: &str) -> Option<PathBuf> {
-    Some(crate::intent::stack_dir(stack_id)?.join(PID_FILE))
+    pid_path_named(stack_id, PID_FILE)
+}
+
+fn pid_path_named(stack_id: &str, name: &str) -> Option<PathBuf> {
+    Some(crate::intent::stack_dir(stack_id)?.join(name))
 }
 
 fn remember_pid(stack_id: &str, pid: u32) -> Option<PathBuf> {
@@ -411,19 +692,30 @@ fn forget_pid(path: Option<&Path>) {
 pub fn sweep_orphans() -> usize {
     let mut swept = 0;
     for id in crate::intent::stack_ids() {
-        let Some(path) = pid_path(&id) else { continue };
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let _ = std::fs::remove_file(&path);
-        let Ok(pid) = text.trim().parse::<u32>() else {
-            continue;
-        };
-        if is_our_tunnel(pid) && kill(pid) {
-            swept += 1;
+        for name in [PID_FILE, REVERSE_PID_FILE] {
+            let Some(path) = pid_path_named(&id, name) else {
+                continue;
+            };
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let _ = std::fs::remove_file(&path);
+            for pid in recorded_pids(&text) {
+                if is_our_tunnel(pid) && kill(pid) {
+                    swept += 1;
+                }
+            }
         }
     }
     swept
+}
+
+/// The pids a pid file names: one per line, the forward child's file
+/// holding exactly one. A line that is not a pid is skipped, not fatal.
+fn recorded_pids(text: &str) -> Vec<u32> {
+    text.lines()
+        .filter_map(|l| l.trim().parse::<u32>().ok())
+        .collect()
 }
 
 /// Does this pid still belong to a tunnel of ours? Asked with `ps`,
@@ -452,11 +744,23 @@ fn kill(pid: u32) -> bool {
 /// The published-port zoo, from the REMOTE-resolved model:
 /// plain ports, host_ip-bound, ranges ("8080-8090"), udp (skipped —
 /// ssh -L is TCP), unpublished targets (skipped), network_mode: host
-/// (warned — such services never appear in ports). `remap` moves the
-/// local end of a published port (see the header).
-pub fn tunnels_from_model(model: &Model, remap: &BTreeMap<u16, u16>) -> (Vec<Tunnel>, Vec<String>) {
+/// (warned — such services never appear in ports, and `[forward] extra`
+/// is the way to name them). `remap` moves the local end of a published
+/// port, and of a bare extra; `extra` adds ports no service publishes
+/// (see the header).
+pub fn tunnels_from_model(
+    model: &Model,
+    remap: &BTreeMap<u16, u16>,
+    extra: &[ExtraPort],
+) -> (Vec<Tunnel>, Vec<String>) {
     let mut tunnels = Vec::new();
     let mut warnings = Vec::new();
+    let remapped = |port: u32| {
+        u16::try_from(port)
+            .ok()
+            .and_then(|p| remap.get(&p))
+            .map_or(port, |&local| u32::from(local))
+    };
 
     for (name, service) in &model.services {
         if service.network_mode.as_deref() == Some("host") {
@@ -464,10 +768,21 @@ pub fn tunnels_from_model(model: &Model, remap: &BTreeMap<u16, u16>) -> (Vec<Tun
             // more (measured: `network_mode` appears 0 times in the
             // compose files of a large monorepo). Pointing at a
             // command that does not exist would be worse than the dead
-            // end — so this names the dead end.
-            warnings.push(format!(
-                "service {name} uses network_mode: host — compose never reports its ports, so Ulak cannot see them and cannot tunnel them; reach them over ssh, or publish them with a ports: entry"
-            ));
+            // end — so this names the one way in that does exist.
+            warnings.push(if extra.is_empty() {
+                format!(
+                    "service {name} uses network_mode: host — compose never reports its ports, so Ulak cannot see them; name them in [forward] extra (extra = [\"8080\"]) to tunnel them, or publish them with a ports: entry"
+                )
+            } else {
+                format!(
+                    "service {name} uses network_mode: host — compose never reports its ports; only the ones in [forward] extra are tunneled: {}",
+                    extra
+                        .iter()
+                        .map(ExtraPort::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            });
         }
         for port in &service.ports {
             if let Some(proto) = &port.protocol
@@ -501,12 +816,8 @@ pub fn tunnels_from_model(model: &Model, remap: &BTreeMap<u16, u16>) -> (Vec<Tun
             // Tunnels end at the server's PUBLISHED port; the container
             // target never matters on this side.
             for port_no in published_ports {
-                let local_port = u16::try_from(port_no)
-                    .ok()
-                    .and_then(|p| remap.get(&p))
-                    .map_or(port_no, |&local| u32::from(local));
                 tunnels.push(Tunnel {
-                    local_port,
+                    local_port: remapped(port_no),
                     connect_ip: connect_ip.clone(),
                     remote_port: port_no,
                     service: name.clone(),
@@ -514,17 +825,36 @@ pub fn tunnels_from_model(model: &Model, remap: &BTreeMap<u16, u16>) -> (Vec<Tun
             }
         }
     }
+    // The server's loopback, like an unbound publish: a port Compose does
+    // not report has no host_ip to honour, and a `network_mode: host`
+    // service listening on all interfaces answers there too.
+    for e in extra {
+        let remote = u32::from(e.remote);
+        tunnels.push(Tunnel {
+            local_port: e.local.map_or_else(|| remapped(remote), u32::from),
+            connect_ip: "127.0.0.1".into(),
+            remote_port: remote,
+            service: String::new(),
+        });
+    }
     // Two publishes can want the same LOCAL port (different host_ips, or
     // a remap onto a number another service publishes); only one tunnel
     // can bind it — say so instead of silently picking. Within a port the
     // un-remapped publish sorts first and keeps it: a remap is this
     // machine's preference and must not take a port from another service.
-    tunnels.sort_by_key(|t| (t.local_port, t.remapped().is_some()));
+    // An extra sorts after every publish for the same reason, and one that
+    // names exactly a published tunnel is that tunnel, kept once in silence.
+    tunnels.sort_by_key(|t| (t.local_port, t.is_extra(), t.remapped().is_some()));
     let mut kept: Vec<Tunnel> = Vec::new();
     for t in tunnels {
         match kept.last() {
             Some(prev) if prev.local_port == t.local_port => {
-                warnings.push(collision(prev, &t));
+                let same = t.is_extra()
+                    && prev.remote_port == t.remote_port
+                    && prev.connect_ip == t.connect_ip;
+                if !same {
+                    warnings.push(collision(prev, &t));
+                }
             }
             _ => kept.push(t),
         }
@@ -532,8 +862,61 @@ pub fn tunnels_from_model(model: &Model, remap: &BTreeMap<u16, u16>) -> (Vec<Tun
     (kept, warnings)
 }
 
+/// `[forward] reverse` less any server port the stack publishes itself:
+/// Docker already holds that port on the server, so the `-R` would be
+/// refused, and the published service is what the port means there.
+pub fn reverse_from_model(
+    model: &Model,
+    reverse: &[ReversePort],
+) -> (Vec<ReversePort>, Vec<String>) {
+    if reverse.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let published: BTreeMap<u32, &str> = model
+        .services
+        .iter()
+        .flat_map(|(name, svc)| {
+            svc.ports
+                .iter()
+                // A udp publish leaves the TCP port free for the `-R`.
+                .filter(|p| {
+                    !p.protocol
+                        .as_deref()
+                        .is_some_and(|proto| proto.eq_ignore_ascii_case("udp"))
+                })
+                .filter_map(|p| p.published.as_deref())
+                .filter_map(parse_port_or_range)
+                .flatten()
+                .map(move |port| (port, name.as_str()))
+        })
+        .collect();
+    let mut kept = Vec::new();
+    let mut warnings = Vec::new();
+    for r in reverse {
+        match published.get(&u32::from(r.remote)) {
+            Some(service) => warnings.push(format!(
+                "[forward] reverse wants server port {} (→ localhost:{}), which {service} publishes there — the server cannot bind it twice; give the reverse entry another server port",
+                r.remote, r.local
+            )),
+            None => kept.push(*r),
+        }
+    }
+    (kept, warnings)
+}
+
 /// What to say when `dropped` lost its local port to `kept`.
 fn collision(kept: &Tunnel, dropped: &Tunnel) -> String {
+    if dropped.is_extra() {
+        let holder = if kept.is_extra() {
+            format!("the extra for server port {}", kept.remote_port)
+        } else {
+            kept.service.clone()
+        };
+        return format!(
+            "[forward] extra wants local port {} for server port {}, which {holder} already takes — leaving server port {} unforwarded; give it another local port (extra = [\"<local>:{}\"])",
+            dropped.local_port, dropped.remote_port, dropped.remote_port, dropped.remote_port
+        );
+    }
     match (kept.remapped(), dropped.remapped()) {
         (None, Some(server)) => format!(
             "[forward] remap sends server port {server} ({}) to local port {}, which {} already publishes — tunneling {} there and leaving {server} unforwarded; give server port {server} another local port",
@@ -613,7 +996,7 @@ mod tests {
                 "hostnet": {"network_mode": "host"}
             }}"#,
         );
-        let (tunnels, warnings) = tunnels_from_model(&m, &BTreeMap::new());
+        let (tunnels, warnings) = tunnels_from_model(&m, &BTreeMap::new(), &[]);
         let ports: Vec<u32> = tunnels.iter().map(|t| t.local_port).collect();
         assert_eq!(ports, vec![5432, 8080, 8081, 9000, 9001, 9002]);
         // specific-IP binds connect to that IP on the server side
@@ -640,18 +1023,42 @@ mod tests {
     }
 
     #[test]
-    fn a_host_network_service_is_a_dead_end_not_a_command_that_no_longer_exists() {
+    fn a_host_network_service_points_at_forward_extra_not_a_command_that_no_longer_exists() {
         // Decision 6 removed `ulak forward <port>`; measured, the
         // target repo's compose files use network_mode zero times.
         // The warning has to point at the truth, not at a dead command.
         let m = model(r#"{"services": {"vpn": {"network_mode": "host"}}}"#);
-        let (_, warnings) = tunnels_from_model(&m, &BTreeMap::new());
+        let (_, warnings) = tunnels_from_model(&m, &BTreeMap::new(), &[]);
         assert_eq!(warnings.len(), 1);
         assert!(
             !warnings[0].contains("ulak forward"),
             "the warning names a command that no longer exists: {warnings:?}"
         );
-        assert!(warnings[0].contains("cannot tunnel them"), "{warnings:?}");
+        assert!(
+            warnings[0].contains("name them in [forward] extra"),
+            "{warnings:?}"
+        );
+
+        // Once extras are named, the warning says which ones travel
+        // instead of repeating advice the user already took.
+        let extra = [
+            ExtraPort {
+                local: None,
+                remote: 8080,
+            },
+            ExtraPort {
+                local: Some(19000),
+                remote: 9000,
+            },
+        ];
+        let (tunnels, warnings) = tunnels_from_model(&m, &BTreeMap::new(), &extra);
+        assert_eq!(tunnels.len(), 2, "{tunnels:?}");
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0]
+                .ends_with("only the ones in [forward] extra are tunneled: 8080, 19000:9000"),
+            "{warnings:?}"
+        );
     }
 
     #[test]
@@ -700,7 +1107,7 @@ mod tests {
                 "b": {"ports": [{"published": "8080", "host_ip": "198.51.100.7"}]}
             }}"#,
         );
-        let (tunnels, warnings) = tunnels_from_model(&m, &BTreeMap::new());
+        let (tunnels, warnings) = tunnels_from_model(&m, &BTreeMap::new(), &[]);
         assert_eq!(tunnels.len(), 1);
         assert!(
             warnings.iter().any(|w| w.contains("wanted by both")),
@@ -721,7 +1128,7 @@ mod tests {
             }}"#,
         );
         let remap = BTreeMap::from([(5432, 15432), (8080, 18080), (9001, 19001), (6379, 16379)]);
-        let (tunnels, warnings) = tunnels_from_model(&m, &remap);
+        let (tunnels, warnings) = tunnels_from_model(&m, &remap, &[]);
         assert!(
             warnings.is_empty(),
             "a remap of a port nobody publishes is silent: {warnings:?}"
@@ -767,7 +1174,7 @@ mod tests {
                     "{web}": {{"ports": [{{"published": "3000", "host_ip": "127.0.0.1"}}]}}
                 }}}}"#
             ));
-            let (tunnels, warnings) = tunnels_from_model(&m, &BTreeMap::from([(5432, 3000)]));
+            let (tunnels, warnings) = tunnels_from_model(&m, &BTreeMap::from([(5432, 3000)]), &[]);
             assert_eq!(tunnels.len(), 1, "{tunnels:?}");
             assert_eq!(
                 (
@@ -843,11 +1250,233 @@ mod tests {
         );
     }
 
+    fn extra(local: Option<u16>, remote: u16) -> ExtraPort {
+        ExtraPort { local, remote }
+    }
+
+    fn reverse(remote: u16, local: u16) -> ReversePort {
+        ReversePort { remote, local }
+    }
+
+    /// Extras join a stack that publishes nothing — the `network_mode:
+    /// host` case they exist for — on the server's loopback, owned by no
+    /// service. A bare one takes the remap; a spelled one keeps its port.
+    #[test]
+    fn extras_are_tunnels_no_service_owns_and_a_bare_one_takes_the_remap() {
+        let m = model(r#"{"services": {"app": {"network_mode": "host"}}}"#);
+        let remap = BTreeMap::from([(8080, 18080), (9000, 29000)]);
+        let (tunnels, _) = tunnels_from_model(
+            &m,
+            &remap,
+            &[
+                extra(None, 8080),
+                extra(Some(19000), 9000),
+                extra(None, 6379),
+            ],
+        );
+        let pairs: Vec<(u32, u32, &str, &str)> = tunnels
+            .iter()
+            .map(|t| {
+                (
+                    t.local_port,
+                    t.remote_port,
+                    t.service.as_str(),
+                    t.connect_ip.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                (6379, 6379, "", "127.0.0.1"),
+                (18080, 8080, "", "127.0.0.1"),
+                (19000, 9000, "", "127.0.0.1"),
+            ]
+        );
+        assert!(tunnels.iter().all(Tunnel::is_extra));
+        assert_eq!(l_spec(&tunnels[2]), "127.0.0.1:19000:127.0.0.1:9000");
+    }
+
+    /// An extra naming exactly a published tunnel is that tunnel, kept
+    /// once without a word; one that wants a published port's local
+    /// number loses it to the publish, and is told how to move.
+    #[test]
+    fn an_extra_never_takes_a_published_port_and_a_duplicate_is_silent() {
+        let m = model(
+            r#"{"services": {
+                "web": {"ports": [{"published": "8080", "host_ip": "127.0.0.1"}]},
+                "db":  {"ports": [{"published": "5432", "host_ip": "127.0.0.1"}]}
+            }}"#,
+        );
+        let (tunnels, warnings) = tunnels_from_model(
+            &m,
+            &BTreeMap::new(),
+            &[extra(None, 8080), extra(Some(5432), 9000)],
+        );
+        let pairs: Vec<(u32, u32, &str)> = tunnels
+            .iter()
+            .map(|t| (t.local_port, t.remote_port, t.service.as_str()))
+            .collect();
+        assert_eq!(pairs, vec![(5432, 5432, "db"), (8080, 8080, "web")]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("[forward] extra wants local port 5432 for server port 9000")
+                && warnings[0].contains("which db already takes")
+                && warnings[0].contains("extra = [\"<local>:9000\"]"),
+            "{warnings:?}"
+        );
+    }
+
+    /// The report names an extra's server port even when the two numbers
+    /// agree — with no service, it is the only thing the target says —
+    /// and a plain published port still serializes as before.
+    #[test]
+    fn an_extra_always_reports_its_server_port() {
+        let ex = Tunnel {
+            service: String::new(),
+            ..tunnel(8080)
+        };
+        assert_eq!(ex.reported_remote(), Some(8080));
+        assert_eq!(tunnel(8080).reported_remote(), None);
+        assert_eq!(
+            crate::intent::forward_target(&ex.service, ex.reported_remote()),
+            "server:8080"
+        );
+        let edit = [
+            Tunnel {
+                service: String::new(),
+                ..tunnel(8080)
+            },
+            tunnel(3000),
+        ];
+        assert!(
+            !same_ports(edit.iter(), &[tunnel(3000)]),
+            "removing an extra is a different set"
+        );
+    }
+
+    /// A reverse entry on a port the stack publishes would be refused by
+    /// the server; it is dropped with the reason, and the rest are kept.
+    #[test]
+    fn a_reverse_port_the_stack_publishes_is_dropped_and_named() {
+        let m = model(
+            r#"{"services": {
+                "web": {"ports": [{"published": "8000-8001"}]},
+                "dns": {"ports": [{"published": "9003", "protocol": "udp"}]}
+            }}"#,
+        );
+        let (kept, warnings) = reverse_from_model(&m, &[reverse(8001, 8001), reverse(9003, 9003)]);
+        assert_eq!(
+            kept,
+            vec![reverse(9003, 9003)],
+            "a udp publish leaves the tcp port to the reverse tunnel"
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("server port 8001")
+                && warnings[0].contains("which web publishes there"),
+            "{warnings:?}"
+        );
+        assert_eq!(reverse_from_model(&m, &[]), (Vec::new(), Vec::new()));
+    }
+
+    /// The server end is spelled 127.0.0.1 every time — never empty,
+    /// never a wildcard — and the child is our own unmultiplexed,
+    /// marked, refusal-ended connection.
+    #[test]
+    fn a_reverse_tunnel_asks_the_server_for_its_loopback_only() {
+        assert_eq!(
+            r_spec(reverse(19003, 9003)),
+            "127.0.0.1:19003:127.0.0.1:9003"
+        );
+        let ssh = Ssh::new("example").unwrap();
+        let cmd = reverse_command(&ssh, reverse(9003, 9003));
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let joined = args.join(" ");
+        assert!(
+            joined.contains("-o ExitOnForwardFailure=yes")
+                && joined.contains(&format!("-o {MARKER}"))
+                && joined.contains("-N -R 127.0.0.1:9003:127.0.0.1:9003 -- example"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("-S none"),
+            "never on the shared master: {joined}"
+        );
+        assert!(!joined.contains(" -L "), "{joined}");
+    }
+
+    /// A refused reverse tunnel is noticed once, reported closed and
+    /// named, and not retried before `REVERSE_RETRY` — a busy server port
+    /// must not cost a fresh ssh connection on every tick.
+    #[test]
+    fn a_refused_reverse_tunnel_is_reported_closed_and_retried_at_its_pace() {
+        let ssh = Ssh::new("example").unwrap();
+        let child = std::process::Command::new("sh")
+            .args(["-c", "exit 255"])
+            .spawn()
+            .unwrap();
+        let mut set = Reverses {
+            entries: vec![ReverseChild {
+                port: reverse(9003, 9003),
+                child: Some(child),
+                failed: None,
+            }],
+            stack_id: "test-reverse-reap".into(),
+            pid_file: None,
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let said = loop {
+            let said = set.reap(&ssh);
+            if !said.is_empty() || Instant::now() > deadline {
+                break said;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].starts_with("server port 9003 NOT reverse-forwarded (→ localhost:9003)")
+                && said[0].contains("(ssh exit 255)")
+                && said[0].contains("ssh example ss -ltnp 'sport = :9003'"),
+            "{said:?}"
+        );
+        assert_eq!(
+            set.states(),
+            vec![ReverseState {
+                remote_port: 9003,
+                local_port: 9003,
+                open: false
+            }]
+        );
+        assert!(set.reap(&ssh).is_empty(), "said once, not every tick");
+        assert_eq!(
+            set.revive(&ssh),
+            (false, Vec::new()),
+            "a port refused a moment ago waits out REVERSE_RETRY"
+        );
+        assert!(set.covers(&[reverse(9003, 9003)]));
+        assert!(!set.covers(&[reverse(9003, 9004)]), "a new local end");
+        assert!(!set.covers(&[]), "an entry removed");
+    }
+
+    /// The orphan sweep reads both pid files, one pid per line, and skips
+    /// a line that is not one rather than giving up on the rest.
+    #[test]
+    fn a_pid_file_names_one_pid_per_line() {
+        assert_eq!(recorded_pids("4242"), vec![4242]);
+        assert_eq!(recorded_pids("4242\n4243\n"), vec![4242, 4243]);
+        assert_eq!(recorded_pids("4242\nnope\n 17 \n"), vec![4242, 17]);
+        assert!(recorded_pids("").is_empty());
+    }
+
     #[test]
     fn numeric_published_from_json_number() {
         // compose emits published as a string, but be liberal.
         let m = model(r#"{"services": {"w": {"ports": [{"target": 80, "published": 8088}]}}}"#);
-        let (tunnels, _) = tunnels_from_model(&m, &BTreeMap::new());
+        let (tunnels, _) = tunnels_from_model(&m, &BTreeMap::new(), &[]);
         assert_eq!(tunnels[0].local_port, 8088);
     }
 
@@ -856,7 +1485,7 @@ mod tests {
         let m = model(
             r#"{"services": {"w": {"ports": [{"published": "9-1"}, {"published": "1-99999"}]}}}"#,
         );
-        let (tunnels, warnings) = tunnels_from_model(&m, &BTreeMap::new());
+        let (tunnels, warnings) = tunnels_from_model(&m, &BTreeMap::new(), &[]);
         assert!(tunnels.is_empty());
         assert_eq!(warnings.len(), 2);
     }

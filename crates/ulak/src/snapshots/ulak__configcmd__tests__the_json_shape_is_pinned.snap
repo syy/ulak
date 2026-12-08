@@ -64,6 +64,16 @@ expression: json
       "from": "default"
     },
     {
+      "key": "forward.extra",
+      "value": "(none)",
+      "from": "default"
+    },
+    {
+      "key": "forward.reverse",
+      "value": "(none)",
+      "from": "default"
+    },
+    {
       "key": "service.auto",
       "value": "true",
       "from": "default"

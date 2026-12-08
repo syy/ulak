@@ -377,6 +377,8 @@ fn settings_of(c: &Config) -> Vec<(&'static str, String)> {
         ("sync.no_history", c.sync.no_history.to_string()),
         ("forward.auto", c.forward.auto.to_string()),
         ("forward.remap", remap(&c.forward.remap)),
+        ("forward.extra", ports(&c.forward.extra)),
+        ("forward.reverse", ports(&c.forward.reverse)),
         ("service.auto", c.service.auto.to_string()),
     ]
 }
@@ -391,6 +393,15 @@ fn remap(map: &BTreeMap<u16, u16>) -> String {
         .map(|(server, local)| format!("{server}:{local}"))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// A `[forward] extra` or `reverse` list in its own `BIND:TARGET`
+/// spelling, the order `config.rs` sorted it into.
+fn ports<T: std::fmt::Display>(v: &[T]) -> String {
+    if v.is_empty() {
+        return "(none)".to_string();
+    }
+    v.iter().map(T::to_string).collect::<Vec<_>>().join(", ")
 }
 
 fn list(v: &[String]) -> String {
@@ -972,6 +983,26 @@ mod tests {
             .clone();
         assert_eq!(entry["value"], "3000:13000, 5432:15432");
         assert_eq!(entry["from"], local.display().to_string());
+    }
+
+    /// The extra and reverse rows read back in the `BIND:TARGET`
+    /// spelling the lists take, sorted, and `(none)` when empty.
+    #[test]
+    fn the_port_list_rows_read_back_as_typed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let resolved = resolved_in(tmp.path(), &[]);
+        let settings: BTreeMap<&str, String> = settings_of(&resolved.config).into_iter().collect();
+        assert_eq!(settings["forward.extra"].as_str(), "(none)");
+        assert_eq!(settings["forward.reverse"].as_str(), "(none)");
+
+        write(
+            &tmp.path().join("ulak.local.toml"),
+            "[forward]\nextra = [\"18080:8080\", 9000]\nreverse = [\"19003:9003\", 8000]\n",
+        );
+        let resolved = resolved_in(tmp.path(), &[]);
+        let settings: BTreeMap<&str, String> = settings_of(&resolved.config).into_iter().collect();
+        assert_eq!(settings["forward.extra"].as_str(), "9000, 18080:8080");
+        assert_eq!(settings["forward.reverse"].as_str(), "8000, 19003:9003");
     }
 
     /// ULAK_CONFIG relocates the global layer rather than adding one,

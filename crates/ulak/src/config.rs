@@ -22,7 +22,16 @@
 //! (they do not append) — "sonraki katman ezer". The `[forward] remap`
 //! table follows the same rule: a layer that sets it replaces the whole
 //! map, so a checkout's `ulak.local.toml` can clear a project's remap with
-//! `remap = {}` instead of inheriting entries it cannot see.
+//! `remap = {}` instead of inheriting entries it cannot see. `[forward]
+//! extra` and `[forward] reverse` are lists and replace the same way.
+//!
+//! The two port lists share one spelling, `BIND:TARGET` — the number you
+//! connect to first, the number it reaches second, the order `ssh -L`,
+//! `ssh -R` and Docker's `ports:` already use. So `extra` reads
+//! `LOCAL:SERVER` and `reverse` reads `SERVER:LOCAL`, and a bare `PORT`
+//! means the same number on both ends. `remap` is a table keyed by the
+//! server's port, which is why `ULAK_FORWARD_REMAP` reads `SERVER:LOCAL`
+//! even for the direction `extra` spells `LOCAL:SERVER`.
 //!
 //! GLOBAL means this LAYER — the file that belongs to this machine rather
 //! than to a checkout. Docker's own globals, the argv words typed before a
@@ -237,6 +246,8 @@ impl<'de> Deserialize<'de> for DeleteBudget {
 struct RawForward {
     auto: Option<bool>,
     remap: Option<Remap>,
+    extra: Option<Extra>,
+    reverse: Option<Reverse>,
 }
 
 /// `[forward] remap`: a server's published port → the local port its
@@ -296,6 +307,183 @@ fn remap_from<'a>(
     Ok(map)
 }
 
+/// One `[forward] extra` entry: a server port Compose does not publish
+/// (a `network_mode: host` service, a sidecar's admin UI), brought home
+/// to 127.0.0.1. `local: None` is the bare `"8080"` spelling — the same
+/// number on this machine unless `[forward] remap` moves it; a spelled
+/// `"18080:8080"` already chose its local port and no remap applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ExtraPort {
+    pub local: Option<u16>,
+    pub remote: u16,
+}
+
+impl ExtraPort {
+    /// The local port it binds when no remap applies.
+    fn bind(self) -> u16 {
+        self.local.unwrap_or(self.remote)
+    }
+}
+
+impl std::fmt::Display for ExtraPort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.local {
+            Some(local) => write!(f, "{local}:{}", self.remote),
+            None => write!(f, "{}", self.remote),
+        }
+    }
+}
+
+/// One `[forward] reverse` entry: the server's 127.0.0.1:`remote` carried
+/// back to this machine's 127.0.0.1:`local` (`ssh -R`), for a webhook
+/// receiver, a debugger or a model running here. The server end is always
+/// its loopback; `forward.rs` owns why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ReversePort {
+    pub remote: u16,
+    pub local: u16,
+}
+
+impl std::fmt::Display for ReversePort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.remote == self.local {
+            write!(f, "{}", self.remote)
+        } else {
+            write!(f, "{}:{}", self.remote, self.local)
+        }
+    }
+}
+
+/// A list entry as TOML may write it: `8080` or `"18080:8080"`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawPortEntry {
+    Number(i64),
+    Text(String),
+}
+
+impl RawPortEntry {
+    fn text(&self) -> String {
+        match self {
+            RawPortEntry::Number(n) => n.to_string(),
+            RawPortEntry::Text(t) => t.clone(),
+        }
+    }
+}
+
+/// `[forward] extra`, validated while the file is read for `Remap`'s
+/// reason.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Extra(Vec<ExtraPort>);
+
+impl<'de> Deserialize<'de> for Extra {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let raw = Vec::<RawPortEntry>::deserialize(d)?;
+        extra_from(raw.iter().map(RawPortEntry::text))
+            .map(Extra)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// `[forward] reverse`, validated while the file is read.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Reverse(Vec<ReversePort>);
+
+impl<'de> Deserialize<'de> for Reverse {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let raw = Vec::<RawPortEntry>::deserialize(d)?;
+        reverse_from(raw.iter().map(RawPortEntry::text))
+            .map(Reverse)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// `PORT` or `BIND:TARGET`, for both lists: the first number is the one
+/// that listens. Answers `(first, second)`; a bare port has no second.
+/// No address — the listening end is always 127.0.0.1, so
+/// an `IP:BIND:TARGET` spelling would promise a binding Ulak never makes.
+fn port_spec(key: &str, raw: &str) -> std::result::Result<(u16, Option<u16>), String> {
+    let example = match key {
+        "forward.extra" => "\"8080\" or \"18080:8080\" (LOCAL:SERVER)",
+        _ => "\"9003\" or \"19003:9003\" (SERVER:LOCAL)",
+    };
+    let bad = |why: &str| format!("{key}: `{raw}` {why} — write {example}");
+    let parts: Vec<&str> = raw.split(':').collect();
+    match parts.as_slice() {
+        [one] => port_number(one)
+            .map(|p| (p, None))
+            .ok_or_else(|| bad("is not a port from 1 to 65535")),
+        [bind, target] => match (port_number(bind), port_number(target)) {
+            (Some(b), Some(t)) => Ok((b, Some(t))),
+            _ => Err(bad("is not two ports from 1 to 65535")),
+        },
+        _ => Err(bad(
+            "names an address — Ulak always binds 127.0.0.1, so give only ports",
+        )),
+    }
+}
+
+/// The one judge of `[forward] extra`, for the TOML list and
+/// `ULAK_FORWARD_EXTRA` alike. Sorted, so `ulak config` and the plan read
+/// the same however the list was typed.
+fn extra_from(
+    entries: impl IntoIterator<Item = String>,
+) -> std::result::Result<Vec<ExtraPort>, String> {
+    let mut by_bind: BTreeMap<u16, ExtraPort> = BTreeMap::new();
+    for raw in entries {
+        let port = match port_spec("forward.extra", &raw)? {
+            (remote, None) => ExtraPort {
+                local: None,
+                remote,
+            },
+            (local, Some(remote)) => ExtraPort {
+                local: Some(local),
+                remote,
+            },
+        };
+        if let Some(other) = by_bind.insert(port.bind(), port) {
+            return Err(if other.remote == port.remote {
+                format!(
+                    "forward.extra: local port {} is listed twice — keep one entry",
+                    port.bind()
+                )
+            } else {
+                format!(
+                    "forward.extra: `{other}` and `{port}` both bind local port {} — only one tunnel can hold it; give one of them another local port",
+                    port.bind()
+                )
+            });
+        }
+    }
+    Ok(by_bind.into_values().collect())
+}
+
+/// The one judge of `[forward] reverse`, for the TOML list and
+/// `ULAK_FORWARD_REVERSE` alike. Two entries may share a local target;
+/// two cannot share a server port, since only one can bind it.
+fn reverse_from(
+    entries: impl IntoIterator<Item = String>,
+) -> std::result::Result<Vec<ReversePort>, String> {
+    let mut by_remote: BTreeMap<u16, ReversePort> = BTreeMap::new();
+    for raw in entries {
+        let (remote, local) = port_spec("forward.reverse", &raw)?;
+        let port = ReversePort {
+            remote,
+            local: local.unwrap_or(remote),
+        };
+        if let Some(other) = by_remote.insert(remote, port) {
+            return Err(if other == port {
+                format!("forward.reverse: server port {remote} is listed twice — keep one entry")
+            } else {
+                format!(
+                    "forward.reverse: `{other}` and `{port}` both bind server port {remote} — only one tunnel can hold it; give one of them another server port"
+                )
+            });
+        }
+    }
+    Ok(by_remote.into_values().collect())
+}
+
 /// A TCP port as a person writes one: digits only, 1..=65535. No sign,
 /// no whitespace and no range — a remap names one published port.
 fn port_number(raw: &str) -> Option<u16> {
@@ -349,6 +537,12 @@ pub struct ForwardCfg {
     /// on its own number. Validated (`remap_from`): every port is 1..=65535
     /// and no two server ports share a local one.
     pub remap: BTreeMap<u16, u16>,
+    /// Server ports Compose does not publish, brought home anyway; sorted
+    /// by local port, no two binding one (`extra_from`).
+    pub extra: Vec<ExtraPort>,
+    /// Server loopback ports carried back to this machine (`ssh -R`);
+    /// sorted by server port, no two binding one (`reverse_from`).
+    pub reverse: Vec<ReversePort>,
 }
 
 #[derive(Debug, Clone)]
@@ -391,6 +585,8 @@ impl Default for Config {
             forward: ForwardCfg {
                 auto: true,
                 remap: BTreeMap::new(),
+                extra: Vec::new(),
+                reverse: Vec::new(),
             },
             service: ServiceCfg {
                 auto: true,
@@ -447,6 +643,14 @@ impl Config {
             if let Some(Remap(map)) = forward.remap {
                 self.forward.remap = map;
                 won.set("forward.remap", from);
+            }
+            if let Some(Extra(ports)) = forward.extra {
+                self.forward.extra = ports;
+                won.set("forward.extra", from);
+            }
+            if let Some(Reverse(ports)) = forward.reverse {
+                self.forward.reverse = ports;
+                won.set("forward.reverse", from);
             }
         }
         // Whether this MACHINE runs a background service is not a
@@ -1532,6 +1736,16 @@ pub(crate) const ENV_VARS: &[EnvVar] = &[
         secret: false,
     },
     EnvVar {
+        name: "ULAK_FORWARD_EXTRA",
+        key: Some("forward.extra"),
+        secret: false,
+    },
+    EnvVar {
+        name: "ULAK_FORWARD_REVERSE",
+        key: Some("forward.reverse"),
+        secret: false,
+    },
+    EnvVar {
         name: "ULAK_SERVICE_AUTO",
         key: Some("service.auto"),
         secret: false,
@@ -1652,6 +1866,14 @@ fn apply_env(config: &mut Config, env: &BTreeMap<String, String>, won: &mut Won)
             }
             "ULAK_FORWARD_AUTO" => config.forward.auto = env_bool(var.name, raw)?,
             "ULAK_FORWARD_REMAP" => config.forward.remap = env_remap(var.name, raw)?,
+            "ULAK_FORWARD_EXTRA" => {
+                config.forward.extra = extra_from(env_list(raw))
+                    .map_err(|why| env_ports_refusal(var.name, why, "8080\\n18080:8080"))?
+            }
+            "ULAK_FORWARD_REVERSE" => {
+                config.forward.reverse = reverse_from(env_list(raw))
+                    .map_err(|why| env_ports_refusal(var.name, why, "9003\\n19003:9003"))?
+            }
             // No warning, unlike a project TOML carrying [service]:
             // whoever sets an environment variable is the machine's owner
             // or the CI job's, not a checked-in file speaking for someone
@@ -1711,6 +1933,16 @@ fn env_remap(name: &str, raw: &str) -> Result<BTreeMap<u16, u16>> {
         pairs.push((remote.trim().to_string(), local.trim().to_string()));
     }
     remap_from(pairs.iter().map(|(r, l)| (r.as_str(), l.clone()))).map_err(refuse)
+}
+
+/// `ULAK_FORWARD_EXTRA` / `ULAK_FORWARD_REVERSE` refused in the list
+/// rule's words: one entry per line, as `env_list` splits every list.
+fn env_ports_refusal(name: &str, why: String, example: &str) -> anyhow::Error {
+    fail!("{name} is not a port list: {why}")
+        .now(format!(
+            "set {name} to one entry per line, for example {name}=$'{example}'"
+        ))
+        .into_err()
 }
 
 /// The `--max-delete` value, refused in Ulak's own words.
@@ -2199,6 +2431,8 @@ mod tests {
                 "sync.no_history" => "hold",
                 "forward.auto" | "service.auto" => "false",
                 "forward.remap" => "5432:15432",
+                "forward.extra" => "18080:8080",
+                "forward.reverse" => "9003",
                 _ => "probe",
             };
             let got = load_layers_in(home, None, &env(&[(var.name, probe)])).unwrap();
@@ -2212,6 +2446,20 @@ mod tests {
                 "sync.no_history" => got.sync.no_history == NoHistory::Hold,
                 "forward.auto" => !got.forward.auto,
                 "forward.remap" => got.forward.remap == BTreeMap::from([(5432, 15432)]),
+                "forward.extra" => {
+                    got.forward.extra
+                        == [ExtraPort {
+                            local: Some(18080),
+                            remote: 8080,
+                        }]
+                }
+                "forward.reverse" => {
+                    got.forward.reverse
+                        == [ReversePort {
+                            remote: 9003,
+                            local: 9003,
+                        }]
+                }
                 "service.auto" => !got.service.auto,
                 other => panic!("{other} has a row but this test cannot see it take effect"),
             };
@@ -2870,6 +3118,210 @@ mod tests {
             );
             assert!(said.contains(why), "{raw}: {said}");
             assert!(said.contains("ULAK_FORWARD_REMAP=5432:15432"), "{said}");
+        }
+    }
+
+    /// Both lists take a bare port or `BIND:TARGET`, as a string or a
+    /// TOML integer, sorted on the way in; a later layer replaces each
+    /// whole list, an empty one clears it, and the layer is named.
+    #[test]
+    fn extra_and_reverse_read_both_spellings_and_a_later_layer_replaces_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let project = home.join(PROJECT_CONFIG);
+        let local = home.join(LOCAL_CONFIG);
+        write(
+            &project,
+            "[forward]\nextra = [\"18080:8080\", 9000]\nreverse = [9003, \"18000:8000\"]\n",
+        );
+        let got = resolve_layers_in(home, None, &BTreeMap::new()).unwrap();
+        assert_eq!(
+            got.config.forward.extra,
+            [
+                ExtraPort {
+                    local: None,
+                    remote: 9000
+                },
+                ExtraPort {
+                    local: Some(18080),
+                    remote: 8080
+                },
+            ]
+        );
+        assert_eq!(
+            got.config.forward.reverse,
+            [
+                ReversePort {
+                    remote: 9003,
+                    local: 9003
+                },
+                ReversePort {
+                    remote: 18000,
+                    local: 8000
+                },
+            ]
+        );
+        assert_eq!(got.won.of("forward.extra"), Source::File(project.clone()));
+        assert_eq!(got.won.of("forward.reverse"), Source::File(project.clone()));
+        assert_eq!(got.won.of("forward.remap"), Source::Default);
+
+        write(&local, "[forward]\nextra = []\n");
+        let got = resolve_layers_in(home, None, &BTreeMap::new()).unwrap();
+        assert!(got.config.forward.extra.is_empty(), "an empty list clears");
+        assert_eq!(got.won.of("forward.extra"), Source::File(local.clone()));
+        assert_eq!(
+            got.config.forward.reverse.len(),
+            2,
+            "a layer that sets only extra leaves reverse alone"
+        );
+
+        let got = resolve_layers_in(
+            home,
+            None,
+            &env(&[
+                ("ULAK_FORWARD_EXTRA", "8080\n 18081:8081 \n"),
+                ("ULAK_FORWARD_REVERSE", "19003:9003"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            got.config.forward.extra,
+            [
+                ExtraPort {
+                    local: None,
+                    remote: 8080
+                },
+                ExtraPort {
+                    local: Some(18081),
+                    remote: 8081
+                },
+            ]
+        );
+        assert_eq!(
+            got.config.forward.reverse,
+            [ReversePort {
+                remote: 19003,
+                local: 9003
+            }]
+        );
+        assert_eq!(
+            got.won.of("forward.reverse"),
+            Source::Env("ULAK_FORWARD_REVERSE")
+        );
+        assert_eq!(
+            got.config.forward.extra[1].to_string(),
+            "18081:8081",
+            "read back in the spelling it was written in"
+        );
+    }
+
+    /// Every entry that is not a bindable port, names an address, or
+    /// binds one port twice refuses the file with the reason; the
+    /// accepting edges beside them still load.
+    #[test]
+    fn a_port_list_entry_that_cannot_be_bound_is_refused_while_the_file_is_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let refused = |toml: &str, why: &str| {
+            write(&home.join(PROJECT_CONFIG), toml);
+            let err = load_layers_in(home, None, &BTreeMap::new())
+                .expect_err(&format!("{toml} must be refused"));
+            let said = ui::flatten(&err);
+            assert!(said.contains("is not valid Ulak TOML"), "{said}");
+            assert!(said.contains(why), "{toml}: {said}");
+        };
+        refused(
+            "[forward]\nextra = [0]\n",
+            "forward.extra: `0` is not a port from 1 to 65535",
+        );
+        refused("[forward]\nextra = [70000]\n", "`70000` is not a port");
+        refused("[forward]\nextra = [-1]\n", "`-1` is not a port");
+        refused("[forward]\nextra = [\"web\"]\n", "`web` is not a port");
+        refused(
+            "[forward]\nextra = [\"8080-8090\"]\n",
+            "`8080-8090` is not a port",
+        );
+        refused(
+            "[forward]\nextra = [\"18080:0\"]\n",
+            "`18080:0` is not two ports",
+        );
+        refused(
+            "[forward]\nextra = [\"0.0.0.0:8080:8080\"]\n",
+            "names an address — Ulak always binds 127.0.0.1",
+        );
+        refused(
+            "[forward]\nextra = [\"8080\", 8080]\n",
+            "local port 8080 is listed twice",
+        );
+        refused(
+            "[forward]\nextra = [\"8080\", \"8080:9000\"]\n",
+            "`8080` and `8080:9000` both bind local port 8080",
+        );
+        refused("[forward]\nextra = \"8080\"\n", "extra");
+        refused(
+            "[forward]\nreverse = [\"0:9003\"]\n",
+            "forward.reverse: `0:9003` is not two ports",
+        );
+        refused(
+            "[forward]\nreverse = [\"127.0.0.1:9003:9003\"]\n",
+            "names an address",
+        );
+        refused(
+            "[forward]\nreverse = [9003, \"9003:9003\"]\n",
+            "server port 9003 is listed twice",
+        );
+        refused(
+            "[forward]\nreverse = [\"9003:9003\", \"9003:9004\"]\n",
+            "`9003` and `9003:9004` both bind server port 9003",
+        );
+        refused("[forward]\nrevers = [9003]\n", "revers");
+
+        // The accepting edges: the highest port, one server port per
+        // local port in reverse (two may share a local target), and two
+        // local ports reaching one server port through extra.
+        write(
+            &home.join(PROJECT_CONFIG),
+            "[forward]\nextra = [\"65535\", \"18080:8080\", \"8080\"]\nreverse = [\"9003:1\", \"9004:1\"]\n",
+        );
+        let got = load_layers_in(home, None, &BTreeMap::new()).unwrap();
+        assert_eq!(got.forward.extra.len(), 3);
+        assert_eq!(got.forward.reverse.len(), 2);
+    }
+
+    #[test]
+    fn a_port_list_variable_that_is_not_one_entry_per_line_is_refused_by_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, raw, why) in [
+            (
+                "ULAK_FORWARD_EXTRA",
+                "8080,9000",
+                "`8080,9000` is not a port",
+            ),
+            (
+                "ULAK_FORWARD_EXTRA",
+                "8080 9000",
+                "`8080 9000` is not a port",
+            ),
+            ("ULAK_FORWARD_EXTRA", "8080\n8080", "listed twice"),
+            (
+                "ULAK_FORWARD_REVERSE",
+                "9003:x",
+                "`9003:x` is not two ports",
+            ),
+            (
+                "ULAK_FORWARD_REVERSE",
+                "9003\n9003:1",
+                "both bind server port 9003",
+            ),
+        ] {
+            let err = load_layers_in(tmp.path(), None, &env(&[(name, raw)])).expect_err(raw);
+            let said = ui::flatten(&err);
+            assert!(
+                said.contains(&format!("{name} is not a port list")),
+                "{said}"
+            );
+            assert!(said.contains(why), "{raw}: {said}");
+            assert!(said.contains("one entry per line"), "{said}");
         }
     }
 

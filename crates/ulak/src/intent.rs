@@ -9,9 +9,9 @@
 //! identity. That is Docker's namespace: two `-p` names from one checkout
 //! are two stacks, while the same name on the same daemon is one stack
 //! even when two checkouts address it. `nudge`, the one-shot doorbell the
-//! CLI leaves and the service consumes, and `tunnels.pid` from
-//! `forward.rs` share this directory. An unreadable `desired.json` is
-//! parked here as `desired.bad`.
+//! CLI leaves and the service consumes, and `tunnels.pid` and
+//! `reverse.pid` from `forward.rs` share this directory. An unreadable
+//! `desired.json` is parked here as `desired.bad`.
 //!
 //! File transport has a different owner and therefore a different key.
 //! `workspaces/<id>` is the namespace-aware path hash from `WorkspaceKey`.
@@ -157,6 +157,13 @@ pub struct Status {
     /// and an older file without the field reads as no conflicts.
     #[serde(default)]
     pub conflicts: Vec<String>,
+    /// `[forward] reverse` tunnels, server port → this machine. Apart from
+    /// `tunnels` because nothing about them opens in a browser here and
+    /// every `tunnels` reader means local ports. Never written empty, so a
+    /// stack with none writes the file it always did; `#[serde(default)]`
+    /// and SCHEMA unchanged for the reason on `conflicts`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reverse: Vec<ReverseState>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -188,8 +195,37 @@ pub struct TunnelState {
     /// file it always did, and a new `#[serde(default)]` field for the
     /// reason on `service_running`: SCHEMA stays put, and an older file —
     /// or an older reader — sees a plain tunnel.
+    ///
+    /// A `[forward] extra` port has an empty `service` — no Compose
+    /// service owns it — and always carries `remote_port`, since with no
+    /// service name the server's port is the only thing its target says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_port: Option<u32>,
+}
+
+/// One `[forward] reverse` tunnel: the server's 127.0.0.1:`remote_port`
+/// carried back to this machine's 127.0.0.1:`local_port`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReverseState {
+    pub remote_port: u32,
+    pub local_port: u32,
+    /// False: the server refused the port (something there holds it), or
+    /// the ssh holding it ended; the service retries it.
+    #[serde(default)]
+    pub open: bool,
+}
+
+/// Where a forwarded port lands, as every report spells it: the service,
+/// and the server's port when `[forward] remap` brought it home on another
+/// number; `server:<port>` for a `[forward] extra` port, which no service
+/// owns. A plain port reads exactly as it did before either existed.
+pub fn forward_target(service: &str, remote_port: Option<u32>) -> String {
+    match (service.is_empty(), remote_port) {
+        (true, Some(p)) => format!("server:{p}"),
+        (true, None) => "server".to_string(),
+        (false, Some(p)) => format!("{service}:{p}"),
+        (false, None) => service.to_string(),
+    }
 }
 
 // ─── paths ──────────────────────────────────────────────────────────
@@ -1309,6 +1345,11 @@ mod tests {
             pulled_total: 3,
             note: Some("5432 is taken on this machine".into()),
             conflicts: vec!["src/a.rs".into(), "src/b.rs".into()],
+            reverse: vec![ReverseState {
+                remote_port: 19003,
+                local_port: 9003,
+                open: false,
+            }],
         };
         write_atomic(&path, &st).unwrap();
 
@@ -1323,6 +1364,35 @@ mod tests {
         assert_eq!(back.pulled_total, 3);
         assert_eq!(back.note.as_deref(), Some("5432 is taken on this machine"));
         assert_eq!(back.conflicts, ["src/a.rs", "src/b.rs"]);
+        assert_eq!(
+            back.reverse,
+            [ReverseState {
+                remote_port: 19003,
+                local_port: 9003,
+                open: false
+            }]
+        );
+    }
+
+    /// A stack with no reverse tunnels writes no `reverse` key at all, an
+    /// older file without one reads as none, and an extra port's target
+    /// names the server since no service owns it — the one spelling every
+    /// report uses.
+    #[test]
+    fn reverse_tunnels_are_written_only_when_there_are_some() {
+        let st = Status {
+            schema: SCHEMA,
+            ..Status::default()
+        };
+        let json = serde_json::to_string(&st).unwrap();
+        assert!(!json.contains("reverse"), "{json}");
+        let back: Status = serde_json::from_str(r#"{"schema": 3}"#).unwrap();
+        assert!(back.reverse.is_empty());
+        assert_eq!(SCHEMA, 3, "a new defaulted field never moves SCHEMA");
+
+        assert_eq!(forward_target("db", None), "db");
+        assert_eq!(forward_target("db", Some(5432)), "db:5432");
+        assert_eq!(forward_target("", Some(8080)), "server:8080");
     }
 
     /// A status an older service wrote has no conflict list, and it reads

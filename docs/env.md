@@ -19,8 +19,8 @@ defaults
 
 Later wins, field by field. **Lists replace, they do not merge** — on
 every layer, the environment included. Setting `ULAK_SYNC_INCLUDE` replaces
-the default `.env` entry too. The `[forward] remap` table is replaced whole
-in the same way.
+the default `.env` entry too. The `[forward] remap` table and the
+`[forward] extra` and `reverse` lists are replaced whole in the same way.
 
 An **empty variable is an unset one**: `ULAK_HOST=""` leaves whatever the
 files decided, so `ULAK_HOST=${MAYBE_UNSET}` in a pipeline degrades
@@ -53,6 +53,8 @@ it because the global layer has been relocated, and
 | `ULAK_SYNC_NO_HISTORY` | `sync.no_history` | `send` or `hold` |
 | `ULAK_FORWARD_AUTO` | `forward.auto` | `true` or `false` |
 | `ULAK_FORWARD_REMAP` | `forward.remap` | `SERVER:LOCAL` port pairs, **one per line**; replaces the files' map |
+| `ULAK_FORWARD_EXTRA` | `forward.extra` | `PORT` or `LOCAL:SERVER` entries, **one per line**; replaces the files' list |
+| `ULAK_FORWARD_REVERSE` | `forward.reverse` | `PORT` or `SERVER:LOCAL` entries, **one per line**; replaces the files' list |
 | `ULAK_SERVICE_AUTO` | `service.auto` | `true` or `false`; machine-wide, like the file it mirrors |
 
 Booleans take **only** `true` and `false` — the spellings TOML already
@@ -78,6 +80,14 @@ A single pattern needs neither: `ULAK_SYNC_EXCLUDE='*.log'`.
 line: `ULAK_FORWARD_REMAP=$'5432:15432\n3000:13000'`. Like every variable,
 it reaches the background service only when the service itself was started
 with it; the installed service reads the files, not your shell.
+
+`ULAK_FORWARD_EXTRA` and `ULAK_FORWARD_REVERSE` take the same entries as
+their TOML lists, one per line:
+`ULAK_FORWARD_EXTRA=$'8080\n18080:9000'`,
+`ULAK_FORWARD_REVERSE=$'9003\n18000:8000'`. In both, the first number of a
+pair is the end that listens — `LOCAL:SERVER` for `extra`, `SERVER:LOCAL` for
+`reverse` — which is the opposite of `ULAK_FORWARD_REMAP`'s `SERVER:LOCAL`
+for a local forward, because remap is a table keyed by the server's port.
 
 ## Files, identity and the server
 
@@ -186,11 +196,17 @@ outside a project. Each stack has these fields:
   link state: `up`, `down` or `blocked`.
 - `tunnels`: each has `local_port` and `remote_port`, which differ when
   `[forward] remap` moved the port. It also has `open` (false when something
-  else holds the local port) and `service_running`.
+  else holds the local port) and `service_running`. A `[forward] extra` port
+  has `"extra": true`, an empty `service` and a null `service_running`; the
+  key is absent on every other tunnel.
+- `reverse`: present only when `[forward] reverse` names ports. Each has
+  `remote_port` (the server's loopback port), `local_port` (this machine's)
+  and `open` (false when the server refused it; it is retried).
 - `conflicts`, `note` and `pending_deletions`. `pending_deletions` is null when
   the stack's declaration can no longer be rebuilt.
 
-`tunnels`, `conflicts` and `note` are listed only while the stack is live. In
+`tunnels`, `reverse`, `conflicts` and `note` are listed only while the stack
+is live. In
 the `stack` scope, `detail.remote` costs one SSH round trip, like the report.
 Every other field is read from local files.
 

@@ -126,6 +126,16 @@ auto = true
 # Postgres on 5432) can come home on another local port instead. Keys
 # are the server's published ports; a later layer replaces the map.
 #remap = {{ \"5432\" = 15432, \"3000\" = 13000 }}
+
+# Server ports compose never reports (a network_mode: host service, a
+# sidecar's admin UI), brought home too: \"PORT\", or \"LOCAL:SERVER\" to
+# bring one home on another local port.
+#extra = [\"8080\", \"18080:9000\"]
+
+# The other way: a server port carried back to this machine (ssh -R), for
+# a webhook receiver or a debugger running here: \"PORT\", or
+# \"SERVER:LOCAL\". The server listens on its 127.0.0.1 only.
+#reverse = [\"9003\", \"18000:8000\"]
 "
     );
 
@@ -365,6 +375,52 @@ mod tests {
             );
             assert_eq!(got.config.forward.remap, want, "{}", path.display());
         }
+    }
+
+    /// The commented `extra` and `reverse` examples, uncommented, load as
+    /// the lists they describe, in the `BIND:TARGET` order each one names.
+    #[test]
+    fn the_port_list_examples_load_once_uncommented() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_project_layer(tmp.path(), Some("dev-box")).unwrap();
+        let path = tmp.path().join(PROJECT_CONFIG);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("#extra = ").count(), 1, "{text}");
+        assert_eq!(text.matches("#reverse = ").count(), 1, "{text}");
+        std::fs::write(
+            &path,
+            text.replace("#extra = ", "extra = ")
+                .replace("#reverse = ", "reverse = "),
+        )
+        .unwrap();
+        let env = std::collections::BTreeMap::new();
+        let got = config::resolve_layers_in(tmp.path(), None, &env).unwrap();
+        assert_eq!(
+            got.config.forward.extra,
+            vec![
+                config::ExtraPort {
+                    local: None,
+                    remote: 8080
+                },
+                config::ExtraPort {
+                    local: Some(18080),
+                    remote: 9000
+                },
+            ]
+        );
+        assert_eq!(
+            got.config.forward.reverse,
+            vec![
+                config::ReversePort {
+                    remote: 9003,
+                    local: 9003
+                },
+                config::ReversePort {
+                    remote: 18000,
+                    local: 8000
+                },
+            ]
+        );
     }
 
     /// `ensure_global` runs before EVERY command, so a template that
