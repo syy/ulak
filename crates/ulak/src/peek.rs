@@ -17,6 +17,17 @@ use crate::cells::{
 use crate::theme::{ACCENT, BAD, BUSY, GOOD, bold, dim, dot};
 use crate::view::group_summary;
 
+/// One `[forward] reverse` tunnel on a stack's preview: the server's port
+/// first, the way `ulak status` lists it.
+fn reverse_word(r: &crate::intent::ReverseState) -> String {
+    format!(
+        "server:{}→localhost:{}{}",
+        r.remote_port,
+        r.local_port,
+        if r.open { "" } else { " (refused)" }
+    )
+}
+
 pub(crate) fn preview(f: &mut Frame, area: Rect, app: &App) {
     let Some(row) = app.selected() else {
         return;
@@ -185,6 +196,19 @@ fn preview_lines(app: &App, row: Row, width: usize) -> (String, Vec<Line<'static
                         Style::new().fg(BAD),
                     ));
                 }
+                if !st.reverse.is_empty() {
+                    let words: Vec<String> = st.reverse.iter().map(reverse_word).collect();
+                    let (shown, rest) = words_fitting(&words, "  ", width.saturating_sub(10));
+                    let mut l = field("reverse", Span::raw(shown));
+                    if rest > 0 {
+                        l.push(Span::styled(format!("  +{rest}"), dim()));
+                    }
+                    lines.push(if st.reverse.iter().all(|r| r.open) {
+                        Line::from(l)
+                    } else {
+                        Line::from(l).style(Style::new().fg(BAD))
+                    });
+                }
                 if let Some(note) = &st.note {
                     lines.push(Line::styled(
                         format!(" {:<8} {note}", "note"),
@@ -337,6 +361,15 @@ pub(crate) fn stack_preview(app: &App, row: Row, width: usize) -> (String, Vec<L
         if !tunnels.is_empty() {
             let (shown, rest) = words_fitting(&tunnels, "  ", width.saturating_sub(10));
             let mut l = field("tunnels", Span::raw(shown));
+            if rest > 0 {
+                l.push(Span::styled(format!("  +{rest}"), dim()));
+            }
+            lines.push(Line::from(l));
+        }
+        let reverse: Vec<String> = app.reverses(&id).iter().map(reverse_word).collect();
+        if !reverse.is_empty() {
+            let (shown, rest) = words_fitting(&reverse, "  ", width.saturating_sub(10));
+            let mut l = field("reverse", Span::raw(shown));
             if rest > 0 {
                 l.push(Span::styled(format!("  +{rest}"), dim()));
             }

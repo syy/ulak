@@ -1,12 +1,17 @@
 //! Which localhost ports the dashboard offers, and what `o` does.
 //!
 //! The ports come from the background service's own report
-//! (`intent::Status::tunnels`), and count only while their stack is
+//! (`intent::Status::tunnels`, `[forward] extra` ports included), and
+//! count only while their stack is
 //! declared live and a service is running, the way `ulak status` reads
 //! it, because a port shown from history connects to nothing. `o` opens
 //! the only port straight away and lists anything else (`PortKey`), so
 //! a port that something on this machine holds is explained before it
 //! is opened.
+//!
+//! `[forward] reverse` tunnels (`intent::Status::reverse`) are read under
+//! the same rule by `App::reverses`, for the stack preview only: they end
+//! on this machine, so `o` has nothing to open for them.
 
 use std::time::Instant;
 
@@ -70,6 +75,25 @@ impl App {
         forwards.sort_by_key(|f| f.port);
         forwards.dedup_by_key(|f| f.port);
         forwards
+    }
+
+    /// A stack's `[forward] reverse` tunnels, under `forwards`' rule: only
+    /// while it is declared live and a service holds them. Never part of
+    /// `forwards`, so `o` cannot offer a port that points back here.
+    pub fn reverses(&self, stack: &str) -> Vec<crate::intent::ReverseState> {
+        if !self.kept_live(stack) || !self.local.service_running {
+            return Vec::new();
+        }
+        let mut reverse: Vec<crate::intent::ReverseState> = self
+            .local
+            .statuses
+            .iter()
+            .filter(|(sid, _)| sid == stack)
+            .flat_map(|(_, st)| st.reverse.iter().cloned())
+            .collect();
+        reverse.sort_by_key(|r| (r.remote_port, r.local_port));
+        reverse.dedup_by_key(|r| r.remote_port);
+        reverse
     }
 
     fn kept_live(&self, stack: &str) -> bool {
@@ -237,6 +261,44 @@ mod tests {
         a.select(2);
         let fx = a.on_key(key('o'), Instant::now());
         assert_eq!(fx, vec![Effect::Open("http://localhost:8080".into())]);
+    }
+
+    /// Reverse tunnels follow `forwards`' rule — live stack, running
+    /// service — and an extra port, which no service owns, is never one
+    /// of a container's ports home.
+    #[test]
+    fn reverse_tunnels_and_extras_are_read_under_the_same_liveness_rule() {
+        let mut a = app();
+        declare(
+            &mut a,
+            "demo",
+            true,
+            &[(8080, "web", true), (9000, "", true)],
+        );
+        let id = crate::intent::stack_id(&a.dest, "demo");
+        let r = crate::intent::ReverseState {
+            remote_port: 9003,
+            local_port: 9003,
+            open: true,
+        };
+        a.local.statuses[0].1.reverse = vec![r.clone()];
+        assert_eq!(a.reverses(&id), vec![r.clone()]);
+        assert_eq!(a.ports_home("demo", "web"), vec![8080]);
+        assert_eq!(
+            a.forwards(&id, "").len(),
+            2,
+            "the stack's own list offers the extra"
+        );
+        let mut dead = a.local.clone();
+        dead.service_running = false;
+        a.on_msg(Msg::Local(Box::new(dead)), Instant::now());
+        assert!(a.reverses(&id).is_empty(), "history is not a tunnel");
+        declare(&mut a, "demo", false, &[(8080, "web", true)]);
+        a.local.statuses[0].1.reverse = vec![r];
+        assert!(
+            a.reverses(&id).is_empty(),
+            "a stack nobody keeps live holds no reverse tunnel"
+        );
     }
 
     #[test]

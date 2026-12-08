@@ -33,6 +33,10 @@
 //! and exposed ports, and measures disk under Docker's root rather than
 //! `$HOME`. Inside a project or workspace `--host` is only the top config
 //! layer, and the ordinary report runs against it.
+//!
+//! `--server-profile` is a config layer only: a workspace check's rerun
+//! repeats it with `--host`, and outside a project it selects nothing, so
+//! there the profile's host is not pre-checked — use `--host` for that.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -891,17 +895,27 @@ fn finish_workspace(r: &mut Report) -> Result<ExitCode> {
     Ok(ExitCode::FAILURE)
 }
 
-/// A workspace check's rerun: bare, or with the `--host` it was given, so
-/// the rerun checks the server this one did.
+/// A workspace check's rerun: bare, or with the `--server-profile` and
+/// `--host` it was given, so the rerun checks the server this one did.
 fn rerun_command() -> String {
-    rerun_in(crate::config::host_flag())
+    rerun_in(crate::config::Typed {
+        host: crate::config::host_flag(),
+        profile: crate::config::profile_flag(),
+    })
 }
 
-fn rerun_in(typed_host: Option<&str>) -> String {
-    match typed_host {
-        Some(host) => format!("ulak --host {} doctor", sh_quote(host)),
-        None => "ulak doctor".to_string(),
+fn rerun_in(typed: crate::config::Typed<'_>) -> String {
+    let mut words = vec!["ulak".to_string()];
+    if let Some(name) = typed.profile {
+        words.push(crate::config::PROFILE_FLAG_NAME.to_string());
+        words.push(sh_quote(name));
     }
+    if let Some(host) = typed.host {
+        words.push("--host".to_string());
+        words.push(sh_quote(host));
+    }
+    words.push("doctor".to_string());
+    words.join(" ")
 }
 
 fn finish(project: &Project, r: &mut Report) -> Result<ExitCode> {
@@ -2366,9 +2380,27 @@ mod tests {
     /// shell, so the rerun checks the same server.
     #[test]
     fn a_workspace_rerun_keeps_the_typed_host() {
-        assert_eq!(rerun_in(None), "ulak doctor");
-        assert_eq!(rerun_in(Some("me@box")), "ulak --host me@box doctor");
-        assert_eq!(rerun_in(Some("it's")), "ulak --host 'it'\\''s' doctor");
+        let host = |h| crate::config::Typed {
+            host: Some(h),
+            profile: None,
+        };
+        assert_eq!(rerun_in(crate::config::Typed::default()), "ulak doctor");
+        assert_eq!(rerun_in(host("me@box")), "ulak --host me@box doctor");
+        assert_eq!(rerun_in(host("it's")), "ulak --host 'it'\\''s' doctor");
+        assert_eq!(
+            rerun_in(crate::config::Typed {
+                host: Some("me@box"),
+                profile: Some("gpu"),
+            }),
+            "ulak --server-profile gpu --host me@box doctor"
+        );
+        assert_eq!(
+            rerun_in(crate::config::Typed {
+                host: None,
+                profile: Some("gpu"),
+            }),
+            "ulak --server-profile gpu doctor"
+        );
     }
 
     /// A refusal before doctor began still yields one document, not ok.

@@ -1653,6 +1653,67 @@ mod tests {
         );
     }
 
+    /// An extra port is offered by `o` like any other and reads
+    /// `server:<port>`, with no "no container" note since no service owns
+    /// it. A reverse tunnel shows on the stack's preview, server first,
+    /// and never in the `o` list: it points back at this machine.
+    #[test]
+    fn an_extra_port_opens_like_any_other_and_a_reverse_one_is_only_shown() {
+        let mut a = app();
+        declare(
+            &mut a,
+            "demo",
+            true,
+            &[(3000, "web", true), (9000, "", true)],
+        );
+        {
+            let st = &mut a.local.statuses[0].1;
+            st.tunnels[1].remote_port = Some(9000);
+            st.tunnels[1].service_running = None;
+            st.reverse = vec![
+                crate::intent::ReverseState {
+                    remote_port: 9003,
+                    local_port: 9003,
+                    open: true,
+                },
+                crate::intent::ReverseState {
+                    remote_port: 18000,
+                    local_port: 8000,
+                    open: false,
+                },
+            ];
+        }
+        a.on_key(key('o'), Instant::now());
+        let text = render(&a, 100, 24);
+        assert!(text.contains(" 1 localhost:3000  web"), "{text}");
+        assert!(text.contains(" 2 localhost:9000  server:9000"), "{text}");
+        assert!(!text.contains("no container"), "{text}");
+        assert!(
+            !text.contains(" 3 localhost") && !text.contains(" localhost:9003  "),
+            "a reverse tunnel is not something to open: {text}"
+        );
+
+        let (_, lines) = stack_preview(&a, Row::Here, 120);
+        let preview: Vec<String> = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        let tunnels = preview
+            .iter()
+            .find(|l| l.starts_with(" tunnels "))
+            .unwrap_or_else(|| panic!("{preview:?}"));
+        assert!(tunnels.contains("localhost:9000→server:9000"), "{tunnels}");
+        let reverse = preview
+            .iter()
+            .find(|l| l.starts_with(" reverse "))
+            .unwrap_or_else(|| panic!("{preview:?}"));
+        assert!(
+            reverse.contains("server:9003→localhost:9003")
+                && reverse.contains("server:18000→localhost:8000 (refused)"),
+            "{reverse}"
+        );
+    }
+
     #[test]
     fn a_stacks_row_shows_the_ports_that_fit_and_counts_the_rest() {
         let mut a = app();

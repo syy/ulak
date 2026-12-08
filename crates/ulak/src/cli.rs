@@ -42,6 +42,15 @@ pub struct Cli {
     #[arg(long, value_name = "HOST")]
     pub host: Option<String>,
 
+    /// Named server profile for this command, over ULAK_PROFILE
+    ///
+    /// Selects a `[profiles.NAME]` table from ulak.toml, ulak.local.toml
+    /// or the global config: its host and server settings apply over the
+    /// files, under every ULAK_* variable and `--host`. Not Compose's
+    /// `--profile`, which stays a Compose global.
+    #[arg(long = "server-profile", value_name = "NAME")]
+    pub server_profile: Option<String>,
+
     #[command(subcommand)]
     pub command: Command,
 }
@@ -264,6 +273,15 @@ pub enum Command {
         raw: bool,
     },
 
+    /// Copy a named Docker volume between servers, for moving a project
+    ///
+    /// Ulak never moves server-owned data on its own; this is the explicit
+    /// command for a stack's named volumes. Use `ulak volume copy --help`.
+    Volume {
+        #[command(subcommand)]
+        command: VolumeCommand,
+    },
+
     // Keep routing in catalog: the old clap variants left 316 of Docker's 327
     // command paths unreachable. catalog::tests pins this count.
     /// Run a supported Docker command on the configured server
@@ -316,6 +334,50 @@ pub fn completion_command() -> clap::Command {
     Cli::command().mut_subcommand("docker", |_| {
         crate::catalog::completion_tree(clap::Command::new("docker").about("Docker's command tree"))
     })
+}
+
+#[derive(Subcommand, Debug)]
+pub enum VolumeCommand {
+    /// Copy one named volume from one server's Docker to another's
+    ///
+    /// VOLUME is the Docker name: Compose names volume `db` of project
+    /// `shop` as `shop_db` (see `ulak docker volume ls`). The contents
+    /// travel as a tar between two throwaway helper containers, through
+    /// this machine, and are moved into place only after both ends
+    /// succeeded, so a failed copy leaves the destination as it was. The
+    /// helper image must already be on both servers; it is never pulled.
+    ///
+    /// A destination that is not empty or that a running container uses,
+    /// and a source that a running container uses, each need consent: a
+    /// terminal is asked (No by default), `--force` consents for scripts,
+    /// and otherwise the copy is refused.
+    ///
+    /// e.g.  ulak volume copy shop_db --from old-server --to new-server
+    Copy {
+        /// The volume's Docker name on --from
+        #[arg(value_name = "VOLUME")]
+        volume: String,
+        /// SSH destination to copy from
+        #[arg(long, value_name = "SSH_DEST")]
+        from: String,
+        /// SSH destination to copy to (may equal --from with --to-name)
+        #[arg(long, value_name = "SSH_DEST")]
+        to: String,
+        /// Name of the volume on --to, if not the same as VOLUME
+        #[arg(long, value_name = "VOLUME")]
+        to_name: Option<String>,
+        /// Consent without asking: REPLACE a non-empty destination's
+        /// contents (never merge) and copy a volume that is in use
+        #[arg(long)]
+        force: bool,
+        /// Helper image with `sh` and `tar`, already present on both servers
+        #[arg(long, value_name = "IMAGE", default_value = crate::volume::DEFAULT_IMAGE)]
+        image: String,
+    },
+
+    /// Docker's own volume commands, pointed below `ulak docker`
+    #[command(external_subcommand)]
+    Docker(Vec<OsString>),
 }
 
 #[derive(Subcommand, Debug)]
@@ -792,6 +854,49 @@ mod tests {
         Cli::command().debug_assert();
     }
 
+    /// `--server-profile` is Ulak's, before the command, and never a
+    /// Compose global; Compose's own root `--profile` keeps its meaning and
+    /// still travels as a global, beside it or alone.
+    #[test]
+    fn a_server_profile_is_a_root_flag_and_compose_keeps_its_profile() {
+        let cli = parse(&["--server-profile", "gpu", "status"]);
+        assert_eq!(cli.server_profile.as_deref(), Some("gpu"));
+        assert!(
+            cli.globals().is_empty(),
+            "a server profile is not a Compose global"
+        );
+
+        let cli = parse(&[
+            "--profile",
+            "dev",
+            "--server-profile=gpu",
+            "--host",
+            "box",
+            "docker",
+            "compose",
+            "ps",
+        ]);
+        assert_eq!(cli.server_profile.as_deref(), Some("gpu"));
+        assert_eq!(cli.host(), Ok(Some("box")));
+        assert_eq!(cli.globals(), vec!["--profile", "dev"]);
+
+        let cli = parse(&["--profile", "dev", "sync"]);
+        assert_eq!(
+            cli.server_profile, None,
+            "Compose's --profile selects no server"
+        );
+        assert_eq!(cli.globals(), vec!["--profile", "dev"]);
+
+        // After a command it is that command's business, not ours, and
+        // after `ulak docker` Docker's argv is never read for it.
+        assert!(Cli::try_parse_from(["ulak", "status", "--server-profile", "gpu"]).is_err());
+        assert!(Cli::try_parse_from(["ulak", "--server-profile"]).is_err());
+        assert_eq!(
+            docker_argv(&["docker", "run", "--server-profile", "x", "img"]),
+            vec!["run", "--server-profile", "x", "img"]
+        );
+    }
+
     /// Docker has a `--host` of its own; after `ulak docker` it arrives at
     /// the catalog verbatim, never as Ulak's.
     #[test]
@@ -810,6 +915,92 @@ mod tests {
             docker_argv(&["--host", "box", "docker", "compose", "-H", "x", "ps"]),
             vec!["compose", "-H", "x", "ps"]
         );
+    }
+
+    /// `volume copy` takes its two servers as flags of its own, its
+    /// target name and image optionally, and consent only when asked;
+    /// anything else after `volume` is Docker's and is captured only to be
+    /// pointed below `ulak docker`.
+    #[test]
+    fn volume_copy_takes_two_servers_and_leaves_dockers_volume_commands_to_docker() {
+        let Command::Volume {
+            command:
+                VolumeCommand::Copy {
+                    volume,
+                    from,
+                    to,
+                    to_name,
+                    force,
+                    image,
+                },
+        } = parse(&["volume", "copy", "shop_db", "--from", "old", "--to=new"]).command
+        else {
+            panic!("expected volume copy");
+        };
+        assert_eq!(
+            (volume.as_str(), from.as_str(), to.as_str()),
+            ("shop_db", "old", "new")
+        );
+        assert_eq!((to_name, force, image.as_str()), (None, false, "busybox"));
+
+        let Command::Volume {
+            command:
+                VolumeCommand::Copy {
+                    to_name,
+                    force,
+                    image,
+                    ..
+                },
+        } = parse(&[
+            "volume",
+            "copy",
+            "--force",
+            "--from",
+            "a",
+            "--to",
+            "a",
+            "--to-name",
+            "db2",
+            "--image",
+            "alpine:3.20",
+            "db",
+        ])
+        .command
+        else {
+            panic!("expected volume copy");
+        };
+        assert_eq!(
+            (to_name.as_deref(), force, image.as_str()),
+            (Some("db2"), true, "alpine:3.20")
+        );
+
+        for refused in [
+            ["ulak", "volume", "copy", "db", "--to", "b"].as_slice(),
+            &["ulak", "volume", "copy", "db", "--from", "a"],
+            &["ulak", "volume", "copy", "--from", "a", "--to", "b"],
+            &[
+                "ulak",
+                "volume",
+                "copy",
+                "db",
+                "--from",
+                "a",
+                "--to",
+                "b",
+                "--force=yes",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(refused).is_err(), "{refused:?}");
+        }
+
+        let Command::Volume {
+            command: VolumeCommand::Docker(argv),
+        } = parse(&["volume", "ls", "-q"]).command
+        else {
+            panic!("expected Docker's volume ls to be captured");
+        };
+        assert_eq!(argv, ["ls", "-q"]);
+        Cli::command().debug_assert();
     }
 
     /// The dashboard is no longer labelled beta anywhere in its help.

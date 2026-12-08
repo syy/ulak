@@ -201,6 +201,7 @@ for every key and what it runs on the server.
 | `ulak shim ...` | Let project scripts use the remote Docker daemon. |
 | `ulak clean [stack]` | Remove the selected remote workspace when no stack uses it. |
 | `ulak clean --forget-destination <ssh-host>` | Retire what this checkout declared on a server that no longer exists, without contacting it. |
+| `ulak volume copy <volume> --from <ssh-host> --to <ssh-host>` | Copy a named Docker volume to another server, for moving a stack. |
 | `ulak service ...` | Install, restart, remove, run, inspect, or read the log of the local background service. |
 | `ulak completions <shell>` | Generate Bash, Zsh, or Fish completions. |
 
@@ -211,6 +212,16 @@ over `ULAK_HOST` and every config file: `ulak --host staging docker ps`.
 `doctor` and `init` also take it after the command. A stack already declared
 on another server keeps its server, and the command is refused rather than
 sent to either one.
+
+`--server-profile <name>` (or `ULAK_PROFILE`) selects a named
+`[profiles.<name>]` server from any config file:
+`ulak --server-profile gpu docker compose up -d`. Each `ULAK_*` variable
+still wins over the profile's matching setting, but a profile is never
+carried to a server other than the one it names: with `--host` or
+`ULAK_HOST` aimed elsewhere, a typed profile is refused and an exported
+one is ignored. It is not Compose's
+`--profile`, which keeps its meaning. See
+[server profiles](https://github.com/syy/ulak/blob/main/docs/env.md#server-profiles).
 
 For scripts and agents, `ulak status --json`, `ulak doctor --json` and
 `ulak service status --json` print one JSON object on stdout with sorted keys
@@ -224,8 +235,9 @@ See [preview details](https://github.com/syy/ulak/blob/main/docs/synchronization
 
 When you change `host`, Ulak's management commands can keep addressing the
 server recorded for a running stack. See
-[Changing a stack's server](https://github.com/syy/ulak/blob/main/docs/destinations.md) for destination selection and
-retiring a server that no longer exists.
+[Changing a stack's server](https://github.com/syy/ulak/blob/main/docs/destinations.md) for destination selection,
+copying named volumes with `ulak volume copy`, and retiring a server that no
+longer exists.
 
 ## Configuration
 
@@ -234,11 +246,13 @@ Settings apply in this order; later layers override earlier ones:
 1. Global: `~/.config/ulak/config.toml`
 2. Project: `ulak.toml`
 3. Checkout: `ulak.local.toml`
-4. Environment variables (`ULAK_HOST` for `host`)
-5. CLI flags (`--host` for `host`)
+4. The selected [server profile](https://github.com/syy/ulak/blob/main/docs/env.md#server-profiles), if any
+5. Environment variables (`ULAK_HOST` for `host`)
+6. CLI flags (`--host` for `host`)
 
-So `host` comes from `--host`, else `ULAK_HOST`, else `ulak.local.toml`,
-else `ulak.toml`, else the global config; `ulak config` names the winner.
+So `host` comes from `--host`, else `ULAK_HOST`, else the selected profile,
+else `ulak.local.toml`, else `ulak.toml`, else the global config;
+`ulak config` names the winner.
 
 Project and checkout files sit next to the Compose file. Lists and the
 `[forward] remap` table replace earlier ones rather than merging. Run
@@ -337,13 +351,70 @@ shows `localhost:15432 → db:5432`. A remap never takes a local port from a
 service that publishes that number itself: that service keeps it, and the
 conflict is reported.
 
+Compose never reports the ports of a `network_mode: host` service, a
+sidecar's admin UI or a port a process opens at runtime. Name them in
+`[forward] extra` to bring them home anyway:
+
+```toml
+[forward]
+extra = ["8080", "18080:9000"]
+```
+
+Each entry is `PORT` (the same number on both ends) or `LOCAL:SERVER`; the
+tunnel reaches the server's `127.0.0.1`. A bare `PORT` follows `remap`, a
+spelled `LOCAL:SERVER` keeps its local port. `ulak status` shows
+`localhost:18080 → server:9000`, and `o` in `ulak ui` offers it like any other
+port. An extra never takes a local port from a published service, and one
+that repeats a published port is the same tunnel.
+
+`[forward] reverse` runs the other way, from the server to this computer
+(`ssh -R`), for a webhook receiver, a debugger such as Xdebug or Delve, or a
+model served locally:
+
+```toml
+[forward]
+reverse = ["9003", "18000:8000"]
+```
+
+Each entry is `PORT` or `SERVER:LOCAL` — in both lists the first number is the
+end that listens. Ulak asks the server to listen on its `127.0.0.1` only, never
+on a public interface; an sshd configured with `GatewayPorts yes` overrides
+that request and listens on every interface, so check
+`sshd -T | grep -i gatewayports` on a shared server. The listener is reachable
+from processes on the server and from `network_mode: host` containers. A
+container on a bridge network that resolves `host.docker.internal` reaches the
+bridge gateway, not the server's loopback, so it cannot use a reverse tunnel.
+`ulak status` shows `server:18000 → localhost:8000`; a port the server refuses
+(something there already listens) is reported and retried about once a minute. A
+reverse port the stack publishes itself is refused with the reason, and so is
+a reverse entry that would hand an `extra` entry's server port straight back to
+its local port, which is a loop.
+
+Both are lists: a later layer replaces the whole list, and `[]` clears it. The
+running service picks up an edit, and `forward.auto = false` turns them off
+with everything else. `ULAK_FORWARD_EXTRA` and `ULAK_FORWARD_REVERSE` take
+the same entries, one per line.
+
+A foreground `ulak docker run -p 8080:80 nginx` opens the same kind of tunnel
+for as long as the container holds the terminal: Ulak prints
+`forwarding localhost:8080 → 127.0.0.1:8080 …` on stderr and closes it when
+the container exits. `-p`/`--publish` forms with a fixed host port are
+tunnelled, including `127.0.0.1:8080:80`, `8080:80/tcp` and equal-length
+ranges such as `8080-8082:80-82`; `[forward] remap` moves the local end and
+`[forward] auto = false` turns these tunnels off. Ulak names, and does not
+tunnel, UDP/SCTP ports, ports the server picks (`-p 80`, `-p 127.0.0.1::80`,
+`-P`) and a local port it cannot bind; the container still runs. A detached
+`ulak docker run -d -p …` keeps stdout to the container id and leaves its
+ports on the server: use `ulak docker compose` for tunnels the background
+service maintains, or `ssh -L`.
+
 **`"8080:80"` publishes on all server interfaces.** A localhost tunnel does not
 make that server port private, and Docker's port rules can bypass UFW.
 `ulak doctor` warns about public bindings.
 
-Forwarding is TCP-only and runs from server to computer. UDP and automatic
-forwarding of `network_mode: host` ports are unsupported. Containers cannot
-use these tunnels to reach services on your computer.
+Forwarding is TCP-only. UDP is unsupported, and `network_mode: host` ports
+are forwarded only when listed in `[forward] extra`. Containers reach services
+on your computer only through `[forward] reverse`, with the limits above.
 
 ## Data safety
 
@@ -380,7 +451,11 @@ deletion tracking and common-content history. Without history, the default
 `sync.no_history = "send"` can replace a differing server copy.
 
 Follow the [agent setup](https://github.com/syy/ulak/blob/main/docs/env.md#using-ulak-from-an-agent)
-for identities, credentials and host-key verification.
+for identities, credentials and host-key verification. For Claude Code, Codex
+and other sandboxed runners, see
+[AI coding agents](https://github.com/syy/ulak/blob/main/docs/env.md#ai-coding-agents-claude-code-codex-sandboxed-runners):
+it covers headless SSH, JSON reports, conflicts without a terminal, and
+`ulak shim run` for scripts that call `docker`.
 
 ## Demo
 

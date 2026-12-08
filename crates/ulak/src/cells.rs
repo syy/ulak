@@ -12,6 +12,7 @@ use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::engine::Container;
+pub(crate) use crate::intent::forward_target;
 
 pub(crate) fn width_of(spans: &[Span]) -> usize {
     spans.iter().map(Span::width).sum()
@@ -274,16 +275,6 @@ pub fn short_ports(raw: &str) -> String {
         }
     }
     out.join(" ")
-}
-
-/// Where a forwarded port lands: the service, and the server's port when
-/// `[forward] remap` brought it home on another number. A port nobody
-/// remapped reads exactly as it did before remaps existed.
-pub(crate) fn forward_target(service: &str, remote_port: Option<u32>) -> String {
-    match remote_port {
-        Some(p) => format!("{service}:{p}"),
-        None => service.to_string(),
-    }
 }
 
 /// A sparkline in block characters, scaled to the window's own peak but

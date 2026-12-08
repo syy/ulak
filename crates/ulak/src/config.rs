@@ -18,11 +18,42 @@
 //! outranks a `host` edit, and `management::adopt` refuses the pair when they
 //! disagree rather than silently addressing the other server.
 //!
+//! A `[profiles.<name>]` table is a named server: a host and the few
+//! settings that belong to one (`RawProfile`). Profiles merge field by
+//! field across the three files like every other key, and one is applied
+//! only when `--server-profile` or `ULAK_PROFILE` selects it
+//! (`select_profile`), as a layer over the files and under the variables:
+//!
+//!   --host  >  ULAK_*  >  selected profile  >  local  >  project  >  global
+//!
+//! A profile is a bundle of standing answers chosen by name, not a route,
+//! so a variable or `--host` that names one key still wins that key. The
+//! one exception is a profile's host: its `sync` and `forward` settings
+//! belong to the server it names, so when `--host` or `ULAK_HOST` sends
+//! the command to ANOTHER server, a typed `--server-profile` is refused and
+//! an exported `ULAK_PROFILE` is set aside whole (`load_layers_with`), the
+//! way a declared stack's pin sets aside a profile naming another server
+//! (`load_layers_for_stack`). `ulak config` reports the layers as merged. The
+//! flag is not `--profile`, which is Docker Compose's root global and is
+//! already re-emitted in every rendered and declared invocation. A name no
+//! layer defines is kept in `Resolved::profile` and refused by
+//! `load_layers` with the names that exist; `ulak config` reports it. The
+//! background service reads files alone, so no profile applies there.
+//!
 //! Lists replace
 //! (they do not append) — "sonraki katman ezer". The `[forward] remap`
 //! table follows the same rule: a layer that sets it replaces the whole
 //! map, so a checkout's `ulak.local.toml` can clear a project's remap with
-//! `remap = {}` instead of inheriting entries it cannot see.
+//! `remap = {}` instead of inheriting entries it cannot see. `[forward]
+//! extra` and `[forward] reverse` are lists and replace the same way.
+//!
+//! The two port lists share one spelling, `BIND:TARGET` — the number you
+//! connect to first, the number it reaches second, the order `ssh -L`,
+//! `ssh -R` and Docker's `ports:` already use. So `extra` reads
+//! `LOCAL:SERVER` and `reverse` reads `SERVER:LOCAL`, and a bare `PORT`
+//! means the same number on both ends. `remap` is a table keyed by the
+//! server's port, which is why `ULAK_FORWARD_REMAP` reads `SERVER:LOCAL`
+//! even for the direction `extra` spells `LOCAL:SERVER`.
 //!
 //! GLOBAL means this LAYER — the file that belongs to this machine rather
 //! than to a checkout. Docker's own globals, the argv words typed before a
@@ -89,6 +120,118 @@ struct RawLayer {
     sync: Option<RawSync>,
     forward: Option<RawForward>,
     service: Option<RawService>,
+    profiles: Option<Profiles>,
+}
+
+/// `[profiles.<name>]` tables: named servers a command selects with
+/// `--server-profile <name>` or `ULAK_PROFILE`. Only the settings that
+/// belong to a SERVER are accepted — its host, how a push treats it, and
+/// whether its ports come home. A workspace namespace, ignore lists and
+/// `[service]` describe the checkout or the machine, never the server, so
+/// a profile carrying them is refused by `deny_unknown_fields` while the
+/// file is read.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProfile {
+    host: Option<String>,
+    sync: Option<RawProfileSync>,
+    forward: Option<RawProfileForward>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProfileSync {
+    max_delete: Option<DeleteBudget>,
+    no_history: Option<NoHistory>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProfileForward {
+    auto: Option<bool>,
+}
+
+/// The `[profiles]` table, its names validated while the file is read for
+/// `Remap`'s reason: a name is typed after a flag and pasted back from
+/// Ulak's own suggestions, so it must survive a shell unquoted.
+#[derive(Debug, Default)]
+struct Profiles(BTreeMap<String, RawProfile>);
+
+impl<'de> Deserialize<'de> for Profiles {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let raw = BTreeMap::<String, RawProfile>::deserialize(d)?;
+        if let Some(bad) = raw.keys().find(|name| !profile_name_is_valid(name)) {
+            return Err(serde::de::Error::custom(format!(
+                "profiles: `{bad}` is not a profile name — use 1-48 ASCII letters, digits, '-' or '_', starting with a letter or digit, such as [profiles.gpu]"
+            )));
+        }
+        Ok(Profiles(raw))
+    }
+}
+
+fn profile_name_is_valid(raw: &str) -> bool {
+    let mut chars = raw.chars();
+    raw.len() <= 48
+        && chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// One setting a profile carries, with the file that wrote it: profiles
+/// merge field by field across the layers like everything else, so a
+/// checkout's `ulak.local.toml` can change one profile's host alone.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Sourced<T> {
+    pub value: T,
+    pub from: PathBuf,
+}
+
+/// One named profile after the three files are merged.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct ProfileCfg {
+    pub host: Option<Sourced<String>>,
+    pub max_delete: Option<Sourced<DeleteBudget>>,
+    pub no_history: Option<Sourced<NoHistory>>,
+    pub forward_auto: Option<Sourced<bool>>,
+}
+
+impl ProfileCfg {
+    fn merge(&mut self, raw: RawProfile, from: &Path) {
+        fn at<T>(value: T, from: &Path) -> Sourced<T> {
+            Sourced {
+                value,
+                from: from.to_path_buf(),
+            }
+        }
+        if let Some(v) = raw.host {
+            self.host = Some(at(v, from));
+        }
+        if let Some(sync) = raw.sync {
+            if let Some(v) = sync.max_delete {
+                self.max_delete = Some(at(v, from));
+            }
+            if let Some(v) = sync.no_history {
+                self.no_history = Some(at(v, from));
+            }
+        }
+        if let Some(v) = raw.forward.and_then(|f| f.auto) {
+            self.forward_auto = Some(at(v, from));
+        }
+    }
+}
+
+/// The profile this command runs under, once it was found and applied.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveProfile {
+    pub name: String,
+    /// `Flag` for `--server-profile`, `Env` for `ULAK_PROFILE`.
+    pub(crate) from: Source,
+}
+
+impl ProfileCfg {
+    /// The server this profile names, if it names one.
+    pub(crate) fn host(&self) -> Option<&str> {
+        self.host.as_ref().map(|h| h.value.as_str())
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -237,6 +380,8 @@ impl<'de> Deserialize<'de> for DeleteBudget {
 struct RawForward {
     auto: Option<bool>,
     remap: Option<Remap>,
+    extra: Option<Extra>,
+    reverse: Option<Reverse>,
 }
 
 /// `[forward] remap`: a server's published port → the local port its
@@ -296,6 +441,183 @@ fn remap_from<'a>(
     Ok(map)
 }
 
+/// One `[forward] extra` entry: a server port Compose does not publish
+/// (a `network_mode: host` service, a sidecar's admin UI), brought home
+/// to 127.0.0.1. `local: None` is the bare `"8080"` spelling — the same
+/// number on this machine unless `[forward] remap` moves it; a spelled
+/// `"18080:8080"` already chose its local port and no remap applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ExtraPort {
+    pub local: Option<u16>,
+    pub remote: u16,
+}
+
+impl ExtraPort {
+    /// The local port it binds when no remap applies.
+    fn bind(self) -> u16 {
+        self.local.unwrap_or(self.remote)
+    }
+}
+
+impl std::fmt::Display for ExtraPort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.local {
+            Some(local) => write!(f, "{local}:{}", self.remote),
+            None => write!(f, "{}", self.remote),
+        }
+    }
+}
+
+/// One `[forward] reverse` entry: the server's 127.0.0.1:`remote` carried
+/// back to this machine's 127.0.0.1:`local` (`ssh -R`), for a webhook
+/// receiver, a debugger or a model running here. The server end is always
+/// its loopback; `forward.rs` owns why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ReversePort {
+    pub remote: u16,
+    pub local: u16,
+}
+
+impl std::fmt::Display for ReversePort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.remote == self.local {
+            write!(f, "{}", self.remote)
+        } else {
+            write!(f, "{}:{}", self.remote, self.local)
+        }
+    }
+}
+
+/// A list entry as TOML may write it: `8080` or `"18080:8080"`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawPortEntry {
+    Number(i64),
+    Text(String),
+}
+
+impl RawPortEntry {
+    fn text(&self) -> String {
+        match self {
+            RawPortEntry::Number(n) => n.to_string(),
+            RawPortEntry::Text(t) => t.clone(),
+        }
+    }
+}
+
+/// `[forward] extra`, validated while the file is read for `Remap`'s
+/// reason.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Extra(Vec<ExtraPort>);
+
+impl<'de> Deserialize<'de> for Extra {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let raw = Vec::<RawPortEntry>::deserialize(d)?;
+        extra_from(raw.iter().map(RawPortEntry::text))
+            .map(Extra)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// `[forward] reverse`, validated while the file is read.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Reverse(Vec<ReversePort>);
+
+impl<'de> Deserialize<'de> for Reverse {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let raw = Vec::<RawPortEntry>::deserialize(d)?;
+        reverse_from(raw.iter().map(RawPortEntry::text))
+            .map(Reverse)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// `PORT` or `BIND:TARGET`, for both lists: the first number is the one
+/// that listens. Answers `(first, second)`; a bare port has no second.
+/// No address — the listening end is always 127.0.0.1, so
+/// an `IP:BIND:TARGET` spelling would promise a binding Ulak never makes.
+fn port_spec(key: &str, raw: &str) -> std::result::Result<(u16, Option<u16>), String> {
+    let example = match key {
+        "forward.extra" => "\"8080\" or \"18080:8080\" (LOCAL:SERVER)",
+        _ => "\"9003\" or \"19003:9003\" (SERVER:LOCAL)",
+    };
+    let bad = |why: &str| format!("{key}: `{raw}` {why} — write {example}");
+    let parts: Vec<&str> = raw.split(':').collect();
+    match parts.as_slice() {
+        [one] => port_number(one)
+            .map(|p| (p, None))
+            .ok_or_else(|| bad("is not a port from 1 to 65535")),
+        [bind, target] => match (port_number(bind), port_number(target)) {
+            (Some(b), Some(t)) => Ok((b, Some(t))),
+            _ => Err(bad("is not two ports from 1 to 65535")),
+        },
+        _ => Err(bad(
+            "names an address — Ulak always binds 127.0.0.1, so give only ports",
+        )),
+    }
+}
+
+/// The one judge of `[forward] extra`, for the TOML list and
+/// `ULAK_FORWARD_EXTRA` alike. Sorted, so `ulak config` and the plan read
+/// the same however the list was typed.
+fn extra_from(
+    entries: impl IntoIterator<Item = String>,
+) -> std::result::Result<Vec<ExtraPort>, String> {
+    let mut by_bind: BTreeMap<u16, ExtraPort> = BTreeMap::new();
+    for raw in entries {
+        let port = match port_spec("forward.extra", &raw)? {
+            (remote, None) => ExtraPort {
+                local: None,
+                remote,
+            },
+            (local, Some(remote)) => ExtraPort {
+                local: Some(local),
+                remote,
+            },
+        };
+        if let Some(other) = by_bind.insert(port.bind(), port) {
+            return Err(if other.remote == port.remote {
+                format!(
+                    "forward.extra: local port {} is listed twice — keep one entry",
+                    port.bind()
+                )
+            } else {
+                format!(
+                    "forward.extra: `{other}` and `{port}` both bind local port {} — only one tunnel can hold it; give one of them another local port",
+                    port.bind()
+                )
+            });
+        }
+    }
+    Ok(by_bind.into_values().collect())
+}
+
+/// The one judge of `[forward] reverse`, for the TOML list and
+/// `ULAK_FORWARD_REVERSE` alike. Two entries may share a local target;
+/// two cannot share a server port, since only one can bind it.
+fn reverse_from(
+    entries: impl IntoIterator<Item = String>,
+) -> std::result::Result<Vec<ReversePort>, String> {
+    let mut by_remote: BTreeMap<u16, ReversePort> = BTreeMap::new();
+    for raw in entries {
+        let (remote, local) = port_spec("forward.reverse", &raw)?;
+        let port = ReversePort {
+            remote,
+            local: local.unwrap_or(remote),
+        };
+        if let Some(other) = by_remote.insert(remote, port) {
+            return Err(if other == port {
+                format!("forward.reverse: server port {remote} is listed twice — keep one entry")
+            } else {
+                format!(
+                    "forward.reverse: `{other}` and `{port}` both bind server port {remote} — only one tunnel can hold it; give one of them another server port"
+                )
+            });
+        }
+    }
+    Ok(by_remote.into_values().collect())
+}
+
 /// A TCP port as a person writes one: digits only, 1..=65535. No sign,
 /// no whitespace and no range — a remap names one published port.
 fn port_number(raw: &str) -> Option<u16> {
@@ -325,6 +647,10 @@ pub struct Config {
     pub sync: SyncCfg,
     pub forward: ForwardCfg,
     pub service: ServiceCfg,
+    /// Every `[profiles.<name>]`, merged field by field across the files.
+    pub(crate) profiles: BTreeMap<String, ProfileCfg>,
+    /// The profile this command selected, already applied above.
+    pub profile: Option<ActiveProfile>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -349,6 +675,12 @@ pub struct ForwardCfg {
     /// on its own number. Validated (`remap_from`): every port is 1..=65535
     /// and no two server ports share a local one.
     pub remap: BTreeMap<u16, u16>,
+    /// Server ports Compose does not publish, brought home anyway; sorted
+    /// by local port, no two binding one (`extra_from`).
+    pub extra: Vec<ExtraPort>,
+    /// Server loopback ports carried back to this machine (`ssh -R`);
+    /// sorted by server port, no two binding one (`reverse_from`).
+    pub reverse: Vec<ReversePort>,
 }
 
 #[derive(Debug, Clone)]
@@ -391,11 +723,15 @@ impl Default for Config {
             forward: ForwardCfg {
                 auto: true,
                 remap: BTreeMap::new(),
+                extra: Vec::new(),
+                reverse: Vec::new(),
             },
             service: ServiceCfg {
                 auto: true,
                 notify: true,
             },
+            profiles: BTreeMap::new(),
+            profile: None,
         }
     }
 }
@@ -447,6 +783,19 @@ impl Config {
             if let Some(Remap(map)) = forward.remap {
                 self.forward.remap = map;
                 won.set("forward.remap", from);
+            }
+            if let Some(Extra(ports)) = forward.extra {
+                self.forward.extra = ports;
+                won.set("forward.extra", from);
+            }
+            if let Some(Reverse(ports)) = forward.reverse {
+                self.forward.reverse = ports;
+                won.set("forward.reverse", from);
+            }
+        }
+        if let Some(Profiles(profiles)) = layer.profiles {
+            for (name, raw) in profiles {
+                self.profiles.entry(name).or_default().merge(raw, from);
             }
         }
         // Whether this MACHINE runs a background service is not a
@@ -886,11 +1235,20 @@ impl Project {
     /// Rebuild a lifecycle consumer with the workspace key recorded when its
     /// stack was declared. Current config still supplies sync policy, but a
     /// namespace edit must not move the bytes under a declared stack.
+    ///
+    /// `destination` is the server the stack was declared on: a selected
+    /// profile applies to it only when it names that server or none
+    /// (`load_layers_for_stack`).
     pub(crate) fn locate_from_pinned(
         inv: Invocation,
         workspace_key: WorkspaceKey,
+        destination: &str,
     ) -> Result<Project> {
-        Self::load_with_global_and_key(inv, global_config_path().as_deref(), Some(workspace_key))
+        Self::load_with_global_and_key(
+            inv,
+            global_config_path().as_deref(),
+            Some((workspace_key, destination)),
+        )
     }
 
     fn load_with_global(inv: Invocation, global: Option<&Path>) -> Result<Project> {
@@ -900,12 +1258,15 @@ impl Project {
     fn load_with_global_and_key(
         inv: Invocation,
         global: Option<&Path>,
-        pinned: Option<WorkspaceKey>,
+        pinned: Option<(WorkspaceKey, &str)>,
     ) -> Result<Project> {
         let config_home = find_config_home(&inv.project_dir);
-        let config = load_layers(&config_home, global)?;
+        let config = match &pinned {
+            Some((_, destination)) => load_layers_for_stack(&config_home, global, destination)?,
+            None => load_layers(&config_home, global)?,
+        };
         let workspace_key = match pinned {
-            Some(key) => key,
+            Some((key, _)) => key,
             None => WorkspaceKey::resolve(&config, inv.workspace_identity_path())?,
         };
         // The remote DIRECTORY segment, which is not the compose
@@ -1202,7 +1563,35 @@ pub(crate) fn workspace_home(from: &Path) -> Option<PathBuf> {
 }
 
 fn load_layers(config_home: &Path, global: Option<&Path>) -> Result<Config> {
-    let resolved = resolve_layers(config_home, global)?;
+    load_layers_with(
+        config_home,
+        global,
+        &std::env::vars().collect(),
+        Typed {
+            host: host_flag(),
+            profile: profile_flag(),
+        },
+    )
+}
+
+/// `load_layers` with the environment and the typed flags as arguments.
+///
+/// `--host` and `ULAK_HOST` outrank a profile's host, and nothing else of
+/// the profile: so moving a profile that names a server onto ANOTHER one
+/// would lend that server's `sync` and `forward` settings to this one — a
+/// scratch box's `max_delete = "unlimited"` governing a sync to
+/// production. The rule `load_layers_for_stack` applies to a declared
+/// stack's pin applies to the final host here: a typed `--server-profile`
+/// is refused with both servers, and an exported `ULAK_PROFILE` is set
+/// aside, since a standing answer in a shell must not stop the command
+/// another layer aims elsewhere.
+fn load_layers_with(
+    config_home: &Path,
+    global: Option<&Path>,
+    env: &BTreeMap<String, String>,
+    typed: Typed<'_>,
+) -> Result<Config> {
+    let resolved = resolve_layers_with(config_home, global, env, typed)?;
     // Ordinary commands still refuse a file they cannot parse; only
     // `ulak config` is allowed to report one and carry on, because a
     // diagnostic that dies on the thing it diagnoses is a dead end.
@@ -1211,7 +1600,129 @@ fn load_layers(config_home: &Path, global: Option<&Path>) -> Result<Config> {
             return Err(anyhow::anyhow!(why.clone()));
         }
     }
-    Ok(resolved.config)
+    refuse_missing_profile(&resolved)?;
+    let Some(selected) = resolved.profile.as_ref().filter(|s| s.found) else {
+        return Ok(resolved.config);
+    };
+    let named = resolved
+        .config
+        .profiles
+        .get(&selected.name)
+        .and_then(ProfileCfg::host)
+        .map(str::trim);
+    let reached = resolved.config.host.as_deref().map(str::trim);
+    let Some(named) = named.filter(|named| Some(*named) != reached) else {
+        return Ok(resolved.config);
+    };
+    if matches!(selected.from, Source::Flag(_)) {
+        return Err(profile_moved(
+            &selected.name,
+            named,
+            reached.unwrap_or_default(),
+            &resolved.won.of("host"),
+        ));
+    }
+    resolve_without_profile(config_home, global, env, typed).map(|r| r.config)
+}
+
+/// A typed `--server-profile` whose server `--host` or `ULAK_HOST` moved
+/// to another one, in the words each was given as.
+fn profile_moved(name: &str, named: &str, reached: &str, mover: &Source) -> anyhow::Error {
+    let mover = match mover {
+        Source::Flag(flag) => format!("{flag} {}", crate::ssh::sh_quote(reached)),
+        Source::Env(var) => format!("{var}={}", crate::ssh::sh_quote(reached)),
+        _ => format!("the host {reached}"),
+    };
+    fail!("{PROFILE_FLAG_NAME} {name} names {named}, and {mover} sends this command to {reached}")
+        .now(format!(
+            "the profile's sync and forward settings belong to {named}; to use them there, drop {mover}"
+        ))
+        .now(format!(
+            "to reach {reached} with its own settings, drop {PROFILE_FLAG_NAME} {name}"
+        ))
+        .into_err()
+}
+
+/// The layers again with no profile selected: the variable is the only
+/// way one could still be selected, so it leaves the environment too.
+fn resolve_without_profile(
+    config_home: &Path,
+    global: Option<&Path>,
+    env: &BTreeMap<String, String>,
+    typed: Typed<'_>,
+) -> Result<Resolved> {
+    let mut without = env.clone();
+    without.remove(PROFILE_ENV);
+    resolve_layers_with(
+        config_home,
+        global,
+        &without,
+        Typed {
+            host: typed.host,
+            profile: None,
+        },
+    )
+}
+
+/// `load_layers` for a stack already declared on `destination`.
+///
+/// The pin outranks every host, so a selected profile naming ANOTHER
+/// server would only lend that server's `sync` and `forward` settings to
+/// this one — a scratch box's `max_delete = "unlimited"` governing a sync
+/// to production. Such a profile is set aside for this stack, as is an
+/// exported `ULAK_PROFILE` this stack's layers do not define: one
+/// variable in a shell must not stop `status`, the dashboard or the
+/// service from loading the stacks of other checkouts. A TYPED name that
+/// does not exist is still refused, and a typed profile naming another
+/// server is refused by `management::adopt` with both servers.
+fn load_layers_for_stack(
+    config_home: &Path,
+    global: Option<&Path>,
+    destination: &str,
+) -> Result<Config> {
+    load_layers_for_stack_in(
+        config_home,
+        global,
+        &std::env::vars().collect(),
+        Typed {
+            host: host_flag(),
+            profile: profile_flag(),
+        },
+        destination,
+    )
+}
+
+fn load_layers_for_stack_in(
+    config_home: &Path,
+    global: Option<&Path>,
+    env: &BTreeMap<String, String>,
+    typed: Typed<'_>,
+    destination: &str,
+) -> Result<Config> {
+    let resolved = resolve_layers_with(config_home, global, env, typed)?;
+    for layer in &resolved.layers {
+        if let LayerState::Broken(why) = &layer.state {
+            return Err(anyhow::anyhow!(why.clone()));
+        }
+    }
+    let Some(selected) = &resolved.profile else {
+        return Ok(resolved.config);
+    };
+    if !selected.found {
+        if matches!(selected.from, Source::Flag(_)) {
+            refuse_missing_profile(&resolved)?;
+        }
+        return Ok(resolved.config);
+    }
+    let names = resolved
+        .config
+        .profiles
+        .get(&selected.name)
+        .and_then(ProfileCfg::host);
+    if names.is_none_or(|host| host.trim() == destination) {
+        return Ok(resolved.config);
+    }
+    resolve_without_profile(config_home, global, env, typed).map(|r| r.config)
 }
 
 pub(crate) fn resolve_layers(config_home: &Path, global: Option<&Path>) -> Result<Resolved> {
@@ -1219,8 +1730,93 @@ pub(crate) fn resolve_layers(config_home: &Path, global: Option<&Path>) -> Resul
         config_home,
         global,
         &std::env::vars().collect(),
-        host_flag(),
+        Typed {
+            host: host_flag(),
+            profile: profile_flag(),
+        },
     )
+}
+
+/// The root flags typed for this command that are config layers: `--host`
+/// and `--server-profile`, already validated. A struct so a test names
+/// which one it passes.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Typed<'a> {
+    pub host: Option<&'a str>,
+    pub profile: Option<&'a str>,
+}
+
+/// The root `--server-profile`, once `main` has recorded it.
+static PROFILE_FLAG: OnceLock<String> = OnceLock::new();
+
+/// The spelling the profile flag is typed, refused and reported under.
+/// Not `--profile`: that root flag is Docker Compose's own (`docker
+/// compose --profile`), already re-emitted as a Compose global by every
+/// rendered and spawned line, and a declaration's argv carries it too.
+pub(crate) const PROFILE_FLAG_NAME: &str = "--server-profile";
+
+/// The variable that selects a profile when no flag does.
+pub(crate) const PROFILE_ENV: &str = "ULAK_PROFILE";
+
+/// Record the `--server-profile` this process was given. Set once, by
+/// `main`, before anything reads a layer; whether the name exists is a
+/// question for the merged layers (`refuse_missing_profile`).
+pub fn set_profile_flag(raw: &str) {
+    // `main` calls this once per process; a second value cannot exist.
+    let _ = PROFILE_FLAG.set(raw.to_string());
+}
+
+/// The `--server-profile` this command was given.
+pub fn profile_flag() -> Option<&'static str> {
+    PROFILE_FLAG.get().map(String::as_str)
+}
+
+/// A profile was asked for and no layer defines it.
+///
+/// Kept in `Resolved` rather than returned as an error so `ulak config` can
+/// still report every layer and name the missing profile, the way it
+/// reports a broken file; every other command refuses here.
+fn refuse_missing_profile(resolved: &Resolved) -> Result<()> {
+    match &resolved.profile {
+        Some(selected) if !selected.found => Err(missing_profile(
+            &selected.name,
+            &selected.from,
+            &resolved.config.profiles,
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The refusal for a profile no layer defines, naming the ones that exist.
+pub(crate) fn missing_profile(
+    name: &str,
+    from: &Source,
+    profiles: &BTreeMap<String, ProfileCfg>,
+) -> anyhow::Error {
+    let asked = match from {
+        Source::Env(var) => format!("{var}={name}"),
+        _ => format!("{PROFILE_FLAG_NAME} {}", shown_value(name)),
+    };
+    let mut err = fail!("{asked} names no server profile");
+    if profiles.is_empty() {
+        err =
+            err.now("no profiles are defined in ulak.toml, ulak.local.toml, or your global config");
+    } else {
+        let names = profiles.keys().cloned().collect::<Vec<_>>().join(", ");
+        err = err.now(format!("pick one that is defined: {names}"));
+    }
+    err = err.now(format!(
+        "or define it: [profiles.{}] host = \"<ssh-host>\"",
+        if profile_name_is_valid(name) {
+            name
+        } else {
+            "<name>"
+        }
+    ));
+    if let Source::Env(var) = from {
+        err = err.now(format!("or unset {var} to use the configured host"));
+    }
+    err.into_err()
 }
 
 /// The root `--host`, once `main` has validated and recorded it.
@@ -1251,12 +1847,21 @@ pub fn host_flag() -> Option<&'static str> {
 /// An empty value is refused, not read as unset: unlike `ULAK_HOST=${MAYBE}`,
 /// nobody types `--host ""` meaning "the layer below".
 pub(crate) fn validate_host_flag(raw: &str) -> Result<String> {
+    validate_dest_flag(HOST_FLAG_NAME, raw)
+}
+
+/// Any flag whose value is one SSH destination (`--host`, and `ulak volume
+/// copy`'s `--from`/`--to`), refused in words that name that flag.
+pub(crate) fn validate_dest_flag(flag: &str, raw: &str) -> Result<String> {
     ssh_dest_rule(raw).map_err(|why| {
-        fail!("{HOST_FLAG_NAME} {} is not an SSH destination: {why}", shown_value(raw))
-            .now(format!(
-                "pass one SSH destination: an alias, hostname, or user@hostname, e.g. {HOST_FLAG_NAME} me@dev-box"
-            ))
-            .into_err()
+        fail!(
+            "{flag} {} is not an SSH destination: {why}",
+            shown_value(raw)
+        )
+        .now(format!(
+            "pass one SSH destination: an alias, hostname, or user@hostname, e.g. {flag} me@dev-box"
+        ))
+        .into_err()
     })
 }
 
@@ -1278,6 +1883,11 @@ pub(crate) enum Source {
     Env(&'static str),
     /// A root flag typed for this command: `--host`.
     Flag(&'static str),
+    /// The selected `[profiles.<name>]`, as written in `file`.
+    Profile {
+        name: String,
+        file: PathBuf,
+    },
 }
 
 /// The winning layer per key, recorded by the merge itself.
@@ -1295,6 +1905,16 @@ impl Won {
 
     fn set_flag(&mut self, key: &'static str, flag: &'static str) {
         self.0.insert(key, Source::Flag(flag));
+    }
+
+    fn set_profile(&mut self, key: &'static str, name: &str, file: &Path) {
+        self.0.insert(
+            key,
+            Source::Profile {
+                name: name.to_string(),
+                file: file.to_path_buf(),
+            },
+        );
     }
 
     pub(crate) fn of(&self, key: &str) -> Source {
@@ -1328,6 +1948,19 @@ pub(crate) struct Resolved {
     /// Files at the prototype location under `.config/`, which no layer
     /// above read. See `misplaced_layers`.
     pub ignored: Vec<PathBuf>,
+    /// The profile this command asked for, found or not.
+    pub profile: Option<Selected>,
+}
+
+/// A profile name asked for by `--server-profile` or `ULAK_PROFILE`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Selected {
+    pub name: String,
+    /// `Flag` or `Env`, for the refusal's words and `ulak config`.
+    pub from: Source,
+    /// Whether any layer defines it. A missing one applies nothing and is
+    /// refused by every command but `ulak config` (`refuse_missing_profile`).
+    pub found: bool,
 }
 
 /// Resolve the cascade against an explicit environment so tests never
@@ -1339,16 +1972,17 @@ pub(crate) fn resolve_layers_in(
     global: Option<&Path>,
     env: &BTreeMap<String, String>,
 ) -> Result<Resolved> {
-    resolve_layers_with(config_home, global, env, None)
+    resolve_layers_with(config_home, global, env, Typed::default())
 }
 
-/// `resolve_layers_in` with the `--host` flag as an argument, already
-/// validated: the flag is applied last, over the environment.
+/// `resolve_layers_in` with the typed root flags as an argument. The
+/// selected profile applies over the files and under the environment;
+/// `--host` applies last, over everything.
 pub(crate) fn resolve_layers_with(
     config_home: &Path,
     global: Option<&Path>,
     env: &BTreeMap<String, String>,
-    host_flag: Option<&str>,
+    typed: Typed<'_>,
 ) -> Result<Resolved> {
     let mut config = Config::default();
     let mut won = Won::default();
@@ -1403,8 +2037,9 @@ pub(crate) fn resolve_layers_with(
             state,
         });
     }
+    let selected = select_profile(&mut config, env, typed.profile, &mut won);
     apply_env(&mut config, env, &mut won)?;
-    if let Some(host) = host_flag {
+    if let Some(host) = typed.host {
         config.host = Some(host.to_string());
         won.set_flag("host", HOST_FLAG_NAME);
     }
@@ -1413,6 +2048,56 @@ pub(crate) fn resolve_layers_with(
         layers,
         won,
         ignored: misplaced_layers(config_home),
+        profile: selected,
+    })
+}
+
+/// Apply the profile `--server-profile` or `ULAK_PROFILE` names, over the
+/// merged files. `--server-profile > ULAK_PROFILE`, like `--host >
+/// ULAK_HOST`. The profile is a named layer, not a route: each `ULAK_*`
+/// variable and `--host` still outrank the one key they set.
+fn select_profile(
+    config: &mut Config,
+    env: &BTreeMap<String, String>,
+    flag: Option<&str>,
+    won: &mut Won,
+) -> Option<Selected> {
+    let (name, from) = match (flag, env_value(env, PROFILE_ENV)) {
+        (Some(name), _) => (name, Source::Flag(PROFILE_FLAG_NAME)),
+        (None, Some(name)) => (name, Source::Env(PROFILE_ENV)),
+        (None, None) => return None,
+    };
+    let Some(profile) = config.profiles.get(name).cloned() else {
+        return Some(Selected {
+            name: name.to_string(),
+            from,
+            found: false,
+        });
+    };
+    if let Some(Sourced { value, from }) = profile.host.clone() {
+        config.host = Some(value);
+        won.set_profile("host", name, &from);
+    }
+    if let Some(Sourced { value, from }) = profile.max_delete {
+        config.sync.max_delete = value;
+        won.set_profile("sync.max_delete", name, &from);
+    }
+    if let Some(Sourced { value, from }) = profile.no_history {
+        config.sync.no_history = value;
+        won.set_profile("sync.no_history", name, &from);
+    }
+    if let Some(Sourced { value, from }) = profile.forward_auto {
+        config.forward.auto = value;
+        won.set_profile("forward.auto", name, &from);
+    }
+    config.profile = Some(ActiveProfile {
+        name: name.to_string(),
+        from: from.clone(),
+    });
+    Some(Selected {
+        name: name.to_string(),
+        from,
+        found: true,
     })
 }
 
@@ -1422,13 +2107,7 @@ fn load_layers_in(
     global: Option<&Path>,
     env: &BTreeMap<String, String>,
 ) -> Result<Config> {
-    let resolved = resolve_layers_in(config_home, global, env)?;
-    for layer in &resolved.layers {
-        if let LayerState::Broken(why) = &layer.state {
-            return Err(anyhow::anyhow!(why.clone()));
-        }
-    }
-    Ok(resolved.config)
+    load_layers_with(config_home, global, env, Typed::default())
 }
 
 /// One row per environment variable Ulak reads as configuration.
@@ -1487,6 +2166,11 @@ pub(crate) const ENV_VARS: &[EnvVar] = &[
         secret: false,
     },
     EnvVar {
+        name: PROFILE_ENV,
+        key: None,
+        secret: false,
+    },
+    EnvVar {
         name: "ULAK_HOST",
         key: Some("host"),
         secret: false,
@@ -1529,6 +2213,16 @@ pub(crate) const ENV_VARS: &[EnvVar] = &[
     EnvVar {
         name: "ULAK_FORWARD_REMAP",
         key: Some("forward.remap"),
+        secret: false,
+    },
+    EnvVar {
+        name: "ULAK_FORWARD_EXTRA",
+        key: Some("forward.extra"),
+        secret: false,
+    },
+    EnvVar {
+        name: "ULAK_FORWARD_REVERSE",
+        key: Some("forward.reverse"),
         secret: false,
     },
     EnvVar {
@@ -1631,6 +2325,9 @@ fn apply_env(config: &mut Config, env: &BTreeMap<String, String>, won: &mut Won)
             "ULAK_GLOBAL_CONFIG_AUTO" => {
                 env_bool(var.name, raw)?;
             }
+            // Read before the variables, in `select_profile`: a profile is
+            // a layer UNDER them, so it cannot be applied in this pass.
+            PROFILE_ENV => {}
             "ULAK_HOST" => config.host = Some(raw.to_string()),
             "ULAK_WORKSPACE_NAMESPACE" => config.workspace.namespace = Some(raw.to_string()),
             "ULAK_SYNC_EXCLUDE" => config.sync.exclude = env_list(raw),
@@ -1652,6 +2349,14 @@ fn apply_env(config: &mut Config, env: &BTreeMap<String, String>, won: &mut Won)
             }
             "ULAK_FORWARD_AUTO" => config.forward.auto = env_bool(var.name, raw)?,
             "ULAK_FORWARD_REMAP" => config.forward.remap = env_remap(var.name, raw)?,
+            "ULAK_FORWARD_EXTRA" => {
+                config.forward.extra = extra_from(env_list(raw))
+                    .map_err(|why| env_ports_refusal(var.name, why, "8080\\n18080:8080"))?
+            }
+            "ULAK_FORWARD_REVERSE" => {
+                config.forward.reverse = reverse_from(env_list(raw))
+                    .map_err(|why| env_ports_refusal(var.name, why, "9003\\n19003:9003"))?
+            }
             // No warning, unlike a project TOML carrying [service]:
             // whoever sets an environment variable is the machine's owner
             // or the CI job's, not a checked-in file speaking for someone
@@ -1711,6 +2416,16 @@ fn env_remap(name: &str, raw: &str) -> Result<BTreeMap<u16, u16>> {
         pairs.push((remote.trim().to_string(), local.trim().to_string()));
     }
     remap_from(pairs.iter().map(|(r, l)| (r.as_str(), l.clone()))).map_err(refuse)
+}
+
+/// `ULAK_FORWARD_EXTRA` / `ULAK_FORWARD_REVERSE` refused in the list
+/// rule's words: one entry per line, as `env_list` splits every list.
+fn env_ports_refusal(name: &str, why: String, example: &str) -> anyhow::Error {
+    fail!("{name} is not a port list: {why}")
+        .now(format!(
+            "set {name} to one entry per line, for example {name}=$'{example}'"
+        ))
+        .into_err()
 }
 
 /// The `--max-delete` value, refused in Ulak's own words.
@@ -2141,6 +2856,9 @@ mod tests {
                     "Sync" => Some("sync"),
                     "Forward" => Some("forward"),
                     "Service" => Some("service"),
+                    // A profile's keys are the settings above again, each
+                    // outranked by its own variable; `ULAK_PROFILE` selects.
+                    "Profile" | "ProfileSync" | "ProfileForward" => Some("profiles"),
                     _ => panic!("unknown config struct Raw{name}: teach this test its prefix"),
                 };
                 continue;
@@ -2150,12 +2868,17 @@ mod tests {
                 section = None;
                 continue;
             }
+            if prefix == "profiles" {
+                continue;
+            }
             let Some((field, _)) = line.split_once(": Option<") else {
                 continue;
             };
             // The nested tables appear as fields of RawLayer too; their
             // own struct contributes the leaf names.
-            if ["workspace", "sync", "forward", "service"].contains(&field) && prefix.is_empty() {
+            if ["workspace", "sync", "forward", "service", "profiles"].contains(&field)
+                && prefix.is_empty()
+            {
                 continue;
             }
             want.push(if prefix.is_empty() {
@@ -2199,6 +2922,8 @@ mod tests {
                 "sync.no_history" => "hold",
                 "forward.auto" | "service.auto" => "false",
                 "forward.remap" => "5432:15432",
+                "forward.extra" => "18080:8080",
+                "forward.reverse" => "9003",
                 _ => "probe",
             };
             let got = load_layers_in(home, None, &env(&[(var.name, probe)])).unwrap();
@@ -2212,6 +2937,20 @@ mod tests {
                 "sync.no_history" => got.sync.no_history == NoHistory::Hold,
                 "forward.auto" => !got.forward.auto,
                 "forward.remap" => got.forward.remap == BTreeMap::from([(5432, 15432)]),
+                "forward.extra" => {
+                    got.forward.extra
+                        == [ExtraPort {
+                            local: Some(18080),
+                            remote: 8080,
+                        }]
+                }
+                "forward.reverse" => {
+                    got.forward.reverse
+                        == [ReversePort {
+                            remote: 9003,
+                            local: 9003,
+                        }]
+                }
                 "service.auto" => !got.service.auto,
                 other => panic!("{other} has a row but this test cannot see it take effect"),
             };
@@ -2244,7 +2983,16 @@ mod tests {
         let global = tmp.path().join("global.toml");
         write(&global, "host = \"global\"\n");
         let resolve = |vars: &[(&str, &str)], flag: Option<&str>| {
-            resolve_layers_with(home, Some(&global), &env(vars), flag).unwrap()
+            resolve_layers_with(
+                home,
+                Some(&global),
+                &env(vars),
+                Typed {
+                    host: flag,
+                    profile: None,
+                },
+            )
+            .unwrap()
         };
 
         let only_global = resolve(&[], Some("typed"));
@@ -2258,6 +3006,320 @@ mod tests {
         let without = resolve(&[("ULAK_HOST", "env")], None);
         assert_eq!(without.config.host.as_deref(), Some("env"));
         assert_eq!(without.won.of("host"), Source::Env("ULAK_HOST"));
+    }
+
+    /// Profiles merge field by field across the three files, and only a
+    /// selected one applies: over every file, under each `ULAK_*` variable
+    /// and `--host`, and with `--server-profile > ULAK_PROFILE`.
+    #[test]
+    fn a_selected_profile_layers_over_the_files_and_under_the_environment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let global = tmp.path().join("global.toml");
+        write(
+            &global,
+            "host = \"global\"\n[profiles.gpu]\nhost = \"me@gpu-global\"\n[profiles.gpu.sync]\nno_history = \"hold\"\n[profiles.cpu]\nhost = \"me@cpu-box\"\n",
+        );
+        write(
+            &home.join(PROJECT_CONFIG),
+            "host = \"project\"\n[profiles.gpu.forward]\nauto = false\n[profiles.edge]\nhost = \"edge\"\n",
+        );
+        write(
+            &home.join(LOCAL_CONFIG),
+            "[profiles.gpu]\nhost = \"me@gpu-local\"\n[profiles.gpu.sync]\nmax_delete = 3\n",
+        );
+        let resolve = |vars: &[(&str, &str)], typed: Typed<'_>| {
+            resolve_layers_with(home, Some(&global), &env(vars), typed).unwrap()
+        };
+        let flag = |name| Typed {
+            host: None,
+            profile: Some(name),
+        };
+
+        // Defined in any layer, merged field by field; none selected, none applied.
+        let none = resolve(&[], Typed::default());
+        assert_eq!(
+            none.config.profiles.keys().collect::<Vec<_>>(),
+            ["cpu", "edge", "gpu"]
+        );
+        assert_eq!(none.config.host.as_deref(), Some("project"));
+        assert_eq!(none.config.profile, None);
+        assert_eq!(none.profile, None);
+        assert!(none.config.forward.auto);
+
+        let gpu = resolve(&[], flag("gpu"));
+        let local = home.join(LOCAL_CONFIG);
+        assert_eq!(gpu.config.host.as_deref(), Some("me@gpu-local"));
+        assert_eq!(
+            gpu.won.of("host"),
+            Source::Profile {
+                name: "gpu".into(),
+                file: local.clone()
+            }
+        );
+        assert_eq!(gpu.config.sync.no_history, NoHistory::Hold);
+        assert_eq!(
+            gpu.won.of("sync.no_history"),
+            Source::Profile {
+                name: "gpu".into(),
+                file: global.clone()
+            }
+        );
+        assert_eq!(gpu.config.sync.max_delete, DeleteBudget::Limit(3));
+        assert!(!gpu.config.forward.auto);
+        assert_eq!(
+            gpu.won.of("forward.auto"),
+            Source::Profile {
+                name: "gpu".into(),
+                file: home.join(PROJECT_CONFIG)
+            }
+        );
+        assert_eq!(
+            gpu.config.profile,
+            Some(ActiveProfile {
+                name: "gpu".into(),
+                from: Source::Flag(PROFILE_FLAG_NAME),
+            })
+        );
+        // Settings the profile does not carry keep the files' answer.
+        assert_eq!(gpu.won.of("sync.include"), Source::Default);
+
+        // `--server-profile` > `ULAK_PROFILE`; the variable alone selects too.
+        let typed = resolve(&[(PROFILE_ENV, "cpu")], flag("edge"));
+        assert_eq!(typed.config.host.as_deref(), Some("edge"));
+        let exported = resolve(&[(PROFILE_ENV, "cpu")], Typed::default());
+        assert_eq!(exported.config.host.as_deref(), Some("me@cpu-box"));
+        assert_eq!(
+            exported.config.profile.unwrap().from,
+            Source::Env(PROFILE_ENV)
+        );
+        let blank = resolve(&[(PROFILE_ENV, "")], Typed::default());
+        assert_eq!(blank.profile, None, "an empty variable is an unset one");
+
+        // Each variable and `--host` outrank the one key they set.
+        let over = resolve(
+            &[("ULAK_HOST", "env-box"), ("ULAK_SYNC_NO_HISTORY", "send")],
+            flag("gpu"),
+        );
+        assert_eq!(over.config.host.as_deref(), Some("env-box"));
+        assert_eq!(over.config.sync.no_history, NoHistory::Send);
+        assert_eq!(over.config.sync.max_delete, DeleteBudget::Limit(3));
+        let typed_host = resolve(
+            &[],
+            Typed {
+                host: Some("typed"),
+                profile: Some("gpu"),
+            },
+        );
+        assert_eq!(typed_host.config.host.as_deref(), Some("typed"));
+        assert_eq!(typed_host.won.of("host"), Source::Flag(HOST_FLAG_NAME));
+        assert!(
+            !typed_host.config.forward.auto,
+            "merged, the rest of the profile holds; whether a profile moved \
+             to another server may stand is `load_layers_with`'s question"
+        );
+    }
+
+    /// `--host` and `ULAK_HOST` win a profile's host, but its sync and
+    /// forward settings belong to the server it names: moved onto another
+    /// server, a typed profile is refused with both servers as typed, and
+    /// an exported one is set aside whole, as for a declared stack.
+    #[test]
+    fn a_profile_moved_to_another_server_lends_it_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        write(
+            &home.join(PROJECT_CONFIG),
+            "host = \"dev\"\n[profiles.scratch]\nhost = \"scratch\"\n[profiles.scratch.sync]\nmax_delete = \"unlimited\"\n[profiles.scratch.forward]\nauto = false\n[profiles.quiet.forward]\nauto = false\n",
+        );
+        let load = |vars: &[(&str, &str)], host: Option<&str>, profile: Option<&str>| {
+            load_layers_with(home, None, &env(vars), Typed { host, profile })
+        };
+
+        // Not moved: the profile applies, and so it does when `--host` or
+        // the variable names its own server again.
+        for (vars, host) in [
+            (&[][..], None),
+            (&[][..], Some("scratch")),
+            (&[("ULAK_HOST", " scratch ")][..], None),
+        ] {
+            let got = load(vars, host, Some("scratch")).unwrap();
+            assert_eq!(got.sync.max_delete, DeleteBudget::Unlimited, "{vars:?}");
+            assert!(!got.forward.auto, "{vars:?}");
+        }
+
+        // Typed and moved: refused, in the words the mover was given in.
+        for (vars, host, mover) in [
+            (&[][..], Some("prod"), "--host prod"),
+            (&[("ULAK_HOST", "prod")][..], None, "ULAK_HOST=prod"),
+        ] {
+            let err = ui::flatten(&load(vars, host, Some("scratch")).unwrap_err());
+            assert!(
+                err.starts_with(&format!(
+                    "--server-profile scratch names scratch, and {mover} sends this command to prod — now: "
+                )),
+                "{err}"
+            );
+            assert!(err.contains(&format!("drop {mover}")), "{err}");
+            assert!(err.contains("drop --server-profile scratch"), "{err}");
+        }
+
+        // Exported and moved: set aside whole, the mover's host kept.
+        for (vars, host) in [
+            (&[(PROFILE_ENV, "scratch")][..], Some("prod")),
+            (&[(PROFILE_ENV, "scratch"), ("ULAK_HOST", "prod")][..], None),
+        ] {
+            let got = load(vars, host, None).unwrap();
+            assert_eq!(got.host.as_deref(), Some("prod"), "{vars:?}");
+            assert_eq!(got.sync.max_delete, DeleteBudget::Limit(25), "{vars:?}");
+            assert!(got.forward.auto, "{vars:?}");
+            assert_eq!(got.profile, None, "{vars:?}");
+        }
+
+        // A profile naming no server moves nowhere, typed or exported.
+        let got = load(&[("ULAK_HOST", "prod")], None, Some("quiet")).unwrap();
+        assert!(!got.forward.auto);
+        let got = load(&[(PROFILE_ENV, "quiet")], Some("prod"), None).unwrap();
+        assert!(!got.forward.auto);
+        assert_eq!(got.host.as_deref(), Some("prod"));
+    }
+
+    /// A profile no layer defines is refused by every command with the
+    /// names that do exist, in the words of whatever asked for it; `ulak
+    /// config` gets the same answer as data instead of an error.
+    #[test]
+    fn an_unknown_profile_is_refused_with_the_names_that_exist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        write(
+            &home.join(PROJECT_CONFIG),
+            "host = \"project\"\n[profiles.gpu]\nhost = \"gpu\"\n[profiles.cpu]\nhost = \"cpu\"\n",
+        );
+        let resolved = resolve_layers_with(
+            home,
+            None,
+            &BTreeMap::new(),
+            Typed {
+                host: None,
+                profile: Some("tpu"),
+            },
+        )
+        .unwrap();
+        let selected = resolved.profile.clone().unwrap();
+        assert!(!selected.found);
+        assert_eq!(
+            resolved.config.host.as_deref(),
+            Some("project"),
+            "nothing applied"
+        );
+        let err = ui::flatten(&refuse_missing_profile(&resolved).unwrap_err());
+        assert!(
+            err.starts_with("--server-profile `tpu` names no server profile — now: "),
+            "{err}"
+        );
+        assert!(err.contains("pick one that is defined: cpu, gpu"), "{err}");
+        assert!(
+            err.contains("[profiles.tpu] host = \"<ssh-host>\""),
+            "{err}"
+        );
+
+        let err = load_layers_in(home, None, &env(&[(PROFILE_ENV, "tpu")]))
+            .unwrap_err()
+            .to_string();
+        let err = ui::flatten(&anyhow::anyhow!(err));
+        assert!(
+            err.starts_with("ULAK_PROFILE=tpu names no server profile"),
+            "{err}"
+        );
+
+        let empty = tempfile::tempdir().unwrap();
+        let err = load_layers_in(empty.path(), None, &env(&[(PROFILE_ENV, "gpu")])).unwrap_err();
+        let err = ui::flatten(&err);
+        assert!(err.contains("no profiles are defined"), "{err}");
+        assert!(err.contains("or unset ULAK_PROFILE"), "{err}");
+    }
+
+    /// A declared stack keeps its server, so a selected profile lends its
+    /// settings only when it names that server or none: one naming another
+    /// server is set aside, and so is an exported name this stack's layers
+    /// do not define, so one variable cannot stop other checkouts' stacks
+    /// from loading. A typed name that exists nowhere is still refused.
+    #[test]
+    fn a_declared_stack_takes_a_profile_only_for_its_own_server() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        write(
+            &home.join(PROJECT_CONFIG),
+            "host = \"prod\"\n[profiles.scratch]\nhost = \"scratch-box\"\n[profiles.scratch.sync]\nmax_delete = \"unlimited\"\n[profiles.prod]\nhost = \"prod\"\n[profiles.prod.sync]\nmax_delete = 2\n[profiles.quiet.forward]\nauto = false\n",
+        );
+        let load = |vars: &[(&str, &str)], profile: Option<&str>| {
+            load_layers_for_stack_in(
+                home,
+                None,
+                &env(vars),
+                Typed {
+                    host: None,
+                    profile,
+                },
+                "prod",
+            )
+        };
+
+        for (vars, typed) in [
+            (&[][..], Some("scratch")),
+            (&[(PROFILE_ENV, "scratch")][..], None),
+        ] {
+            let got = load(vars, typed).unwrap();
+            assert_eq!(
+                got.sync.max_delete,
+                DeleteBudget::Limit(25),
+                "{vars:?} {typed:?}"
+            );
+            assert_eq!(got.profile, None, "set aside for a stack on prod");
+            assert_eq!(got.host.as_deref(), Some("prod"));
+        }
+        let same = load(&[], Some("prod")).unwrap();
+        assert_eq!(same.sync.max_delete, DeleteBudget::Limit(2));
+        let hostless = load(&[(PROFILE_ENV, "quiet")], None).unwrap();
+        assert!(!hostless.forward.auto, "a profile naming no server applies");
+
+        let elsewhere = load(&[(PROFILE_ENV, "defined-in-another-checkout")], None).unwrap();
+        assert_eq!(elsewhere.profile, None);
+        let typo = ui::flatten(&load(&[], Some("prdo")).unwrap_err());
+        assert!(
+            typo.contains("pick one that is defined: prod, quiet, scratch"),
+            "{typo}"
+        );
+    }
+
+    /// A profile carries a server's settings and nothing else: an unknown
+    /// key, a checkout's or a machine's setting, or a name a shell would
+    /// need quoted is refused while the file is read.
+    #[test]
+    fn a_profile_accepts_only_server_settings_under_a_plain_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        write(
+            &home.join(PROJECT_CONFIG),
+            "[profiles.gpu-1_a]\nhost = \"h\"\n[profiles.gpu-1_a.sync]\nmax_delete = \"unlimited\"\nno_history = \"send\"\n[profiles.gpu-1_a.forward]\nauto = true\n",
+        );
+        load_layers_in(home, None, &BTreeMap::new()).expect("every accepted key");
+        for bad in [
+            "[profiles.gpu]\nhots = \"typo\"\n",
+            "[profiles.gpu.workspace]\nnamespace = \"x\"\n",
+            "[profiles.gpu.service]\nauto = false\n",
+            "[profiles.gpu.sync]\nexclude = [\"x\"]\n",
+            "[profiles.gpu.forward]\nremap = { 5432 = 15432 }\n",
+            "[profiles.gpu.sync]\nno_history = \"maybe\"\n",
+            "[profiles.\"two words\"]\nhost = \"h\"\n",
+            "[profiles.\"-dash\"]\nhost = \"h\"\n",
+        ] {
+            write(&home.join(PROJECT_CONFIG), bad);
+            let err = load_layers_in(home, None, &BTreeMap::new())
+                .expect_err(bad)
+                .to_string();
+            assert!(err.contains("is not valid Ulak TOML"), "{bad}: {err}");
+        }
     }
 
     /// The flag obeys the rule every configured host does, and its refusal
@@ -2873,6 +3935,210 @@ mod tests {
         }
     }
 
+    /// Both lists take a bare port or `BIND:TARGET`, as a string or a
+    /// TOML integer, sorted on the way in; a later layer replaces each
+    /// whole list, an empty one clears it, and the layer is named.
+    #[test]
+    fn extra_and_reverse_read_both_spellings_and_a_later_layer_replaces_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let project = home.join(PROJECT_CONFIG);
+        let local = home.join(LOCAL_CONFIG);
+        write(
+            &project,
+            "[forward]\nextra = [\"18080:8080\", 9000]\nreverse = [9003, \"18000:8000\"]\n",
+        );
+        let got = resolve_layers_in(home, None, &BTreeMap::new()).unwrap();
+        assert_eq!(
+            got.config.forward.extra,
+            [
+                ExtraPort {
+                    local: None,
+                    remote: 9000
+                },
+                ExtraPort {
+                    local: Some(18080),
+                    remote: 8080
+                },
+            ]
+        );
+        assert_eq!(
+            got.config.forward.reverse,
+            [
+                ReversePort {
+                    remote: 9003,
+                    local: 9003
+                },
+                ReversePort {
+                    remote: 18000,
+                    local: 8000
+                },
+            ]
+        );
+        assert_eq!(got.won.of("forward.extra"), Source::File(project.clone()));
+        assert_eq!(got.won.of("forward.reverse"), Source::File(project.clone()));
+        assert_eq!(got.won.of("forward.remap"), Source::Default);
+
+        write(&local, "[forward]\nextra = []\n");
+        let got = resolve_layers_in(home, None, &BTreeMap::new()).unwrap();
+        assert!(got.config.forward.extra.is_empty(), "an empty list clears");
+        assert_eq!(got.won.of("forward.extra"), Source::File(local.clone()));
+        assert_eq!(
+            got.config.forward.reverse.len(),
+            2,
+            "a layer that sets only extra leaves reverse alone"
+        );
+
+        let got = resolve_layers_in(
+            home,
+            None,
+            &env(&[
+                ("ULAK_FORWARD_EXTRA", "8080\n 18081:8081 \n"),
+                ("ULAK_FORWARD_REVERSE", "19003:9003"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            got.config.forward.extra,
+            [
+                ExtraPort {
+                    local: None,
+                    remote: 8080
+                },
+                ExtraPort {
+                    local: Some(18081),
+                    remote: 8081
+                },
+            ]
+        );
+        assert_eq!(
+            got.config.forward.reverse,
+            [ReversePort {
+                remote: 19003,
+                local: 9003
+            }]
+        );
+        assert_eq!(
+            got.won.of("forward.reverse"),
+            Source::Env("ULAK_FORWARD_REVERSE")
+        );
+        assert_eq!(
+            got.config.forward.extra[1].to_string(),
+            "18081:8081",
+            "read back in the spelling it was written in"
+        );
+    }
+
+    /// Every entry that is not a bindable port, names an address, or
+    /// binds one port twice refuses the file with the reason; the
+    /// accepting edges beside them still load.
+    #[test]
+    fn a_port_list_entry_that_cannot_be_bound_is_refused_while_the_file_is_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let refused = |toml: &str, why: &str| {
+            write(&home.join(PROJECT_CONFIG), toml);
+            let err = load_layers_in(home, None, &BTreeMap::new())
+                .expect_err(&format!("{toml} must be refused"));
+            let said = ui::flatten(&err);
+            assert!(said.contains("is not valid Ulak TOML"), "{said}");
+            assert!(said.contains(why), "{toml}: {said}");
+        };
+        refused(
+            "[forward]\nextra = [0]\n",
+            "forward.extra: `0` is not a port from 1 to 65535",
+        );
+        refused("[forward]\nextra = [70000]\n", "`70000` is not a port");
+        refused("[forward]\nextra = [-1]\n", "`-1` is not a port");
+        refused("[forward]\nextra = [\"web\"]\n", "`web` is not a port");
+        refused(
+            "[forward]\nextra = [\"8080-8090\"]\n",
+            "`8080-8090` is not a port",
+        );
+        refused(
+            "[forward]\nextra = [\"18080:0\"]\n",
+            "`18080:0` is not two ports",
+        );
+        refused(
+            "[forward]\nextra = [\"0.0.0.0:8080:8080\"]\n",
+            "names an address — Ulak always binds 127.0.0.1",
+        );
+        refused(
+            "[forward]\nextra = [\"8080\", 8080]\n",
+            "local port 8080 is listed twice",
+        );
+        refused(
+            "[forward]\nextra = [\"8080\", \"8080:9000\"]\n",
+            "`8080` and `8080:9000` both bind local port 8080",
+        );
+        refused("[forward]\nextra = \"8080\"\n", "extra");
+        refused(
+            "[forward]\nreverse = [\"0:9003\"]\n",
+            "forward.reverse: `0:9003` is not two ports",
+        );
+        refused(
+            "[forward]\nreverse = [\"127.0.0.1:9003:9003\"]\n",
+            "names an address",
+        );
+        refused(
+            "[forward]\nreverse = [9003, \"9003:9003\"]\n",
+            "server port 9003 is listed twice",
+        );
+        refused(
+            "[forward]\nreverse = [\"9003:9003\", \"9003:9004\"]\n",
+            "`9003` and `9003:9004` both bind server port 9003",
+        );
+        refused("[forward]\nrevers = [9003]\n", "revers");
+
+        // The accepting edges: the highest port, one server port per
+        // local port in reverse (two may share a local target), and two
+        // local ports reaching one server port through extra.
+        write(
+            &home.join(PROJECT_CONFIG),
+            "[forward]\nextra = [\"65535\", \"18080:8080\", \"8080\"]\nreverse = [\"9003:1\", \"9004:1\"]\n",
+        );
+        let got = load_layers_in(home, None, &BTreeMap::new()).unwrap();
+        assert_eq!(got.forward.extra.len(), 3);
+        assert_eq!(got.forward.reverse.len(), 2);
+    }
+
+    #[test]
+    fn a_port_list_variable_that_is_not_one_entry_per_line_is_refused_by_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, raw, why) in [
+            (
+                "ULAK_FORWARD_EXTRA",
+                "8080,9000",
+                "`8080,9000` is not a port",
+            ),
+            (
+                "ULAK_FORWARD_EXTRA",
+                "8080 9000",
+                "`8080 9000` is not a port",
+            ),
+            ("ULAK_FORWARD_EXTRA", "8080\n8080", "listed twice"),
+            (
+                "ULAK_FORWARD_REVERSE",
+                "9003:x",
+                "`9003:x` is not two ports",
+            ),
+            (
+                "ULAK_FORWARD_REVERSE",
+                "9003\n9003:1",
+                "both bind server port 9003",
+            ),
+        ] {
+            let err = load_layers_in(tmp.path(), None, &env(&[(name, raw)])).expect_err(raw);
+            let said = ui::flatten(&err);
+            assert!(
+                said.contains(&format!("{name} is not a port list")),
+                "{said}"
+            );
+            assert!(said.contains(why), "{raw}: {said}");
+            assert!(said.contains("one entry per line"), "{said}");
+        }
+    }
+
     #[test]
     fn automatic_namespaces_are_stable_per_client_and_distinct_between_clients() {
         let first = tempfile::tempdir().unwrap();
@@ -3016,7 +4282,8 @@ mod tests {
         let pinned =
             WorkspaceKey::from_namespace("old-client", inv.workspace_identity_path()).unwrap();
 
-        let project = Project::load_with_global_and_key(inv, None, Some(pinned)).unwrap();
+        let project =
+            Project::load_with_global_and_key(inv, None, Some((pinned, "pinned-host"))).unwrap();
         assert_eq!(project.workspace_namespace(), "old-client");
     }
 

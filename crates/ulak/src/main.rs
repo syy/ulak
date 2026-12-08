@@ -63,6 +63,7 @@ mod tui;
 mod ui;
 mod verbs;
 mod view;
+mod volume;
 mod walk;
 mod workspace;
 
@@ -71,7 +72,7 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::Parser;
 
-use crate::cli::{Cli, Command, ServiceCommand, ShimCommand};
+use crate::cli::{Cli, Command, ServiceCommand, ShimCommand, VolumeCommand};
 
 fn main() -> ExitCode {
     // `ulak __link` stands in for ssh (`link.rs`) and is addressed like it.
@@ -112,10 +113,15 @@ fn host_flag(cli: &Cli) -> Result<Option<String>> {
         Command::Service { .. } => Some("service"),
         Command::Shim { .. } => Some("shim"),
         Command::Completions { .. } => Some("completions"),
+        // Its two servers are --from and --to; a third would select nothing.
+        Command::Volume { .. } => Some("volume"),
         _ => None,
     };
     if let Some(command) = elsewhere {
         let mut err = ui::fail!("--host does not apply to `ulak {command}`");
+        if command == "volume" {
+            err = err.now("name both servers on the command: ulak volume copy <volume> --from <ssh-host> --to <ssh-host>");
+        }
         if command == "shim" {
             err = err.now(format!(
                 "aim a script's docker with the environment instead: env ULAK_HOST={} ulak shim run -- <command>",
@@ -133,6 +139,48 @@ fn host_flag(cli: &Cli) -> Result<Option<String>> {
     Ok(Some(host.to_string()))
 }
 
+/// Record `--server-profile`, or refuse it where it would select nothing:
+/// the commands `--host` is refused on, and `init`, which writes a host
+/// rather than choosing one. Whether the name is defined is the merged
+/// layers' question, answered by the first command that reads them.
+fn profile_flag(cli: &Cli) -> Result<()> {
+    let Some(name) = cli.server_profile.as_deref() else {
+        return Ok(());
+    };
+    let flag = config::PROFILE_FLAG_NAME;
+    let elsewhere = match &cli.command {
+        Command::Service { .. } => Some("service"),
+        Command::Shim { .. } => Some("shim"),
+        Command::Completions { .. } => Some("completions"),
+        Command::Init { .. } => Some("init"),
+        // Its two servers are --from and --to; a profile would select nothing.
+        Command::Volume { .. } => Some("volume"),
+        _ => None,
+    };
+    if let Some(command) = elsewhere {
+        let mut err = ui::fail!("{flag} does not apply to `ulak {command}`");
+        err = match command {
+            "volume" => err.now(
+                "name both servers on the command: ulak volume copy <volume> --from <ssh-host> --to <ssh-host>",
+            ),
+            "shim" => err.now(format!(
+                "aim a script's docker with the environment instead: env {}={} ulak shim run -- <command>",
+                config::PROFILE_ENV,
+                ssh::sh_quote(name)
+            )),
+            "init" => err.now(
+                "init writes a host; a profile is chosen per command: ulak init <ssh-host>",
+            ),
+            _ => err,
+        };
+        return Err(err
+            .now(format!("run it without {flag}: ulak {command} …"))
+            .into_err());
+    }
+    config::set_profile_flag(name);
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<ExitCode> {
     // Compose globals typed before the command feed EVERY command,
     // including ulak's own — otherwise a repo whose files are named
@@ -141,7 +189,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
     // Before anything reads a config layer — `ensure_global` and the agent
     // below included — so every layer read in this process sees it, and a
     // refused value costs no round trip.
-    let typed_host = match host_flag(&cli) {
+    let typed_host = match host_flag(&cli).and_then(|host| profile_flag(&cli).map(|()| host)) {
         Ok(host) => host,
         // doctor --json owes its document even for this refusal.
         Err(e) if matches!(cli.command, Command::Doctor { json: true, .. }) => {
@@ -272,6 +320,39 @@ fn run(cli: Cli) -> Result<ExitCode> {
             forget_destination,
             ..
         } => commands::clean(&globals, stack.as_deref(), forget_destination.as_deref()),
+        Command::Volume { command } => match command {
+            VolumeCommand::Copy {
+                volume,
+                from,
+                to,
+                to_name,
+                force,
+                image,
+            } => volume::run(
+                &volume::Request {
+                    volume,
+                    from,
+                    to,
+                    to_name,
+                    force,
+                    image,
+                },
+                &globals,
+            ),
+            VolumeCommand::Docker(argv) => {
+                let forwarded = argv
+                    .iter()
+                    .map(|v| v.to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                Err(ui::fail!("`ulak volume {forwarded}` is not an Ulak command")
+                    .now(format!(
+                        "Docker's volume commands live below `ulak docker`: ulak docker volume {forwarded}"
+                    ))
+                    .now("Ulak's own is: ulak volume copy <volume> --from <ssh-host> --to <ssh-host>")
+                    .into_err())
+            }
+        },
         Command::Docker { args } => docker::dispatch(&globals, args),
         Command::Shim { command } => match command {
             ShimCommand::Install => shim::install(),
@@ -310,5 +391,38 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
             Err(err.into_err())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_profile_is_refused_on_volume_copy_with_the_two_servers_named() {
+        let cli = Cli::try_parse_from([
+            "ulak",
+            "--server-profile",
+            "gpu",
+            "volume",
+            "copy",
+            "shop_db",
+            "--from",
+            "old",
+            "--to",
+            "new",
+        ])
+        .unwrap();
+        let err = profile_flag(&cli).unwrap_err();
+        let text = ui::flatten(&err);
+        assert!(
+            text.contains("--server-profile does not apply to `ulak volume`"),
+            "{text}"
+        );
+        assert!(
+            text.contains("ulak volume copy <volume> --from <ssh-host> --to <ssh-host>"),
+            "{text}"
+        );
+        assert!(text.contains("run it without --server-profile"), "{text}");
     }
 }

@@ -17,7 +17,9 @@
 //! there, and must — but a diagnostic that dies on the thing it exists to
 //! diagnose is the dead end `ui.rs` forbids. So a broken layer is shown
 //! with its error, the readable layers still report, and the exit code
-//! carries the failure.
+//! carries the failure. A selected server profile no layer defines is
+//! the same case: reported under PROFILES with the refusal every other
+//! command gives, and the exit code fails.
 //!
 //! It never prints a secret. The output is written to be pasted into a
 //! bug report and read by an agent that logs it, so a variable marked
@@ -121,6 +123,11 @@ struct Report {
     /// JSON when there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     declared: Vec<DeclaredRow>,
+    /// The server profiles the layers define, and the one this command
+    /// selected. Absent from the JSON when there are neither, so the
+    /// pinned shape holds for a config that uses none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profiles: Option<ProfilesRow>,
     settings: Vec<SettingRow>,
     environment: Vec<EnvRow>,
     #[serde(skip)]
@@ -148,6 +155,32 @@ struct SettingRow {
     from: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     variable: Option<&'static str>,
+    /// The selected profile that won this key; `from` is then the file
+    /// that wrote it under `[profiles.<name>]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ProfilesRow {
+    /// Every `[profiles.<name>]` the layers define, sorted.
+    defined: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active: Option<ActiveRow>,
+}
+
+#[derive(Serialize)]
+struct ActiveRow {
+    name: String,
+    /// `--server-profile`, or `env` with the variable beside it.
+    from: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    variable: Option<&'static str>,
+    /// `false` when no layer defines it: every other command refuses then,
+    /// and this report fails with the same words.
+    found: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -214,21 +247,52 @@ impl Report {
         let settings = settings_of(&resolved.config)
             .into_iter()
             .map(|(key, value)| {
-                let (from, variable) = match resolved.won.of(key) {
-                    Source::Default => ("default".to_string(), None),
-                    Source::File(p) => (p.display().to_string(), None),
-                    Source::Env(var) => ("env".to_string(), Some(var)),
+                let (from, variable, profile) = match resolved.won.of(key) {
+                    Source::Default => ("default".to_string(), None, None),
+                    Source::File(p) => (p.display().to_string(), None, None),
+                    Source::Env(var) => ("env".to_string(), Some(var), None),
                     // Typed for this command: the flag itself is the layer.
-                    Source::Flag(flag) => (flag.to_string(), None),
+                    Source::Flag(flag) => (flag.to_string(), None, None),
+                    Source::Profile { name, file } => {
+                        (file.display().to_string(), None, Some(name))
+                    }
                 };
                 SettingRow {
                     key,
                     value,
                     from,
                     variable,
+                    profile,
                 }
             })
             .collect();
+
+        let defined: Vec<String> = resolved.config.profiles.keys().cloned().collect();
+        let active = resolved.profile.as_ref().map(|selected| {
+            let (from, variable) = match &selected.from {
+                Source::Env(var) => ("env".to_string(), Some(*var)),
+                // A selection is only ever typed or exported.
+                _ => (config::PROFILE_FLAG_NAME.to_string(), None),
+            };
+            ActiveRow {
+                name: selected.name.clone(),
+                from,
+                variable,
+                found: selected.found,
+                error: (!selected.found).then(|| {
+                    ui::flatten(&config::missing_profile(
+                        &selected.name,
+                        &selected.from,
+                        &resolved.config.profiles,
+                    ))
+                }),
+            }
+        });
+        if active.as_ref().is_some_and(|a| !a.found) {
+            broken = true;
+        }
+        let profiles =
+            (!defined.is_empty() || active.is_some()).then_some(ProfilesRow { defined, active });
 
         Report {
             project,
@@ -239,6 +303,7 @@ impl Report {
                 .map(|p| p.display().to_string())
                 .collect(),
             declared: Vec::new(),
+            profiles,
             settings,
             environment: environment_of(env),
             broken,
@@ -291,11 +356,43 @@ impl Report {
             ));
         }
 
+        // Before the settings, because the active one explains rows below.
+        if let Some(profiles) = &self.profiles {
+            out.push(Line::Out(format!("\n{}PROFILES{}", s.bold, s.off)));
+            if let Some(active) = &profiles.active {
+                let from = match active.variable {
+                    Some(var) => format!("env ({var})"),
+                    None => active.from.clone(),
+                };
+                let state = if active.found {
+                    "active"
+                } else {
+                    "not defined"
+                };
+                out.push(Line::Out(format!(
+                    "  {:<22} {:<28} ← {from}",
+                    active.name, state
+                )));
+                if let Some(why) = &active.error {
+                    for line in why.lines() {
+                        out.push(Line::Dim(format!("    {line}")));
+                    }
+                }
+            }
+            for name in &profiles.defined {
+                if profiles.active.as_ref().is_some_and(|a| &a.name == name) {
+                    continue;
+                }
+                out.push(Line::Out(format!("  {name:<22} {:<28}", "defined")));
+            }
+        }
+
         out.push(Line::Out(format!("\n{}SETTINGS{}", s.bold, s.off)));
         for row in &self.settings {
-            let from = match row.variable {
-                Some(var) => format!("env ({var})"),
-                None => row.from.clone(),
+            let from = match (row.variable, &row.profile) {
+                (Some(var), _) => format!("env ({var})"),
+                (None, Some(name)) => format!("profile {name} ({})", row.from),
+                (None, None) => row.from.clone(),
             };
             out.push(Line::Out(format!(
                 "  {:<22} {:<28} ← {from}",
@@ -377,6 +474,8 @@ fn settings_of(c: &Config) -> Vec<(&'static str, String)> {
         ("sync.no_history", c.sync.no_history.to_string()),
         ("forward.auto", c.forward.auto.to_string()),
         ("forward.remap", remap(&c.forward.remap)),
+        ("forward.extra", ports(&c.forward.extra)),
+        ("forward.reverse", ports(&c.forward.reverse)),
         ("service.auto", c.service.auto.to_string()),
     ]
 }
@@ -391,6 +490,15 @@ fn remap(map: &BTreeMap<u16, u16>) -> String {
         .map(|(server, local)| format!("{server}:{local}"))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// A `[forward] extra` or `reverse` list in its own `BIND:TARGET`
+/// spelling, the order `config.rs` sorted it into.
+fn ports<T: std::fmt::Display>(v: &[T]) -> String {
+    if v.is_empty() {
+        return "(none)".to_string();
+    }
+    v.iter().map(T::to_string).collect::<Vec<_>>().join(", ")
 }
 
 fn list(v: &[String]) -> String {
@@ -749,6 +857,113 @@ mod tests {
         assert_eq!(row("sync.protect").from, "default");
     }
 
+    /// The configured profiles and the active one are reported in both
+    /// forms, and a key a profile won names the profile and the file that
+    /// wrote it. With no profile anywhere the section is absent, so the
+    /// pinned JSON shape holds.
+    #[test]
+    fn the_profiles_and_the_active_one_are_reported_in_both_forms() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        write(
+            &home.join("ulak.toml"),
+            "host = \"from-file\"\n[profiles.gpu]\nhost = \"me@gpu-box\"\n[profiles.gpu.sync]\nno_history = \"hold\"\n[profiles.cpu]\nhost = \"cpu\"\n",
+        );
+        let resolved = config::resolve_layers_with(
+            home,
+            None,
+            &BTreeMap::new(),
+            config::Typed {
+                host: None,
+                profile: Some("gpu"),
+            },
+        )
+        .unwrap();
+        let report = Report::build(None, &resolved, &BTreeMap::new());
+        assert!(!report.broken);
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            json["profiles"],
+            serde_json::json!({
+                "defined": ["cpu", "gpu"],
+                "active": {"name": "gpu", "from": "--server-profile", "found": true},
+            })
+        );
+        let host = json["settings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["key"] == "host")
+            .unwrap()
+            .clone();
+        assert_eq!(host["value"], "me@gpu-box");
+        assert_eq!(host["profile"], "gpu");
+        assert_eq!(host["from"], home.join("ulak.toml").display().to_string());
+
+        let lines = rendered(&report);
+        assert!(lines.iter().any(|l| l == "\nPROFILES"), "{lines:?}");
+        assert!(row_for(&lines, "gpu").contains("active"), "{lines:?}");
+        assert!(row_for(&lines, "gpu").ends_with("← --server-profile"));
+        assert!(row_for(&lines, "cpu").contains("defined"), "{lines:?}");
+        assert!(
+            row_for(&lines, "sync.no_history").contains("← profile gpu ("),
+            "{}",
+            row_for(&lines, "sync.no_history")
+        );
+
+        // Selected through the environment, the variable is named.
+        let vars = env(&[("ULAK_PROFILE", "cpu")]);
+        let resolved = config::resolve_layers_in(home, None, &vars).unwrap();
+        let json = serde_json::to_value(Report::build(None, &resolved, &vars)).unwrap();
+        assert_eq!(json["profiles"]["active"]["from"], "env");
+        assert_eq!(json["profiles"]["active"]["variable"], "ULAK_PROFILE");
+
+        // None defined and none selected: no section at all.
+        let bare = tempfile::tempdir().unwrap();
+        write(&bare.path().join("ulak.toml"), "host = \"h\"\n");
+        let report = Report::build(None, &resolved_in(bare.path(), &[]), &BTreeMap::new());
+        let json = serde_json::to_value(&report).unwrap();
+        assert!(json.get("profiles").is_none(), "{json}");
+        assert!(json["settings"][0].get("profile").is_none());
+        assert!(!rendered(&report).iter().any(|l| l.contains("PROFILES")));
+    }
+
+    /// A profile no layer defines is reported, not fatal, like a broken
+    /// layer: the report still renders, names the profiles that exist, and
+    /// the exit code fails with the refusal every other command gives.
+    #[test]
+    fn an_unknown_profile_is_reported_and_fails_the_report() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        write(
+            &home.join("ulak.toml"),
+            "host = \"h\"\n[profiles.gpu]\nhost = \"g\"\n",
+        );
+        let vars = env(&[("ULAK_PROFILE", "tpu")]);
+        let resolved = config::resolve_layers_in(home, None, &vars).unwrap();
+        let report = Report::build(None, &resolved, &vars);
+        assert!(report.broken);
+        assert_eq!(exit_code(report.broken), ExitCode::FAILURE);
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["profiles"]["active"]["found"], false);
+        let error = json["profiles"]["active"]["error"].as_str().unwrap();
+        assert!(
+            error.starts_with("ULAK_PROFILE=tpu names no server profile"),
+            "{error}"
+        );
+        assert!(error.contains("pick one that is defined: gpu"), "{error}");
+        let lines = rendered(&report);
+        assert!(row_for(&lines, "tpu").contains("not defined"), "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("pick one that is defined: gpu")),
+            "{lines:?}"
+        );
+        // The host row still reports the files' answer, unaffected.
+        assert!(row_for(&lines, "host").contains(" h "), "{lines:?}");
+    }
+
     /// `--host` is the top layer for `host`, over `ULAK_HOST` and every
     /// file, and the report names the flag as the layer that won it.
     #[test]
@@ -757,8 +972,16 @@ mod tests {
         let home = tmp.path();
         write(&home.join("ulak.toml"), "host = \"from-file\"\n");
         let vars = [("ULAK_HOST", "from-env")];
-        let resolved =
-            config::resolve_layers_with(home, None, &env(&vars), Some("typed-box")).unwrap();
+        let resolved = config::resolve_layers_with(
+            home,
+            None,
+            &env(&vars),
+            config::Typed {
+                host: Some("typed-box"),
+                profile: None,
+            },
+        )
+        .unwrap();
         let report = Report::build(None, &resolved, &env(&vars));
         let host = report.settings.iter().find(|s| s.key == "host").unwrap();
         assert_eq!(
@@ -972,6 +1195,26 @@ mod tests {
             .clone();
         assert_eq!(entry["value"], "3000:13000, 5432:15432");
         assert_eq!(entry["from"], local.display().to_string());
+    }
+
+    /// The extra and reverse rows read back in the `BIND:TARGET`
+    /// spelling the lists take, sorted, and `(none)` when empty.
+    #[test]
+    fn the_port_list_rows_read_back_as_typed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let resolved = resolved_in(tmp.path(), &[]);
+        let settings: BTreeMap<&str, String> = settings_of(&resolved.config).into_iter().collect();
+        assert_eq!(settings["forward.extra"].as_str(), "(none)");
+        assert_eq!(settings["forward.reverse"].as_str(), "(none)");
+
+        write(
+            &tmp.path().join("ulak.local.toml"),
+            "[forward]\nextra = [\"18080:8080\", 9000]\nreverse = [\"19003:9003\", 8000]\n",
+        );
+        let resolved = resolved_in(tmp.path(), &[]);
+        let settings: BTreeMap<&str, String> = settings_of(&resolved.config).into_iter().collect();
+        assert_eq!(settings["forward.extra"].as_str(), "9000, 18080:8080");
+        assert_eq!(settings["forward.reverse"].as_str(), "8000, 19003:9003");
     }
 
     /// ULAK_CONFIG relocates the global layer rather than adding one,
