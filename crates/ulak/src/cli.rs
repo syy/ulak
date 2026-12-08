@@ -34,11 +34,36 @@ pub struct Cli {
     #[arg(long, value_name = "DIR")]
     pub project_directory: Option<String>,
 
+    /// SSH destination for this command, over ULAK_HOST and every config file
+    ///
+    /// An alias, hostname or user@hostname. Written before the command,
+    /// like the Compose globals: `ulak --host dev-box docker ps`. Not a
+    /// Compose global, and never Docker's own `--host`.
+    #[arg(long, value_name = "HOST")]
+    pub host: Option<String>,
+
     #[command(subcommand)]
     pub command: Command,
 }
 
 impl Cli {
+    /// The `--host` this command was given: before the command, or after
+    /// one that takes it too. Both spellings mean one thing, so two
+    /// different values are refused rather than one silently winning.
+    pub fn host(&self) -> Result<Option<&str>, String> {
+        let after = match &self.command {
+            Command::Doctor { host, .. } => host.as_deref(),
+            Command::Init { host_flag, .. } => host_flag.as_deref(),
+            _ => None,
+        };
+        match (self.host.as_deref(), after) {
+            (Some(before), Some(after)) if before != after => {
+                Err(format!("--host is given twice, as {before} and as {after}"))
+            }
+            (before, after) => Ok(before.or(after)),
+        }
+    }
+
     /// `--raw` on the command that was typed.
     pub fn raw(&self) -> bool {
         matches!(
@@ -83,7 +108,11 @@ pub enum Command {
     /// Create an ulak.toml for this project (optional convenience)
     Init {
         /// SSH destination to write; omit to create a template
+        #[arg(value_name = "HOST")]
         host: Option<String>,
+        /// The same destination, spelled as the root flag
+        #[arg(long = "host", value_name = "HOST", conflicts_with = "host")]
+        host_flag: Option<String>,
     },
 
     /// Preflight checks: local tools, remote server, compose file references
@@ -94,6 +123,13 @@ pub enum Command {
         /// NAME@SERVER when two servers have a stack of that name.
         #[arg(value_name = "STACK")]
         stack: Option<String>,
+        /// Check this SSH destination, even outside any project
+        ///
+        /// In a project it is the root `--host`. Outside one, doctor checks
+        /// this machine and that server for everything Ulak needs: ssh,
+        /// the Docker daemon, Compose v2, rsync, python3 and disk space.
+        #[arg(long, value_name = "HOST")]
+        host: Option<String>,
         /// Spell suggested commands in full instead of by stack name
         ///
         /// Absolute Compose files, project name and project directory:
@@ -194,13 +230,12 @@ pub enum Command {
         json: bool,
     },
 
-    /// Open the dashboard (beta): containers, images, volumes, networks and logs
+    /// Open the dashboard: containers, images, volumes, networks and logs
     ///
     /// A full-screen view of the server's Docker, like Docker Desktop's
     /// window, with the project you are in at the top. Start, stop,
     /// restart, delete, follow logs, open a shell or a forwarded port —
     /// destructive actions always ask first. Press ? inside for every key.
-    /// In beta: keys and layout may still change between releases.
     Ui,
 
     /// Delete the remote workspace directory (refuses while a stack still uses it)
@@ -706,5 +741,85 @@ mod tests {
             assert_eq!(json, want, "{argv:?}");
         }
         assert!(Cli::try_parse_from(["ulak", "sync", "--json"]).is_err());
+    }
+
+    /// `--host` is ours before the command, never a Compose global, and
+    /// `doctor` and `init` take it after themselves too; one value typed
+    /// twice is fine, two different ones are refused.
+    #[test]
+    fn host_is_a_root_flag_and_doctor_and_init_take_it_too() {
+        let cli = parse(&["--host", "me@dev-box", "status"]);
+        assert_eq!(cli.host(), Ok(Some("me@dev-box")));
+        assert!(cli.globals().is_empty(), "--host is not a Compose global");
+
+        let cli = parse(&["-f", "a.yaml", "--host=box", "docker", "ps"]);
+        assert_eq!(cli.host(), Ok(Some("box")));
+        assert_eq!(cli.globals(), vec!["-f", "a.yaml"]);
+
+        assert_eq!(parse(&["doctor", "--host", "box"]).host(), Ok(Some("box")));
+        assert_eq!(
+            parse(&["doctor", "--json", "--host", "box"]).host(),
+            Ok(Some("box"))
+        );
+        assert_eq!(
+            parse(&["--host", "box", "doctor", "--host", "box"]).host(),
+            Ok(Some("box"))
+        );
+        assert!(
+            parse(&["--host", "one", "doctor", "--host", "two"])
+                .host()
+                .is_err()
+        );
+        assert_eq!(parse(&["doctor"]).host(), Ok(None));
+
+        // `init <host>` stays positional; `init --host` is the same line.
+        let Command::Init { host, host_flag } = parse(&["init", "me@box"]).command else {
+            panic!("expected init");
+        };
+        assert_eq!((host.as_deref(), host_flag), (Some("me@box"), None));
+        let cli = parse(&["init", "--host", "me@box"]);
+        assert_eq!(cli.host(), Ok(Some("me@box")));
+        let Command::Init { host, .. } = cli.command else {
+            panic!("expected init");
+        };
+        assert_eq!(host, None);
+        assert!(Cli::try_parse_from(["ulak", "init", "a", "--host", "b"]).is_err());
+
+        // After any other command it is that command's business, not ours.
+        assert!(Cli::try_parse_from(["ulak", "status", "--host", "box"]).is_err());
+        assert!(Cli::try_parse_from(["ulak", "--host"]).is_err());
+        Cli::command().debug_assert();
+    }
+
+    /// Docker has a `--host` of its own; after `ulak docker` it arrives at
+    /// the catalog verbatim, never as Ulak's.
+    #[test]
+    fn dockers_own_host_flag_reaches_the_catalog_untouched() {
+        let cli = parse(&["docker", "--host", "tcp://x", "ps"]);
+        assert_eq!(cli.host(), Ok(None));
+        let Command::Docker { args } = cli.command else {
+            panic!("expected docker");
+        };
+        assert_eq!(args, vec!["--host", "tcp://x", "ps"]);
+        assert_eq!(
+            docker_argv(&["docker", "run", "--host", "x", "img"]),
+            vec!["run", "--host", "x", "img"]
+        );
+        assert_eq!(
+            docker_argv(&["--host", "box", "docker", "compose", "-H", "x", "ps"]),
+            vec!["compose", "-H", "x", "ps"]
+        );
+    }
+
+    /// The dashboard is no longer labelled beta anywhere in its help.
+    #[test]
+    fn ui_help_carries_no_beta_label() {
+        let mut command = Cli::command();
+        let ui = command.find_subcommand_mut("ui").expect("ui subcommand");
+        let help = ui.render_long_help().to_string();
+        assert!(help.starts_with("Open the dashboard: containers"), "{help}");
+        assert!(!help.to_lowercase().contains("beta"), "{help}");
+        let root = Cli::command().render_long_help().to_string();
+        assert!(!root.to_lowercase().contains("beta"), "{root}");
     }
 }

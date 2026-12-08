@@ -76,11 +76,63 @@ fn main() -> ExitCode {
     }
 }
 
+/// Validate `--host`, or refuse it where it would reach nothing, and
+/// record it as the top config layer. Not for `init`: there it is only the
+/// host to write, exactly like `ulak init <host>`, and selects nothing.
+fn host_flag(cli: &Cli) -> Result<Option<String>> {
+    let host = cli.host().map_err(|twice| {
+        ui::fail!("{twice}")
+            .now("give it once, before the command: ulak --host <ssh-host> <command>")
+            .into_err()
+    })?;
+    let Some(host) = host else {
+        return Ok(None);
+    };
+    // The service belongs to the machine and its stacks keep the servers
+    // they were declared on; a shim's children are separate processes the
+    // flag never reaches. Accepting it there would be a no-op that reads
+    // like a choice.
+    let elsewhere = match &cli.command {
+        Command::Service { .. } => Some("service"),
+        Command::Shim { .. } => Some("shim"),
+        Command::Completions { .. } => Some("completions"),
+        _ => None,
+    };
+    if let Some(command) = elsewhere {
+        let mut err = ui::fail!("--host does not apply to `ulak {command}`");
+        if command == "shim" {
+            err = err.now(format!(
+                "aim a script's docker with the environment instead: env ULAK_HOST={} ulak shim run -- <command>",
+                ssh::sh_quote(host)
+            ));
+        }
+        return Err(err
+            .now(format!("run it without --host: ulak {command} …"))
+            .into_err());
+    }
+    if matches!(cli.command, Command::Init { .. }) {
+        return config::validate_host_flag(host).map(Some);
+    }
+    config::set_host_flag(host)?;
+    Ok(Some(host.to_string()))
+}
+
 fn run(cli: Cli) -> Result<ExitCode> {
     // Compose globals typed before the command feed EVERY command,
     // including ulak's own — otherwise a repo whose files are named
     // compose.dev.yaml has no way in at all.
     let globals = cli.globals();
+    // Before anything reads a config layer — `ensure_global` and the agent
+    // below included — so every layer read in this process sees it, and a
+    // refused value costs no round trip.
+    let typed_host = match host_flag(&cli) {
+        Ok(host) => host,
+        // doctor --json owes its document even for this refusal.
+        Err(e) if matches!(cli.command, Command::Doctor { json: true, .. }) => {
+            return doctor::refused(e);
+        }
+        Err(e) => return Err(e),
+    };
     // ulak is on this machine, so the service is on this machine —
     // not hung off `init` (which an upgrading user never runs again) and
     // not hung off `up -d` (whose job is a stack, not a login item).
@@ -100,8 +152,19 @@ fn run(cli: Cli) -> Result<ExitCode> {
         management::spell_raw();
     }
     match cli.command {
-        Command::Init { host } => {
-            init::run(host, &globals)?;
+        Command::Init { host, .. } => {
+            // `ulak init me@box` and `ulak [init] --host me@box` write the
+            // same line, and neither selects a server for anything else.
+            if let (Some(written), Some(typed)) = (host.as_deref(), typed_host.as_deref())
+                && written.trim() != typed
+            {
+                return Err(
+                    ui::fail!("init is given two hosts: {written} and --host {typed}")
+                        .now(format!("give one: ulak init {}", ssh::sh_quote(typed)))
+                        .into_err(),
+                );
+            }
+            init::run(host.or(typed_host), &globals)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Sync {

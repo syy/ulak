@@ -165,12 +165,16 @@ fn locate(globals: &[String]) -> Result<Start> {
         }
         Context::Several(several) => {
             let listed = several.listed();
-            let dest = listed
-                .iter()
-                .find(|stack| stack.desired.live)
-                .or(listed.first())
-                .map(|stack| stack.desired.destination.clone())
-                .unwrap_or_default();
+            // `--host` names the server outright; otherwise a live stack's.
+            let dest = match crate::config::host_flag() {
+                Some(typed) => typed.to_string(),
+                None => listed
+                    .iter()
+                    .find(|stack| stack.desired.live)
+                    .or(listed.first())
+                    .map(|stack| stack.desired.destination.clone())
+                    .unwrap_or_default(),
+            };
             ui::info(&format!("connecting to {dest}…"));
             Ok(Start {
                 ssh: Ssh::new(&dest)?,
@@ -190,9 +194,13 @@ fn locate(globals: &[String]) -> Result<Start> {
             })
         }
         Context::Outside => {
-            let configured = crate::config::machine_config()
-                .host
-                .and_then(|h| crate::config::validate_ssh_dest(&h).ok());
+            // `--host` first: the machine layer alone never sees the flag.
+            let configured = match crate::config::host_flag() {
+                Some(typed) => Some(typed.to_string()),
+                None => crate::config::machine_config()
+                    .host
+                    .and_then(|h| crate::config::validate_ssh_dest(&h).ok()),
+            };
             if let Some(host) = &configured
                 && !known.contains(host)
             {

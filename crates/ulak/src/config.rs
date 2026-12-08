@@ -4,7 +4,21 @@
 //!   2. project   <root>/ulak.toml           — project settings
 //!   3. local     <root>/ulak.local.toml     — optional local overrides
 //!
-//! Later layers override earlier ones, field by field. Lists replace
+//! Later layers override earlier ones, field by field. Above the files sit
+//! the `ULAK_*` variables (`ENV_VARS`), and above those, for `host` alone,
+//! the root `--host` flag (`host_flag`):
+//!
+//!   --host  >  ULAK_HOST  >  ulak.local.toml  >  ulak.toml  >  global
+//!
+//! The flag is typed for one command, so it outranks every standing answer,
+//! the way Docker's own flags outrank its environment. It is validated by the
+//! same rule as every other host (`ssh_dest_rule`), refused in its own words,
+//! and reported by `ulak config` as won by `--host`. It is still a layer of
+//! the cascade, not a route: a declared stack's pin outranks it as it
+//! outranks a `host` edit, and `management::adopt` refuses the pair when they
+//! disagree rather than silently addressing the other server.
+//!
+//! Lists replace
 //! (they do not append) — "sonraki katman ezer". The `[forward] remap`
 //! table follows the same rule: a layer that sets it replaces the whole
 //! map, so a checkout's `ulak.local.toml` can clear a project's remap with
@@ -55,6 +69,7 @@ use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -1200,7 +1215,59 @@ fn load_layers(config_home: &Path, global: Option<&Path>) -> Result<Config> {
 }
 
 pub(crate) fn resolve_layers(config_home: &Path, global: Option<&Path>) -> Result<Resolved> {
-    resolve_layers_in(config_home, global, &std::env::vars().collect())
+    resolve_layers_with(
+        config_home,
+        global,
+        &std::env::vars().collect(),
+        host_flag(),
+    )
+}
+
+/// The root `--host`, once `main` has validated and recorded it.
+static HOST_FLAG: OnceLock<String> = OnceLock::new();
+
+/// The spelling the flag is refused and reported under.
+pub(crate) const HOST_FLAG_NAME: &str = "--host";
+
+/// Record the `--host` this process was given, the top layer for `host`.
+/// Set once, by `main`, before anything reads a layer; tests pass the
+/// value to `resolve_layers_with` instead, so no test leaks it into
+/// another.
+pub fn set_host_flag(raw: &str) -> Result<()> {
+    let host = validate_host_flag(raw)?;
+    // `main` calls this once per process; a second value cannot exist.
+    let _ = HOST_FLAG.set(host);
+    Ok(())
+}
+
+/// The `--host` this command was given, already validated.
+pub fn host_flag() -> Option<&'static str> {
+    HOST_FLAG.get().map(String::as_str)
+}
+
+/// `--host` by the rule every configured host obeys (`ssh_dest_rule`), in
+/// words that name the flag and the value as typed: the generic refusal
+/// blames a config line and offers to remove it, which a flag does not have.
+/// An empty value is refused, not read as unset: unlike `ULAK_HOST=${MAYBE}`,
+/// nobody types `--host ""` meaning "the layer below".
+pub(crate) fn validate_host_flag(raw: &str) -> Result<String> {
+    ssh_dest_rule(raw).map_err(|why| {
+        fail!("{HOST_FLAG_NAME} {} is not an SSH destination: {why}", shown_value(raw))
+            .now(format!(
+                "pass one SSH destination: an alias, hostname, or user@hostname, e.g. {HOST_FLAG_NAME} me@dev-box"
+            ))
+            .into_err()
+    })
+}
+
+/// A typed value as a refusal shows it: quoted when blank or when it
+/// carries whitespace, so the reader can see what was actually passed.
+fn shown_value(raw: &str) -> String {
+    if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        format!("{raw:?}")
+    } else {
+        format!("`{raw}`")
+    }
 }
 
 /// Where a setting's value came from.
@@ -1209,6 +1276,8 @@ pub(crate) enum Source {
     Default,
     File(PathBuf),
     Env(&'static str),
+    /// A root flag typed for this command: `--host`.
+    Flag(&'static str),
 }
 
 /// The winning layer per key, recorded by the merge itself.
@@ -1222,6 +1291,10 @@ impl Won {
 
     fn set_env(&mut self, key: &'static str, var: &'static str) {
         self.0.insert(key, Source::Env(var));
+    }
+
+    fn set_flag(&mut self, key: &'static str, flag: &'static str) {
+        self.0.insert(key, Source::Flag(flag));
     }
 
     pub(crate) fn of(&self, key: &str) -> Source {
@@ -1260,10 +1333,22 @@ pub(crate) struct Resolved {
 /// Resolve the cascade against an explicit environment so tests never
 /// touch the process-wide one, which they would race under `cargo test`.
 /// The production twin above is the only place that reads `std::env`.
+#[cfg(test)]
 pub(crate) fn resolve_layers_in(
     config_home: &Path,
     global: Option<&Path>,
     env: &BTreeMap<String, String>,
+) -> Result<Resolved> {
+    resolve_layers_with(config_home, global, env, None)
+}
+
+/// `resolve_layers_in` with the `--host` flag as an argument, already
+/// validated: the flag is applied last, over the environment.
+pub(crate) fn resolve_layers_with(
+    config_home: &Path,
+    global: Option<&Path>,
+    env: &BTreeMap<String, String>,
+    host_flag: Option<&str>,
 ) -> Result<Resolved> {
     let mut config = Config::default();
     let mut won = Won::default();
@@ -1319,6 +1404,10 @@ pub(crate) fn resolve_layers_in(
         });
     }
     apply_env(&mut config, env, &mut won)?;
+    if let Some(host) = host_flag {
+        config.host = Some(host.to_string());
+        won.set_flag("host", HOST_FLAG_NAME);
+    }
     Ok(Resolved {
         config,
         layers,
@@ -1666,12 +1755,41 @@ fn ssh_dest(config: &Config) -> Result<String> {
 /// Kept at the config boundary so `init` and loaded config accept exactly
 /// the same spellings.
 pub(crate) fn validate_ssh_dest(raw_host: &str) -> Result<String> {
-    let host = raw_host.trim();
-    if host.is_empty() {
-        return Err(fail!("the configured SSH host is empty")
+    ssh_dest_rule(raw_host).map_err(|why| match why {
+        DestRefusal::Empty => fail!("the configured SSH host is empty")
             .now("set it to an SSH alias, hostname, or user@hostname")
             .now("or remove that host line to inherit an earlier config layer")
-            .into_err());
+            .into_err(),
+        DestRefusal::Invalid => fail!("the configured SSH host is not a valid destination")
+            .now("use one SSH destination: an alias, hostname, or user@hostname")
+            .into_err(),
+    })
+}
+
+/// Why a host is no SSH destination; the words are each caller's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DestRefusal {
+    Empty,
+    Invalid,
+}
+
+impl std::fmt::Display for DestRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            DestRefusal::Empty => "it is empty",
+            DestRefusal::Invalid => {
+                "it would reach ssh or rsync as an option, or is not one destination"
+            }
+        })
+    }
+}
+
+/// The one rule a host must pass, wherever it was written: `validate_ssh_dest`
+/// for config layers and `init`, `validate_host_flag` for `--host`.
+fn ssh_dest_rule(raw_host: &str) -> std::result::Result<String, DestRefusal> {
+    let host = raw_host.trim();
+    if host.is_empty() {
+        return Err(DestRefusal::Empty);
     }
     let (user, target) = host
         .rsplit_once('@')
@@ -1682,9 +1800,7 @@ pub(crate) fn validate_ssh_dest(raw_host: &str) -> Result<String> {
         || user.is_some_and(|user| user.is_empty() || user.contains('@'))
         || host.chars().any(|c| c.is_control() || c.is_whitespace())
     {
-        return Err(fail!("the configured SSH host is not a valid destination")
-            .now("use one SSH destination: an alias, hostname, or user@hostname")
-            .into_err());
+        return Err(DestRefusal::Invalid);
     }
     Ok(host.to_string())
 }
@@ -2117,6 +2233,67 @@ mod tests {
 
         let with_env = load_layers_in(home, Some(&global), &env(&[("ULAK_HOST", "env")])).unwrap();
         assert_eq!(with_env.host.as_deref(), Some("env"));
+    }
+
+    /// `--host` is typed for one command, so it outranks every standing
+    /// answer: the environment and each file, whichever of them is set.
+    #[test]
+    fn the_host_flag_outranks_the_environment_and_every_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let global = tmp.path().join("global.toml");
+        write(&global, "host = \"global\"\n");
+        let resolve = |vars: &[(&str, &str)], flag: Option<&str>| {
+            resolve_layers_with(home, Some(&global), &env(vars), flag).unwrap()
+        };
+
+        let only_global = resolve(&[], Some("typed"));
+        assert_eq!(only_global.config.host.as_deref(), Some("typed"));
+        write(&home.join(PROJECT_CONFIG), "host = \"project\"\n");
+        write(&home.join(LOCAL_CONFIG), "host = \"local\"\n");
+        let everything = resolve(&[("ULAK_HOST", "env")], Some("typed"));
+        assert_eq!(everything.config.host.as_deref(), Some("typed"));
+        assert_eq!(everything.won.of("host"), Source::Flag("--host"));
+
+        let without = resolve(&[("ULAK_HOST", "env")], None);
+        assert_eq!(without.config.host.as_deref(), Some("env"));
+        assert_eq!(without.won.of("host"), Source::Env("ULAK_HOST"));
+    }
+
+    /// The flag obeys the rule every configured host does, and its refusal
+    /// names the flag and the value as typed rather than a config line.
+    #[test]
+    fn the_host_flag_accepts_a_destination_and_refuses_an_option() {
+        for good in ["dev-box", "me@dev-box", "deploy@10.0.0.1", " padded "] {
+            assert_eq!(
+                validate_host_flag(good).unwrap(),
+                good.trim(),
+                "{good:?} must be accepted"
+            );
+        }
+        for bad in [
+            "-oProxyCommand=anything",
+            "user@-oProxyCommand=anything",
+            "server -o anything",
+            "server\nother",
+            "user@",
+            "@server",
+            "one@two@server",
+            "",
+            "   ",
+        ] {
+            let err = ui::flatten(&validate_host_flag(bad).unwrap_err());
+            assert!(
+                err.starts_with("--host ") && err.contains("is not an SSH destination"),
+                "{bad:?}: {err}"
+            );
+            assert!(!err.contains("configured"), "{bad:?}: {err}");
+            assert!(err.contains("now: pass one SSH destination"), "{err}");
+        }
+        assert!(
+            ui::flatten(&validate_host_flag("-oProxyCommand=x").unwrap_err())
+                .contains("`-oProxyCommand=x`")
+        );
     }
 
     /// CI writes `ULAK_HOST=${MAYBE_UNSET}` constantly. The predictable

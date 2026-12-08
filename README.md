@@ -88,7 +88,16 @@ and Python 3.7 or later. Compose projects also need Docker Compose v2.
 The SSH user must be able to run Docker without `sudo`.
 
 Run `ulak doctor` to check the requirements and get commands to fix missing
-tools. From a cloned repository, you can check a server before configuration:
+tools. To check a server before any project points at it, run doctor with
+`--host` outside a project:
+
+```bash
+ulak doctor --host my-server          # add --json for scripts
+```
+
+It checks SSH, the Docker daemon without `sudo`, Docker Compose v2, rsync,
+Python 3 and free disk space. Without Ulak installed, a cloned repository's
+script checks the same requirements, plus memory, firewall and exposed ports:
 
 ```bash
 ssh my-server 'bash -s' < scripts/check-server.sh
@@ -174,8 +183,7 @@ ulak ui
 
 ![ulak ui: containers grouped by Compose project with live CPU and memory](https://raw.githubusercontent.com/syy/ulak/main/docs/images/dashboard-containers.svg)
 
-The dashboard is in beta: keys and layout may still change. Destructive
-actions ask first, with No as the default. See the
+Destructive actions ask first, with No as the default. See the
 [dashboard guide](https://github.com/syy/ulak/blob/main/docs/dashboard.md)
 for every key and what it runs on the server.
 
@@ -184,11 +192,11 @@ for every key and what it runs on the server.
 | Command | Purpose |
 |---|---|
 | `ulak init [host]` | Create an optional project configuration. |
-| `ulak doctor [stack]` | Check local tools, the server, and Compose references. |
+| `ulak doctor [stack]` | Check local tools, the server, and Compose references; with `--host` outside a project, check that server alone. |
 | `ulak docker <command>` | Run a supported Docker command on the server. |
 | `ulak sync [stack]` | Synchronize the current project once. |
 | `ulak status [stack]` | Show the workspace, stack, service, and forwarded ports. |
-| `ulak ui` | Open the dashboard (beta): containers, logs, images, volumes and networks. |
+| `ulak ui` | Open the dashboard: containers, logs, images, volumes and networks. |
 | `ulak config` | Show the effective settings and the layer that supplied each one. |
 | `ulak shim ...` | Let project scripts use the remote Docker daemon. |
 | `ulak clean [stack]` | Remove the selected remote workspace when no stack uses it. |
@@ -197,6 +205,12 @@ for every key and what it runs on the server.
 | `ulak completions <shell>` | Generate Bash, Zsh, or Fish completions. |
 
 `[stack]` is a Compose project name; see [several stacks in one checkout](https://github.com/syy/ulak/blob/main/docs/stacks.md).
+
+`--host <ssh-host>` before any command picks the server for that one command,
+over `ULAK_HOST` and every config file: `ulak --host staging docker ps`.
+`doctor` and `init` also take it after the command. A stack already declared
+on another server keeps its server, and the command is refused rather than
+sent to either one.
 
 For scripts and agents, `ulak status --json`, `ulak doctor --json` and
 `ulak service status --json` print one JSON object on stdout with sorted keys
@@ -219,8 +233,11 @@ Settings apply in this order; later layers override earlier ones:
 1. Global: `~/.config/ulak/config.toml`
 2. Project: `ulak.toml`
 3. Checkout: `ulak.local.toml`
-4. Environment variables
-5. CLI flags
+4. Environment variables (`ULAK_HOST` for `host`)
+5. CLI flags (`--host` for `host`)
+
+So `host` comes from `--host`, else `ULAK_HOST`, else `ulak.local.toml`,
+else `ulak.toml`, else the global config; `ulak config` names the winner.
 
 Project and checkout files sit next to the Compose file. Lists and the
 `[forward] remap` table replace earlier ones rather than merging. Run

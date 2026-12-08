@@ -6,8 +6,7 @@ CPU and memory, images, volumes, networks, and the stacks this machine keeps
 running. It needs an interactive terminal; for something a script can read,
 use `ulak status`.
 
-The dashboard is in beta: its keys and layout may still change between
-releases. Every action goes through the same command table and rules as
+Every action goes through the same command table and rules as
 `ulak docker`, and destructive ones ask first. Tell us what is missing or
 wrong at [github.com/syy/ulak/issues](https://github.com/syy/ulak/issues).
 
@@ -19,8 +18,8 @@ The same choice `ulak status` makes. Inside a Compose project, it is the
 project's server, and that project is pinned to the top of the Containers tab
 even when nothing runs yet. With several stacks declared there, it is the
 server of a running one, and none is pinned. Inside an Ulak workspace without
-a project, it is the workspace's server. Anywhere else, it is the global `host`, or else a
-server this machine has declared stacks on. `@` switches to any server this
+a project, it is the workspace's server. Anywhere else, it is the server named by `ulak --host <ssh-host> ui`, else
+the global `host`, or else a server this machine has declared stacks on. `@` switches to any server this
 machine knows about.
 
 The first connection is made before the screen is taken, so a passphrase or

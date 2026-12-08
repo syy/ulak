@@ -218,6 +218,8 @@ impl Report {
                     Source::Default => ("default".to_string(), None),
                     Source::File(p) => (p.display().to_string(), None),
                     Source::Env(var) => ("env".to_string(), Some(var)),
+                    // Typed for this command: the flag itself is the layer.
+                    Source::Flag(flag) => (flag.to_string(), None),
                 };
                 SettingRow {
                     key,
@@ -745,6 +747,30 @@ mod tests {
         assert!(row("host").from.ends_with("ulak.toml"));
         assert_eq!(row("forward.auto").variable, Some("ULAK_FORWARD_AUTO"));
         assert_eq!(row("sync.protect").from, "default");
+    }
+
+    /// `--host` is the top layer for `host`, over `ULAK_HOST` and every
+    /// file, and the report names the flag as the layer that won it.
+    #[test]
+    fn a_host_typed_as_a_flag_is_reported_as_won_by_the_flag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        write(&home.join("ulak.toml"), "host = \"from-file\"\n");
+        let vars = [("ULAK_HOST", "from-env")];
+        let resolved =
+            config::resolve_layers_with(home, None, &env(&vars), Some("typed-box")).unwrap();
+        let report = Report::build(None, &resolved, &env(&vars));
+        let host = report.settings.iter().find(|s| s.key == "host").unwrap();
+        assert_eq!(
+            (host.value.as_str(), host.from.as_str(), host.variable),
+            ("typed-box", "--host", None)
+        );
+        let lines = rendered(&report);
+        assert!(
+            row_for(&lines, "host").ends_with("← --host"),
+            "{}",
+            row_for(&lines, "host")
+        );
     }
 
     /// A list variable is newline-separated by design, so its value

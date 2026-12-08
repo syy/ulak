@@ -64,6 +64,13 @@
 //! longer answers the same server (`aim_for`): the globals alone bind a
 //! paste to the config, which for a drifted checkout is a different stack
 //! than the line describes.
+//!
+//! A root `--host` (`config::host_flag`) is the cascade's top layer, so a
+//! declaration outranks it too. Rather than quietly addressing the pin over
+//! what was typed, or moving a declared stack to the typed server, `adopt`
+//! refuses the pair when they differ (`typed_host_disagrees`). When it
+//! stands, `aim_for` and the spawn twin put `--host <HOST>` right after
+//! `ulak`, never beside the `ULAK_HOST` aim, which the flag would outrank.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -407,11 +414,58 @@ pub(crate) fn aimed_at(destination: &str, command: &str) -> String {
 /// pin. `Unconfigured` counts: the config names nothing, so an unaimed
 /// paste would refuse with "no server is configured" and offer to edit a
 /// file — one more dead end for the checkout this exists for.
+///
+/// Otherwise a `--host` typed for this command travels with the line: the
+/// server it names is part of what this command addressed, and no file the
+/// paste would read records it.
 fn aim_for(project: &Project, line: String) -> String {
-    match project.destination() {
-        Ok(destination) if destination.drift.is_some() => aimed_at(&destination.dest, &line),
+    aim_in(project, line, config::host_flag())
+}
+
+/// `aim_for` with the typed `--host` as an argument, so tests never set the
+/// process-wide one. Never both: `--host` outranks `ULAK_HOST`, so a flag
+/// beside the aim would undo it.
+fn aim_in(project: &Project, line: String, typed_host: Option<&str>) -> String {
+    match (project.destination(), typed_host) {
+        (Ok(destination), _) if destination.drift.is_some() => aimed_at(&destination.dest, &line),
+        (_, Some(host)) => match line.strip_prefix("ulak ") {
+            Some(rest) => format!("ulak --host {} {rest}", sh_quote(host)),
+            None => line,
+        },
         _ => line,
     }
+}
+
+/// A typed `--host` that names another server than the declaration chosen
+/// for this command. A declaration outranks the config cascade, and the
+/// flag is its top layer; addressing the pin anyway would quietly ignore
+/// what was typed, and addressing the flag would move a declared stack.
+fn typed_host_disagrees(project: &Project, typed_host: Option<&str>) -> Option<anyhow::Error> {
+    let typed = typed_host?;
+    let pin = project.stack_pin.as_ref()?;
+    if pin.destination == typed {
+        return None;
+    }
+    let pinned = &pin.destination;
+    Some(
+        fail!(
+            "{} is declared on {pinned}, and --host names {typed}",
+            pin.identity
+        )
+        .now(format!(
+            "to address the declared stack, drop --host or give --host {}",
+            sh_quote(pinned)
+        ))
+        .now(format!(
+            "to check {typed} on its own, run from outside the project: ulak doctor --host {}",
+            sh_quote(typed)
+        ))
+        .now(format!(
+            "if {pinned} is gone for good: {}",
+            forget_command(pinned)
+        ))
+        .into_err(),
+    )
 }
 
 /// What this directory's bare root commands would address, for a report
@@ -599,6 +653,9 @@ fn scope_of(cwd: &Path, boundary: Option<&Path>, declared_from: &Path) -> Option
 /// Every way of choosing one ends here, so the drift warning speaks once.
 fn adopt(desired: &Desired, rebuilt: Rebuilt) -> Result<Project> {
     let project = desired.project_from_rebuilt(rebuilt)?;
+    if let Some(refused) = typed_host_disagrees(&project, config::host_flag()) {
+        return Err(refused);
+    }
     warn_on_destination_drift(&project);
     activate(&project);
     Ok(project)
@@ -1319,12 +1376,23 @@ fn spawn_for(prefix: &[&str], project: &Project, tail: &[&str]) -> Spawn {
     }
     words.extend(exact.globals_argv());
     words.extend(tail.iter().map(|word| (*word).to_string()));
+    spawn_aimed(project, words, config::host_flag())
+}
+
+/// The spawnable twin of `aim_in`: the same choice, as an environment
+/// variable or as `--host` words after `ulak`.
+fn spawn_aimed(project: &Project, mut words: Vec<String>, typed_host: Option<&str>) -> Spawn {
     let env = match project.destination() {
         Ok(destination) if destination.drift.is_some() => {
             config::env_var_for("host").map(|var| (var, destination.dest))
         }
         _ => None,
     };
+    if env.is_none()
+        && let Some(host) = typed_host
+    {
+        words.splice(1..1, ["--host".to_string(), host.to_string()]);
+    }
     Spawn { env, words }
 }
 
@@ -1503,6 +1571,85 @@ mod tests {
                 "pinned to {pin}"
             );
         }
+    }
+
+    /// A `--host` typed for this command rides along on every line rendered
+    /// from it, right after `ulak`, so a paste reaches the server that was
+    /// checked; beside a drift aim it never appears, because the flag would
+    /// outrank the `ULAK_HOST` that aims the line.
+    #[test]
+    fn a_typed_host_travels_with_rendered_lines_but_never_beside_an_aim() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        std::fs::write(dir.join("ulak.toml"), "host = \"file-server\"\n").unwrap();
+        std::fs::write(dir.join("compose.yaml"), "services: {}\n").unwrap();
+        let inv = Invocation::capture_in(&dir, &[], std::collections::BTreeMap::new()).unwrap();
+        let mut project = Project::locate_from(inv).unwrap();
+
+        assert_eq!(
+            aim_in(&project, "ulak -p api doctor".into(), Some("me@typed box")),
+            "ulak --host 'me@typed box' -p api doctor"
+        );
+        assert_eq!(
+            aim_in(&project, "ulak docker compose up -d".into(), Some("typed")),
+            "ulak --host typed docker compose up -d"
+        );
+        assert_eq!(
+            aim_in(&project, "ulak -p api doctor".into(), None),
+            "ulak -p api doctor"
+        );
+        let spawned = spawn_aimed(&project, vec!["ulak".into(), "sync".into()], Some("typed"));
+        assert_eq!(
+            (spawned.env, spawned.words),
+            (
+                None,
+                vec![
+                    "ulak".into(),
+                    "--host".into(),
+                    "typed".into(),
+                    "sync".into()
+                ]
+            )
+        );
+
+        project.pin_existing_stack("dead-server", "api");
+        assert_eq!(
+            aim_in(&project, "ulak clean".into(), Some("typed")),
+            "env ULAK_HOST=dead-server ulak clean"
+        );
+        let spawned = spawn_aimed(&project, vec!["ulak".into(), "sync".into()], Some("typed"));
+        assert_eq!(spawned.words, vec!["ulak".to_string(), "sync".to_string()]);
+        assert!(spawned.env.is_some());
+    }
+
+    /// A declaration outranks the cascade, `--host` included; when the two
+    /// name different servers the command is refused with both, never sent
+    /// quietly to either.
+    #[test]
+    fn a_typed_host_that_disagrees_with_a_declaration_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        std::fs::write(dir.join("compose.yaml"), "services: {}\n").unwrap();
+        let inv = Invocation::capture_in(&dir, &[], std::collections::BTreeMap::new()).unwrap();
+        let mut project = Project::locate_from(inv).unwrap();
+
+        assert!(
+            typed_host_disagrees(&project, Some("typed")).is_none(),
+            "no pin"
+        );
+        project.pin_existing_stack("declared", "shop");
+        assert!(typed_host_disagrees(&project, None).is_none(), "no flag");
+        assert!(typed_host_disagrees(&project, Some("declared")).is_none());
+        let refused = ui::flatten(&typed_host_disagrees(&project, Some("typed")).unwrap());
+        assert!(
+            refused.starts_with("shop is declared on declared, and --host names typed — now: "),
+            "{refused}"
+        );
+        assert!(refused.contains("ulak doctor --host typed"), "{refused}");
+        assert!(
+            refused.ends_with("ulak clean --forget-destination declared"),
+            "{refused}"
+        );
     }
 
     /// The offline escape must find a declaration whose Compose file is

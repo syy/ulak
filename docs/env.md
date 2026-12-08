@@ -14,7 +14,7 @@ defaults
   → project:   ulak.toml
   → local:     ulak.local.toml
   → ULAK_* variables
-  → CLI flags
+  → CLI flags                  (--host for host)
 ```
 
 Later wins, field by field. **Lists replace, they do not merge** — on

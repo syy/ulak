@@ -22,6 +22,17 @@
 //! and what the printed report says only as a stderr warning becomes a
 //! `warn` check. `ok` is the problem list being empty — the exit code's
 //! own test — and a refusal still ends in a document.
+//!
+//! `--host <HOST>` outside any project or workspace is the built-in server
+//! pre-check (`run_server`, kind `server`): this machine's rsync, then the
+//! same one-round server facts and the same tool and resource rows a Compose
+//! check gates on (`server_tools`) — ssh, the Docker daemon without sudo,
+//! Compose v2, rsync >= 3.2, python3 and free disk — so a server is judged
+//! before any project points at it. `scripts/check-server.sh` remains for a
+//! server with no Ulak client nearby; it also reports memory, swap, firewall
+//! and exposed ports, and measures disk under Docker's root rather than
+//! `$HOME`. Inside a project or workspace `--host` is only the top config
+//! layer, and the ordinary report runs against it.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -47,12 +58,20 @@ pub fn run(globals: &[String], stack: Option<&str>, json: bool) -> Result<ExitCo
     // A refusal still ends in the one document a script is waiting for:
     // its stdout must never be empty. The error keeps its own voice on
     // stderr too.
-    ran.or_else(|e| {
-        ui::render_error(&e);
-        r.failure("error", &e);
-        r.problems.push(ui::flatten(&e));
-        r.emit(None)
-    })
+    ran.or_else(|e| refusal(&mut r, e))
+}
+
+/// `doctor --json` refused before it began — a `--host` that is no SSH
+/// destination — still ends in its document.
+pub fn refused(e: anyhow::Error) -> Result<ExitCode> {
+    refusal(&mut Report::new(true), e)
+}
+
+fn refusal(r: &mut Report, e: anyhow::Error) -> Result<ExitCode> {
+    ui::render_error(&e);
+    r.failure("error", &e);
+    r.problems.push(ui::flatten(&e));
+    r.emit(None)
 }
 
 fn route(globals: &[String], stack: Option<&str>, r: &mut Report) -> Result<ExitCode> {
@@ -63,11 +82,12 @@ fn route(globals: &[String], stack: Option<&str>, r: &mut Report) -> Result<Exit
             run_compose(several.choose("doctor", &[], Choose::Ask)?, r)
         }
         crate::management::Context::Workspace(workspace) => run_workspace(*workspace, r),
-        crate::management::Context::Outside => {
+        crate::management::Context::Outside => match crate::config::host_flag() {
+            Some(host) => run_server(host, r),
             // Keep the workspace-specific refusal and next step owned by
             // `Workspace::locate`; outside is not a Compose-free workspace.
-            run_workspace(Workspace::locate()?, r)
-        }
+            None => run_workspace(Workspace::locate()?, r),
+        },
     }
 }
 
@@ -87,22 +107,7 @@ fn run_compose(mut project: Project, r: &mut Report) -> Result<ExitCode> {
 
     // ─── LOCAL ──────────────────────────────────────────────────────
     r.section("local", format!("\n{}LOCAL{}", s.bold, s.off));
-    match sync::local_rsync() {
-        Ok(bin) => {
-            let ver = sync::rsync_version(&bin.to_string_lossy())
-                .map(|(a, b)| format!("{a}.{b}"))
-                .unwrap_or_else(|| "?".into());
-            r.ok("rsync", &format!("{ver}  ({})", bin.display()));
-        }
-        Err(e) => {
-            r.bad_fix(
-                "rsync",
-                "no rsync >= 3.2 on this machine",
-                fix_of(&ui::flatten(&e)),
-            );
-            r.problems.push(ui::flatten(&e));
-        }
-    }
+    local_rsync_row(r);
     // No "is there a compose file in the root" check any more: the
     // invocation could not have been captured without one, and WHICH
     // files were captured is the interesting fact.
@@ -209,102 +214,14 @@ fn run_compose(mut project: Project, r: &mut Report) -> Result<ExitCode> {
     let facts = match fetch_facts(&ssh) {
         Ok(facts) => facts,
         Err(e) => {
-            r.bad_fix(
-                "ssh",
-                &format!("{dest} did not answer"),
-                fix_of(&ui::flatten(&e)),
-            );
+            unreachable_row(r, &dest, &e);
             ui::render_error(&e);
-            r.problems
-                .push(format!("{dest} could not be reached (details above)"));
             return finish(&project, r);
         }
     };
     r.ok("ssh", &format!("connected as {}", facts.user));
     link_row(r, &ssh);
-
-    // Tool failures gate the model half; resource shortages do not.
-    let mut tools_ok = true;
-    let mut server_check = |ok: bool, label: &str, good: String, bad: &str, now: &str| -> bool {
-        if ok {
-            r.ok(label, &good);
-        } else {
-            r.bad_fix(label, bad, Some(now.to_string()));
-            r.problems.push(format!("{label}: {bad} — now: {now}"));
-        }
-        ok
-    };
-
-    tools_ok &= server_check(
-        facts.daemon_ok,
-        "docker",
-        format!("{} (daemon reachable without sudo)", facts.docker),
-        if facts.docker.is_empty() {
-            "not installed"
-        } else {
-            "installed, but the daemon is not reachable without sudo"
-        },
-        if facts.docker.is_empty() {
-            // Not `apt-get install docker-ce`: that package only exists
-            // once docker's own apt repo has been added (measured on
-            // Ubuntu 26.04 — the distro ships `docker.io` instead, and
-            // its compose is a different package again).
-            "install docker engine + compose v2: https://docs.docker.com/engine/install/"
-        } else {
-            "sudo usermod -aG docker $USER, then log out and back in — or start it: sudo systemctl enable --now docker"
-        },
-    );
-    tools_ok &= server_check(
-        facts.compose.contains("version"),
-        "compose v2",
-        facts.compose.clone(),
-        "missing (the old hyphenated docker-compose v1 does not count)",
-        "install the compose v2 plugin: https://docs.docker.com/compose/install/linux/",
-    );
-    let remote_rsync = sync::parse_rsync_version(&facts.rsync);
-    tools_ok &= server_check(
-        remote_rsync.is_some_and(|v| v >= (3, 2)),
-        "rsync",
-        remote_rsync
-            .map(|(a, b)| format!("{a}.{b}"))
-            .unwrap_or_default(),
-        "missing or older than 3.2",
-        "install it: apt-get install -y rsync (or your distro's equivalent)",
-    );
-    // A gate like the others, not only a row: the pre-flight push below
-    // surveys through baseline.py, so without python3 it would end the
-    // report at its `?` instead of reaching the summary.
-    tools_ok &= match python_check(&facts.python_path, &facts.python, &dest) {
-        Ok(detail) => server_check(true, "python3", detail, "", ""),
-        Err((bad, now)) => server_check(false, "python3", String::new(), &bad, &now),
-    };
-
-    let mut resources = format!("arch {}", facts.arch);
-    let mut disk_low = false;
-    if let Some(gb) = facts.disk_free_gb {
-        resources.push_str(&format!(" · disk {gb}G free"));
-        if gb < 10 {
-            disk_low = true;
-            r.problems.push(format!(
-                "only {gb}G free on the server — images will not fit — now: free space: ssh {dest} 'docker system df && docker system prune'"
-            ));
-        }
-    }
-    if let Some(gb) = facts.mem_gb {
-        resources.push_str(&format!(" · mem {gb:.1}G"));
-    }
-    if disk_low {
-        r.bad_fix(
-            "resources",
-            &resources,
-            Some(format!(
-                "free space: ssh {dest} 'docker system df && docker system prune'"
-            )),
-        );
-    } else {
-        r.ok("resources", &resources);
-    }
-    if !tools_ok {
+    if !server_tools(r, &facts, &dest) {
         r.section = "compose";
         r.finding(
             Verdict::Skip,
@@ -654,19 +571,191 @@ fn run_compose(mut project: Project, r: &mut Report) -> Result<ExitCode> {
     finish(&project, r)
 }
 
-/// General workspace/server preflight when Compose is not part of the
-/// project yet. Compose-specific model, mounts and external resources
-/// are deliberately skipped rather than treated as missing.
-fn run_workspace(workspace: Workspace, r: &mut Report) -> Result<ExitCode> {
+/// The server's tools and resources from one round of facts: the rows a
+/// Compose check, and the `--host` pre-check, judge a server by. `false`
+/// when a TOOL is missing — that gates the model half; a resource shortage
+/// is a problem but no gate.
+fn server_tools(r: &mut Report, facts: &Facts, dest: &str) -> bool {
+    let mut tools_ok = true;
+    let mut server_check = |ok: bool, label: &str, good: String, bad: &str, now: &str| -> bool {
+        if ok {
+            r.ok(label, &good);
+        } else {
+            r.bad_fix(label, bad, Some(now.to_string()));
+            r.problems.push(format!("{label}: {bad} — now: {now}"));
+        }
+        ok
+    };
+
+    tools_ok &= server_check(
+        facts.daemon_ok,
+        "docker",
+        format!("{} (daemon reachable without sudo)", facts.docker),
+        if facts.docker.is_empty() {
+            "not installed"
+        } else {
+            "installed, but the daemon is not reachable without sudo"
+        },
+        if facts.docker.is_empty() {
+            // Not `apt-get install docker-ce`: that package only exists
+            // once docker's own apt repo has been added (measured on
+            // Ubuntu 26.04 — the distro ships `docker.io` instead, and
+            // its compose is a different package again).
+            "install docker engine + compose v2: https://docs.docker.com/engine/install/"
+        } else {
+            "sudo usermod -aG docker $USER, then log out and back in — or start it: sudo systemctl enable --now docker"
+        },
+    );
+    tools_ok &= server_check(
+        facts.compose.contains("version"),
+        "compose v2",
+        facts.compose.clone(),
+        "missing (the old hyphenated docker-compose v1 does not count)",
+        "install the compose v2 plugin: https://docs.docker.com/compose/install/linux/",
+    );
+    let remote_rsync = sync::parse_rsync_version(&facts.rsync);
+    tools_ok &= server_check(
+        remote_rsync.is_some_and(|v| v >= (3, 2)),
+        "rsync",
+        remote_rsync
+            .map(|(a, b)| format!("{a}.{b}"))
+            .unwrap_or_default(),
+        "missing or older than 3.2",
+        "install it: apt-get install -y rsync (or your distro's equivalent)",
+    );
+    // A gate like the others, not only a row: the pre-flight push below
+    // surveys through baseline.py, so without python3 it would end the
+    // report at its `?` instead of reaching the summary.
+    tools_ok &= match python_check(&facts.python_path, &facts.python, dest) {
+        Ok(detail) => server_check(true, "python3", detail, "", ""),
+        Err((bad, now)) => server_check(false, "python3", String::new(), &bad, &now),
+    };
+
+    let mut resources = format!("arch {}", facts.arch);
+    let mut disk_low = false;
+    if let Some(gb) = facts.disk_free_gb {
+        resources.push_str(&format!(" · disk {gb}G free"));
+        if gb < 10 {
+            disk_low = true;
+            r.problems.push(format!(
+                "only {gb}G free on the server — images will not fit — now: free space: ssh {dest} 'docker system df && docker system prune'"
+            ));
+        }
+    }
+    if let Some(gb) = facts.mem_gb {
+        resources.push_str(&format!(" · mem {gb:.1}G"));
+    }
+    if disk_low {
+        r.bad_fix(
+            "resources",
+            &resources,
+            Some(format!(
+                "free space: ssh {dest} 'docker system df && docker system prune'"
+            )),
+        );
+    } else {
+        r.ok("resources", &resources);
+    }
+    tools_ok
+}
+
+/// The `ssh` row and problem for a server that did not answer. Never the
+/// end of the report: the summary and its rerun line still follow.
+fn unreachable_row(r: &mut Report, dest: &str, e: &anyhow::Error) {
+    r.bad_fix(
+        "ssh",
+        &format!("{dest} did not answer"),
+        fix_of(&ui::flatten(e)),
+    );
+    r.problems
+        .push(format!("{dest} could not be reached (details above)"));
+}
+
+/// `ulak doctor --host <HOST>` with no project or workspace around it: is
+/// this machine and that server ready for Ulak, before anything points at
+/// it. Nothing is written on either side.
+fn run_server(host: &str, r: &mut Report) -> Result<ExitCode> {
+    run_server_with(host, r, fetch_facts)
+}
+
+/// `run_server` with the one round trip as an argument, so a test can hand
+/// it a server's facts, or its silence, without a server.
+fn run_server_with(
+    host: &str,
+    r: &mut Report,
+    fetch: impl FnOnce(&Ssh) -> Result<Facts>,
+) -> Result<ExitCode> {
     let s = ui::style_stdout();
-    r.say(format!(
-        "{}ulak doctor{} — {}",
-        s.bold, s.off, workspace.name
-    ));
-    r.target = Some(workspace.name.clone());
-    r.kind = Some("workspace");
+    r.say(format!("{}ulak doctor{} — {host}", s.bold, s.off));
+    r.target = Some(host.to_string());
+    r.kind = Some("server");
 
     r.section("local", format!("\n{}LOCAL{}", s.bold, s.off));
+    local_rsync_row(r);
+    r.ok("server", &format!("{host} (from --host)"));
+
+    // Not gated on the local half, unlike a project check: there is no
+    // model to mislead, and whether the server is ready is the question.
+    let ssh = Ssh::new(host)?;
+    r.section(
+        "server",
+        format!(
+            "\n{}SERVER{} {}(one ssh round){}",
+            s.bold, s.off, s.dim, s.off
+        ),
+    );
+    match fetch(&ssh) {
+        Ok(facts) => {
+            r.ok("ssh", &format!("connected as {}", facts.user));
+            link_row(r, &ssh);
+            server_tools(r, &facts, host);
+        }
+        Err(e) => {
+            unreachable_row(r, host, &e);
+            ui::render_error(&e);
+        }
+    }
+    finish_server(r, host)
+}
+
+fn finish_server(r: &mut Report, host: &str) -> Result<ExitCode> {
+    let (verdict, next) = server_verdict(&r.problems, host);
+    if r.json {
+        return r.emit(Some(next));
+    }
+    let s = ui::style_stdout();
+    println!();
+    if r.problems.is_empty() {
+        println!("{}doctor: ready{} — {verdict}", s.green, s.off);
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!("{}doctor: {verdict}{}", s.red, s.off);
+    for problem in &r.problems {
+        println!("  {}·{} {problem}", s.red, s.off);
+    }
+    println!("fix the items above, then rerun: {next}");
+    Ok(ExitCode::FAILURE)
+}
+
+/// The server pre-check's closing words and its next command, apart from
+/// the printing: `init` in a project once the server is ready, this same
+/// check again until then.
+fn server_verdict(problems: &[String], host: &str) -> (String, String) {
+    let host = sh_quote(host);
+    if problems.is_empty() {
+        (
+            format!("{host} has everything Ulak needs — next, in your project: ulak init {host}"),
+            format!("ulak init {host}"),
+        )
+    } else {
+        (
+            format!("{} problem(s)", problems.len()),
+            format!("ulak doctor --host {host}"),
+        )
+    }
+}
+
+fn local_rsync_row(r: &mut Report) {
     match sync::local_rsync() {
         Ok(bin) => {
             let ver = sync::rsync_version(&bin.to_string_lossy())
@@ -683,6 +772,22 @@ fn run_workspace(workspace: Workspace, r: &mut Report) -> Result<ExitCode> {
             r.problems.push(ui::flatten(&e));
         }
     }
+}
+
+/// General workspace/server preflight when Compose is not part of the
+/// project yet. Compose-specific model, mounts and external resources
+/// are deliberately skipped rather than treated as missing.
+fn run_workspace(workspace: Workspace, r: &mut Report) -> Result<ExitCode> {
+    let s = ui::style_stdout();
+    r.say(format!(
+        "{}ulak doctor{} — {}",
+        s.bold, s.off, workspace.name
+    ));
+    r.target = Some(workspace.name.clone());
+    r.kind = Some("workspace");
+
+    r.section("local", format!("\n{}LOCAL{}", s.bold, s.off));
+    local_rsync_row(r);
     r.ok("workspace", &workspace.root.display().to_string());
     ephemeral_state_note(r, workspace.workspace_key.id());
     r.skip("compose", "not configured — skipped");
@@ -765,7 +870,7 @@ fn run_workspace(workspace: Workspace, r: &mut Report) -> Result<ExitCode> {
 
 fn finish_workspace(r: &mut Report) -> Result<ExitCode> {
     if r.json {
-        let next = (!r.problems.is_empty()).then(|| "ulak doctor".to_string());
+        let next = (!r.problems.is_empty()).then(rerun_command);
         return r.emit(next);
     }
     let s = ui::style_stdout();
@@ -782,8 +887,21 @@ fn finish_workspace(r: &mut Report) -> Result<ExitCode> {
     for problem in problems {
         println!("  {}·{} {problem}", s.red, s.off);
     }
-    println!("fix the items above, then rerun: ulak doctor");
+    println!("fix the items above, then rerun: {}", rerun_command());
     Ok(ExitCode::FAILURE)
+}
+
+/// A workspace check's rerun: bare, or with the `--host` it was given, so
+/// the rerun checks the server this one did.
+fn rerun_command() -> String {
+    rerun_in(crate::config::host_flag())
+}
+
+fn rerun_in(typed_host: Option<&str>) -> String {
+    match typed_host {
+        Some(host) => format!("ulak --host {} doctor", sh_quote(host)),
+        None => "ulak doctor".to_string(),
+    }
 }
 
 fn finish(project: &Project, r: &mut Report) -> Result<ExitCode> {
@@ -894,7 +1012,7 @@ struct Report {
     /// What was checked: the Compose project or the workspace. Both stay
     /// `None` when doctor was refused before it found either.
     target: Option<String>,
-    /// `compose` or `workspace`.
+    /// `compose`, `workspace`, or `server` for `--host` outside a project.
     kind: Option<&'static str>,
     checks: Vec<Check>,
     /// The summary list: `ok` is its emptiness, and so is the exit code.
@@ -2075,5 +2193,198 @@ mod tests {
         assert_eq!(r.checks[0].section, "server");
         assert_eq!(r.checks[0].id, "server.docker");
         assert_eq!(r.checks[0].status, Verdict::Fail);
+    }
+
+    fn ready_facts() -> Facts {
+        Facts {
+            user: "deploy".into(),
+            arch: "x86_64".into(),
+            rsync: "rsync  version 3.2.7  protocol version 31".into(),
+            python_path: "/usr/bin/python3".into(),
+            python: "3.12.3".into(),
+            docker: "Docker version 27.3.1, build ce12230".into(),
+            daemon_ok: true,
+            compose: "Docker Compose version v2.29.7".into(),
+            disk_free_gb: Some(80),
+            mem_gb: Some(7.8),
+        }
+    }
+
+    /// The server checks of a `--host` pre-check, apart from this
+    /// machine's own rsync, which a test host may or may not have.
+    fn server_checks(r: &Report) -> Vec<(&str, Verdict)> {
+        r.checks
+            .iter()
+            .filter(|c| c.section == "server")
+            .map(|c| (c.id.as_str(), c.status))
+            .collect()
+    }
+
+    /// `ulak doctor --host` outside a project judges the server by the
+    /// rows a Compose check gates on, in one document headed by the host,
+    /// and a ready server sends you to `init` with that host.
+    #[test]
+    fn a_host_precheck_reports_a_ready_server_in_json() {
+        let mut r = Report::new(true);
+        run_server_with("me@dev-box", &mut r, |_| Ok(ready_facts())).unwrap();
+        assert_eq!(r.target.as_deref(), Some("me@dev-box"));
+        assert_eq!(r.kind, Some("server"));
+        assert_eq!(
+            server_checks(&r),
+            [
+                ("server.ssh", Verdict::Pass),
+                ("server.link", Verdict::Pass),
+                ("server.docker", Verdict::Pass),
+                ("server.compose_v2", Verdict::Pass),
+                ("server.rsync", Verdict::Pass),
+                ("server.python3", Verdict::Pass),
+                ("server.resources", Verdict::Pass),
+            ]
+        );
+        assert!(
+            r.checks
+                .iter()
+                .any(|c| c.id == "local.rsync" && c.section == "local")
+        );
+        assert!(
+            r.checks
+                .iter()
+                .any(|c| c.id == "local.server" && c.detail == "me@dev-box (from --host)")
+        );
+        let server_problems = r
+            .problems
+            .iter()
+            .filter(|p| !p.contains("rsync >= 3.2"))
+            .count();
+        assert_eq!(server_problems, 0, "{:?}", r.problems);
+        let (_, next) = server_verdict(&[], "me@dev-box");
+        assert_eq!(next, "ulak init me@dev-box");
+        let json = ui::json_text(&r.document(Some(next))).unwrap();
+        assert!(json.contains("\"kind\": \"server\""), "{json}");
+        assert!(
+            json.contains("\"next\": \"ulak init me@dev-box\""),
+            "{json}"
+        );
+    }
+
+    /// Every hard requirement `scripts/check-server.sh` names fails its own
+    /// row, with its fix, and the document says how to check again.
+    #[test]
+    fn a_host_precheck_fails_each_missing_requirement_with_its_fix() {
+        let bare = Facts {
+            rsync: "rsync  version 3.1.3  protocol version 31".into(),
+            python_path: String::new(),
+            python: String::new(),
+            docker: String::new(),
+            daemon_ok: false,
+            compose: String::new(),
+            disk_free_gb: Some(4),
+            ..ready_facts()
+        };
+        let mut r = Report::new(true);
+        let code = run_server_with("box", &mut r, |_| Ok(bare)).unwrap();
+        assert_eq!(code, ExitCode::FAILURE);
+        let failed: Vec<&str> = r
+            .checks
+            .iter()
+            .filter(|c| c.section == "server" && c.status == Verdict::Fail)
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(
+            failed,
+            [
+                "server.docker",
+                "server.compose_v2",
+                "server.rsync",
+                "server.python3",
+                "server.resources"
+            ]
+        );
+        assert!(
+            r.checks
+                .iter()
+                .filter(|c| c.status == Verdict::Fail)
+                .all(|c| c.fix.is_some())
+        );
+        let (verdict, next) = server_verdict(&r.problems, "box");
+        assert_eq!(next, "ulak doctor --host box");
+        assert!(verdict.ends_with("problem(s)"), "{verdict}");
+        assert!(!r.document(Some(next)).ok);
+    }
+
+    /// A server that does not answer is a row and a problem, and the
+    /// report still reaches its verdict instead of stopping.
+    #[test]
+    fn a_host_precheck_of_an_unreachable_server_still_ends_in_a_verdict() {
+        let mut r = Report::new(true);
+        let code = run_server_with("gone", &mut r, |_| {
+            Err(fail!("the ssh connection to gone broke")
+                .now("test it by hand: ssh gone true")
+                .into_err())
+        })
+        .unwrap();
+        assert_eq!(code, ExitCode::FAILURE);
+        assert_eq!(server_checks(&r), [("server.ssh", Verdict::Fail)]);
+        assert_eq!(
+            r.checks.last().unwrap().fix.as_deref(),
+            Some("test it by hand: ssh gone true")
+        );
+        assert!(
+            r.problems
+                .contains(&"gone could not be reached (details above)".to_string())
+        );
+    }
+
+    /// The printed pre-check closes the way every doctor does: ready with
+    /// the next command, or the count and the exact rerun, host quoted
+    /// for the shell it is pasted into.
+    #[test]
+    fn a_printed_host_precheck_closes_with_its_next_command() {
+        let (ready, next) = server_verdict(&[], "me@dev-box");
+        assert_eq!(
+            ready,
+            "me@dev-box has everything Ulak needs — next, in your project: ulak init me@dev-box"
+        );
+        assert_eq!(next, "ulak init me@dev-box");
+        let (failed, next) = server_verdict(&["a".into(), "b".into()], "it's");
+        assert_eq!(failed, "2 problem(s)");
+        assert_eq!(next, "ulak doctor --host 'it'\\''s'");
+
+        // The printed path itself: rows on stdout, the same verdict.
+        let mut printed = Report::new(false);
+        let code = run_server_with("me@dev-box", &mut printed, |_| Ok(ready_facts())).unwrap();
+        let expected = if printed.problems.is_empty() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+        assert_eq!(code, expected);
+        assert_eq!(printed.kind, Some("server"));
+    }
+
+    /// A workspace check run with `--host` reruns with it, quoted for the
+    /// shell, so the rerun checks the same server.
+    #[test]
+    fn a_workspace_rerun_keeps_the_typed_host() {
+        assert_eq!(rerun_in(None), "ulak doctor");
+        assert_eq!(rerun_in(Some("me@box")), "ulak --host me@box doctor");
+        assert_eq!(rerun_in(Some("it's")), "ulak --host 'it'\\''s' doctor");
+    }
+
+    /// A refusal before doctor began still yields one document, not ok.
+    #[test]
+    fn a_refusal_before_doctor_began_is_still_a_document() {
+        let mut r = Report::new(true);
+        let err = fail!("--host \"\" is not an SSH destination: it is empty")
+            .now("pass one SSH destination")
+            .into_err();
+        assert_eq!(refusal(&mut r, err).unwrap(), ExitCode::FAILURE);
+        let doc = r.document(None);
+        assert!(!doc.ok);
+        assert_eq!(doc.checks[0].id, "local.error");
+        assert_eq!(
+            doc.checks[0].fix.as_deref(),
+            Some("pass one SSH destination")
+        );
     }
 }

@@ -3216,7 +3216,7 @@ fn help(f: &mut Frame, area: Rect, scroll: usize) {
         Line::styled(" Destructive actions always ask; No is the default.", dim()),
         Line::styled(" Click a tab, a row or a key in the bottom line.", dim()),
         Line::styled(" Shift-drag (⌥-drag on a Mac) selects text.", dim()),
-        Line::styled(" Beta — ideas and bugs: github.com/syy/ulak/issues", dim()),
+        Line::styled(" Ideas and bugs: github.com/syy/ulak/issues", dim()),
     ];
     let sections: Vec<Vec<Line>> = HELP.iter().map(|(t, k)| help_section(t, k)).collect();
     let total: usize = sections.iter().map(Vec::len).sum::<usize>() + notes.len();
@@ -3226,7 +3226,7 @@ fn help(f: &mut Frame, area: Rect, scroll: usize) {
         let mut b = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(Style::new().fg(ACCENT))
-            .title(Span::styled(" ulak ui (beta) — keys ", bold()));
+            .title(Span::styled(" ulak ui — keys ", bold()));
         if let Some(hint) = hint {
             b = b.title_bottom(
                 Line::styled(hint, dim()).alignment(ratatui::layout::Alignment::Right),
