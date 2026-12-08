@@ -249,13 +249,14 @@ pub enum Command {
     Ui,
 
     /// Delete the remote workspace directory (refuses while a stack still uses it)
+    #[command(group(clap::ArgGroup::new("machine_wide").args(["all", "prune"])))]
     Clean {
         /// One declared stack, by its Compose project name
         ///
         /// Required when several are declared here: clean never picks one
         /// for you. Write NAME@SERVER when two servers have a stack of that
         /// name.
-        #[arg(value_name = "STACK", conflicts_with = "forget_destination")]
+        #[arg(value_name = "STACK", conflicts_with_all = ["forget_destination", "all", "prune"])]
         stack: Option<String>,
         /// Forget a destroyed server locally, without contacting it
         ///
@@ -265,6 +266,22 @@ pub enum Command {
         /// there are neither deleted nor forgotten.
         #[arg(long, value_name = "SSH_DEST")]
         forget_destination: Option<String>,
+        /// With --forget-destination: every checkout on this machine
+        ///
+        /// Not only this one: other projects and deleted worktrees too, from
+        /// any directory. Lists them and asks first. Stacks on other servers
+        /// and every sync receipt stay.
+        #[arg(long, requires = "forget_destination")]
+        all: bool,
+        /// Forget stacks whose checkout or Compose file is gone from this machine
+        ///
+        /// For deleted checkouts and worktrees, from any directory. Lists them
+        /// and asks first; contacts no server, and keeps every sync receipt.
+        #[arg(long, conflicts_with = "forget_destination")]
+        prune: bool,
+        /// Answer yes to the question --all and --prune ask, for scripts
+        #[arg(long, requires = "machine_wide")]
+        yes: bool,
         /// Spell suggested commands in full instead of by stack name
         ///
         /// Absolute Compose files, project name and project directory:
@@ -773,6 +790,104 @@ mod tests {
     fn clean_takes_a_stack_or_a_destination_to_forget_but_not_both() {
         let refused = Cli::try_parse_from(["ulak", "clean", "shop", "--forget-destination", "old"]);
         assert!(refused.is_err(), "both were accepted");
+    }
+
+    /// `--all` widens `--forget-destination` and means nothing alone;
+    /// `--prune` selects by absence, so a stack name or a server beside it
+    /// would be a second, contradicting answer; `--yes` answers the question
+    /// only those two ask, and is refused where it would answer nothing —
+    /// above all the protected-data question of a plain `clean`.
+    #[test]
+    fn clean_takes_all_with_a_destination_and_prune_alone_and_yes_only_with_either() {
+        let Command::Clean {
+            forget_destination,
+            all,
+            prune,
+            yes,
+            stack,
+            ..
+        } = parse(&[
+            "clean",
+            "--forget-destination",
+            "dead-box",
+            "--all",
+            "--yes",
+        ])
+        .command
+        else {
+            panic!("expected clean");
+        };
+        assert_eq!(
+            (forget_destination.as_deref(), all, prune, yes, stack),
+            (Some("dead-box"), true, false, true, None)
+        );
+        let Command::Clean {
+            prune, yes, all, ..
+        } = parse(&["clean", "--prune"]).command
+        else {
+            panic!("expected clean");
+        };
+        assert_eq!((prune, yes, all), (true, false, false));
+        let Command::Clean { prune, yes, .. } = parse(&["clean", "--yes", "--prune"]).command
+        else {
+            panic!("expected clean");
+        };
+        assert_eq!((prune, yes), (true, true));
+        let Command::Clean { all, yes, .. } =
+            parse(&["clean", "--forget-destination", "dead-box"]).command
+        else {
+            panic!("expected clean");
+        };
+        assert_eq!(
+            (all, yes),
+            (false, false),
+            "the per-checkout forget is unchanged"
+        );
+        let Command::Clean {
+            prune, all, yes, ..
+        } = parse(&["clean"]).command
+        else {
+            panic!("expected clean");
+        };
+        assert!(!prune && !all && !yes, "all three are off unless asked");
+
+        for refused in [
+            ["ulak", "clean", "--all"].as_slice(),
+            &["ulak", "clean", "shop", "--all"],
+            &["ulak", "clean", "--prune", "shop"],
+            &[
+                "ulak",
+                "clean",
+                "--prune",
+                "--forget-destination",
+                "dead-box",
+            ],
+            &["ulak", "clean", "--prune", "--all"],
+            &["ulak", "clean", "--yes"],
+            &["ulak", "clean", "shop", "--yes"],
+            &["ulak", "clean", "--forget-destination", "dead-box", "--yes"],
+            &["ulak", "clean", "-y", "--prune"],
+            &["ulak", "status", "--prune"],
+        ] {
+            assert!(Cli::try_parse_from(refused).is_err(), "{refused:?}");
+        }
+    }
+
+    /// `--host` and `--server-profile` still parse beside the machine-wide
+    /// forms — `main` refuses them with a next step, which clap cannot.
+    #[test]
+    fn host_and_server_profile_parse_beside_the_machine_wide_clean_for_main_to_refuse() {
+        let cli = parse(&["--host", "box", "clean", "--prune"]);
+        assert_eq!(cli.host(), Ok(Some("box")));
+        let cli = parse(&[
+            "--server-profile",
+            "gpu",
+            "clean",
+            "--forget-destination",
+            "dead-box",
+            "--all",
+        ]);
+        assert_eq!(cli.server_profile.as_deref(), Some("gpu"));
     }
 
     /// `--json` belongs to the reporting commands, off unless asked.

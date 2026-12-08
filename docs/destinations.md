@@ -15,6 +15,10 @@ machine. It never contacts the server and deletes nothing on it. The checkout
 keeps its record of what it sent there, so `env ULAK_HOST=<ssh-host> ulak clean`
 can still remove those files properly if the host ever answers again.
 
+`--all` does the same for every checkout on this machine, and `--prune`
+retires stacks whose checkout is gone; see
+[Ephemeral and cloud dev boxes](#ephemeral-and-cloud-dev-boxes).
+
 To use a different server for a running project, stop the original stack
 explicitly before starting it on the new destination:
 
@@ -26,6 +30,45 @@ env ULAK_HOST=new-server ulak docker compose up -d
 Repeat any Compose flags used to start the stack, such as `-f compose.dev.yaml`
 or `-p my-app`. This starts the project on the new server. It does not migrate
 Docker volumes or other server-owned data by itself.
+
+## Ephemeral and cloud dev boxes
+
+A dev box you create and destroy, such as a cloud VM, a spot GPU instance or a
+machine on your tailnet, works like any other server. When it is destroyed,
+this machine still has the stacks declared on it, and the background service
+keeps trying to reach it. Two commands remove those declarations without
+contacting any server:
+
+```bash
+ulak doctor --host gpu-box                     # check the new box
+ulak --host gpu-box docker compose up -d       # or: ulak --server-profile gpu ...
+# ... work, then destroy the box ...
+ulak clean --forget-destination gpu-box --all --yes
+ulak clean --prune
+```
+
+`ulak clean --forget-destination <ssh-host> --all` retires every stack declared
+on that server, from every checkout on this machine, including projects you
+are not in and worktrees you have deleted. Run it from any directory. Name the
+server as `ulak status` lists it; for a stack started with
+`--server-profile`, that is the profile's host. Stacks on other servers stay.
+If nothing is declared on that server, the command fails and lists the servers
+that are, so a teardown script that runs it twice exits non-zero the second
+time.
+
+`ulak clean --prune` retires the stacks whose directory or listed Compose file
+no longer exists on this machine, on any server. A checkout that exists but
+cannot be read, or whose configuration does not parse, is kept. A checkout on
+a disk that is not mounted looks deleted, so check the list before you agree.
+A stack that was still up keeps running on its server. The output gives the
+command that stops it.
+
+Both commands list what they will retire and ask first. Without a terminal
+they refuse unless you pass `--yes`. Neither takes `--host`,
+`--server-profile` or Compose flags, since they choose stacks by the server
+they name or by a missing checkout. Neither deletes anything on a server, and
+both keep this machine's sync records. The background service reads the
+declarations every five seconds and then closes the retired stacks' tunnels.
 
 ## Copying named volumes
 

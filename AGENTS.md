@@ -99,7 +99,8 @@ edge cases; read them before changing sync, including performance changes.
   Interactive work acquires it; the service uses `try_acquire` and steps aside.
 - `clean` affects only the selected destination. `clean --forget-destination`
   removes its declarations without contacting the server or discarding receipts;
-  `intent.rs` owns the state and orphan-tunnel rules.
+  its machine-wide `--all` and `clean --prune` obey the same rule. `intent.rs`
+  owns the state and orphan-tunnel rules.
 - Channel pulls land through `stream::land` and `dirfd.rs`, holding directories
   open and refusing symlink traversal. Do not replace this with check-then-write paths.
 - `ui::confirm` defaults to NO without a terminal and on Esc/Ctrl-C.

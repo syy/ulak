@@ -58,6 +58,12 @@
 //! ALONE, for a server that no longer exists: `retire_declarations` takes
 //! the declaration file and touches nothing under `workspaces/`, because
 //! the receipts there describe bytes that are still wherever they were sent.
+//! Its machine-wide form (`--all`) and `clean --prune`, for a checkout that
+//! no longer exists here, retire through the same body (`retire_where`), so
+//! one place decides which files go and that the tunnel pid records stay.
+//! What counts as a gone checkout is `Desired::gone`: deliberately narrower
+//! than a declaration that no longer rebuilds, because a config mid-edit or
+//! an unreadable directory also fails to rebuild and is nobody's to prune.
 //!
 //! One window is accepted rather than locked away: a retirement reads a
 //! declaration and then removes the file, and a DIFFERENT checkout — its
@@ -466,6 +472,11 @@ pub struct Retired {
 #[derive(Debug, PartialEq, Eq)]
 pub struct RetiredStack {
     pub identity: String,
+    /// The server it was declared on; a machine-wide retirement spans
+    /// several, and the receipt has to say which.
+    pub destination: String,
+    /// The directory that declared it, as recorded.
+    pub cwd: String,
     /// Still declared live when it went. The service was keeping this
     /// stack and now stops — the half worth saying out loud.
     pub live: bool,
@@ -502,15 +513,33 @@ pub struct Trouble {
 /// The directory itself goes only once nothing is left in it; one that
 /// stays has no `desired.json`, which `catalog` skips for good.
 pub fn retire_declarations(workspace_id: &str, destination: &str) -> Retired {
+    retire_where(|_, desired| {
+        desired.workspace_id == workspace_id && desired.destination == destination
+    })
+}
+
+/// Retire every declaration `select` accepts, wherever it was made — the
+/// machine-wide `--forget-destination --all` and `--prune`. `select` sees
+/// the stack id and the declaration as read NOW, so a caller that listed
+/// and asked first can insist on exactly what the user agreed to. The same
+/// files go, and stay, as in `retire_declarations`.
+pub fn retire_where(select: impl Fn(&str, &Desired) -> bool) -> Retired {
     let Some(root) = crate::invocation::state_dir().map(|dir| dir.join("stacks")) else {
         return Retired::default();
     };
-    retire_declarations_in(&root, workspace_id, destination)
+    retire_where_in(&root, select)
 }
 
 /// The same with the stacks root handed in, so tests never touch the
 /// process-wide state root every other unit test in this binary shares.
+#[cfg(test)]
 fn retire_declarations_in(root: &Path, workspace_id: &str, destination: &str) -> Retired {
+    retire_where_in(root, |_, desired| {
+        desired.workspace_id == workspace_id && desired.destination == destination
+    })
+}
+
+fn retire_where_in(root: &Path, select: impl Fn(&str, &Desired) -> bool) -> Retired {
     let mut report = Retired::default();
     let Ok(entries) = std::fs::read_dir(root) else {
         return report;
@@ -528,7 +557,10 @@ fn retire_declarations_in(root: &Path, workspace_id: &str, destination: &str) ->
         let Some(desired) = read::<Desired>(&dir.join(DESIRED)) else {
             continue;
         };
-        if desired.workspace_id != workspace_id || desired.destination != destination {
+        let Some(stack_id) = dir.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !select(stack_id, &desired) {
             continue;
         }
         match std::fs::remove_file(dir.join(DESIRED)) {
@@ -541,6 +573,8 @@ fn retire_declarations_in(root: &Path, workspace_id: &str, destination: &str) ->
                 let _ = std::fs::remove_dir(&dir);
                 report.stacks.push(RetiredStack {
                     identity: desired.identity,
+                    destination: desired.destination,
+                    cwd: desired.cwd,
                     live: desired.live,
                 });
             }
@@ -550,7 +584,9 @@ fn retire_declarations_in(root: &Path, workspace_id: &str, destination: &str) ->
             }),
         }
     }
-    report.stacks.sort_by(|a, b| a.identity.cmp(&b.identity));
+    report.stacks.sort_by(|a, b| {
+        (&a.identity, &a.destination, &a.cwd).cmp(&(&b.identity, &b.destination, &b.cwd))
+    });
     report.failures.sort_by(|a, b| a.path.cmp(&b.path));
     report
 }
@@ -746,6 +782,35 @@ impl Desired {
     pub fn stack_id(&self) -> String {
         stack_id(&self.destination, &self.identity)
     }
+
+    /// The first recorded path this declaration stands on that no longer
+    /// exists: the directory it was made from, then each listed `-f` file.
+    /// A deleted checkout or worktree, a renamed Compose file.
+    ///
+    /// Only `NotFound` counts. A path this process may not read, a parent
+    /// that turned into a file, a globals argv that no longer parses, or a
+    /// relative `cwd` are all "cannot tell", and the answer to "cannot tell"
+    /// is that the declaration stays: `--prune` acts without the server, so
+    /// nothing else would ever catch a wrong guess.
+    pub fn gone(&self) -> Option<PathBuf> {
+        let cwd = Path::new(&self.cwd);
+        if !cwd.is_absolute() {
+            return None;
+        }
+        if not_found(cwd) {
+            return Some(cwd.to_path_buf());
+        }
+        crate::invocation::listed_compose_files(&self.argv_globals)
+            .ok()?
+            .into_iter()
+            .filter(|file| file != "-")
+            .map(|file| cwd.join(file))
+            .find(|path| not_found(path))
+    }
+}
+
+fn not_found(path: &Path) -> bool {
+    matches!(std::fs::metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 fn invalid_declaration(found_as: &str) -> anyhow::Error {
@@ -897,10 +962,14 @@ mod tests {
             vec![
                 RetiredStack {
                     identity: "api".into(),
+                    destination: "dead-server".into(),
+                    cwd: "/checkout/a".into(),
                     live: true
                 },
                 RetiredStack {
                     identity: "web".into(),
+                    destination: "dead-server".into(),
+                    cwd: "/checkout/a".into(),
                     live: false
                 },
             ],
@@ -988,6 +1057,205 @@ mod tests {
 
         let missing = retire_declarations_in(&root.join("never-made"), "checkout-a", "dead-server");
         assert_eq!(missing, Retired::default());
+    }
+
+    /// A declaration made from `cwd` through `files`, written under `root`.
+    fn declare_from(
+        root: &Path,
+        workspace: &str,
+        destination: &str,
+        identity: &str,
+        cwd: &Path,
+        files: &[&Path],
+    ) -> (String, Desired) {
+        let mut argv_globals = Vec::new();
+        for file in files {
+            argv_globals.push("-f".to_string());
+            argv_globals.push(file.display().to_string());
+        }
+        argv_globals.push("--project-directory".into());
+        argv_globals.push(cwd.display().to_string());
+        let desired = Desired {
+            schema: SCHEMA,
+            live: true,
+            workspace_id: workspace.into(),
+            workspace_namespace: "client-a".into(),
+            destination: destination.into(),
+            identity: identity.into(),
+            cwd: cwd.display().to_string(),
+            argv_globals,
+            compose_env: BTreeMap::new(),
+            updated_unix: 1,
+        };
+        let id = desired.stack_id();
+        let dir = stack_dir_in(root, &id).unwrap();
+        write_atomic(&dir.join(DESIRED), &desired).unwrap();
+        (id, desired)
+    }
+
+    /// Every file below `root` with its bytes.
+    fn files_under(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    out.push((path.clone(), std::fs::read(&path).unwrap()));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// `--forget-destination <HOST> --all`: one dead server, retired for
+    /// every checkout on the machine — a worktree already deleted among
+    /// them — while another server's declarations and every receipt under
+    /// `workspaces/` stay byte for byte.
+    #[test]
+    fn a_machine_wide_retirement_takes_one_server_from_every_checkout_and_nothing_else() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("stacks");
+        let receipts = tmp.path().join("workspaces/aaaa/destinations/d1");
+        std::fs::create_dir_all(&receipts).unwrap();
+        std::fs::write(receipts.join("ledger"), b"src/\nsrc/main.rs\n").unwrap();
+        std::fs::write(receipts.join("synced"), b"1").unwrap();
+        let before = files_under(&tmp.path().join("workspaces"));
+
+        let one = tmp.path().join("one");
+        let two = tmp.path().join("two");
+        std::fs::create_dir_all(&one).unwrap();
+        std::fs::create_dir_all(&two).unwrap();
+        let deleted = tmp.path().join("worktree-removed");
+        declare_from(&root, "aaaa", "dead-box", "one", &one, &[]);
+        declare_from(&root, "bbbb", "dead-box", "two", &two, &[]);
+        declare_from(&root, "cccc", "dead-box", "wt", &deleted, &[]);
+        declare_from(&root, "aaaa", "other-box", "one", &one, &[]);
+
+        let report = retire_where_in(&root, |_, d| d.destination == "dead-box");
+
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        let retired: Vec<(&str, &str)> = report
+            .stacks
+            .iter()
+            .map(|s| (s.identity.as_str(), s.destination.as_str()))
+            .collect();
+        assert_eq!(
+            retired,
+            [("one", "dead-box"), ("two", "dead-box"), ("wt", "dead-box")],
+            "every checkout's declaration on that server, the deleted one too"
+        );
+        let left: Vec<String> = retire_where_in(&root, |_, _| false)
+            .stacks
+            .into_iter()
+            .map(|s| s.identity)
+            .collect();
+        assert!(left.is_empty(), "a refusing selector retires nothing");
+        let mut remaining: Vec<Desired> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| read::<Desired>(&e.path().join(DESIRED)))
+            .collect();
+        assert_eq!(remaining.len(), 1, "only the other server's declaration");
+        let survivor = remaining.pop().unwrap();
+        assert_eq!(
+            (survivor.identity.as_str(), survivor.destination.as_str()),
+            ("one", "other-box")
+        );
+        assert_eq!(
+            files_under(&tmp.path().join("workspaces")),
+            before,
+            "receipts and ledger survive a retirement byte for byte"
+        );
+    }
+
+    /// `--prune` keys by stack id, and re-reads under the lock: a stack
+    /// that changed after the user agreed is not what they agreed to.
+    #[test]
+    fn a_retirement_by_stack_id_takes_only_the_unchanged_declarations_it_was_given() {
+        let (_tmp, root) = stacks_root();
+        let gone = root.parent().unwrap().join("gone");
+        let (dead_id, dead) = declare_from(&root, "aaaa", "box", "dead", &gone, &[]);
+        let (_, shared) = declare_from(&root, "aaaa", "box", "same-workspace", &gone, &[]);
+        let agreed: BTreeMap<String, Desired> = [(dead_id.clone(), dead)].into();
+
+        // `same-workspace` shares the workspace and the server, and is still
+        // not taken: only what was listed goes.
+        let mut changed = shared.clone();
+        changed.updated_unix = 2;
+        let report = retire_where_in(&root, |id, d| agreed.get(id) == Some(d));
+        assert_eq!(report.stacks.len(), 1);
+        assert_eq!(report.stacks[0].identity, "dead");
+        assert!(read::<Desired>(&stack_dir_path_in(&root, &shared.stack_id())).is_some());
+
+        // Re-declared between the listing and the removal: stays.
+        let rewritten = stack_dir_in(&root, &shared.stack_id()).unwrap();
+        write_atomic(&rewritten.join(DESIRED), &changed).unwrap();
+        let stale: BTreeMap<String, Desired> = [(shared.stack_id(), shared)].into();
+        let report = retire_where_in(&root, |id, d| stale.get(id) == Some(d));
+        assert!(report.stacks.is_empty(), "{:?}", report.stacks);
+        assert!(rewritten.join(DESIRED).is_file());
+    }
+
+    fn stack_dir_path_in(root: &Path, id: &str) -> PathBuf {
+        root.join(id).join(DESIRED)
+    }
+
+    /// What `--prune` calls gone: the declaring directory, or a listed
+    /// Compose file, reported missing by the filesystem — and nothing it
+    /// merely cannot read or parse.
+    #[test]
+    fn a_checkout_is_gone_only_when_its_directory_or_a_compose_file_is_not_found() {
+        let (tmp, root) = stacks_root();
+        let here = tmp.path().join("here");
+        std::fs::create_dir_all(&here).unwrap();
+        let compose = here.join("compose.yaml");
+        std::fs::write(&compose, "services: {}\n").unwrap();
+
+        let (_, alive) = declare_from(&root, "aaaa", "box", "alive", &here, &[&compose]);
+        assert_eq!(alive.gone(), None);
+
+        let renamed = here.join("compose.dev.yaml");
+        let (_, file_gone) = declare_from(&root, "aaaa", "box", "renamed", &here, &[&renamed]);
+        assert_eq!(file_gone.gone(), Some(renamed));
+
+        let worktree = tmp.path().join("removed-worktree");
+        let (_, dir_gone) = declare_from(
+            &root,
+            "aaaa",
+            "box",
+            "wt",
+            &worktree,
+            &[&worktree.join("compose.yaml")],
+        );
+        assert_eq!(
+            dir_gone.gone(),
+            Some(worktree),
+            "the directory is named first"
+        );
+
+        // A relative -f is the declaring directory's.
+        let mut relative = alive.clone();
+        relative.argv_globals = vec!["-f".into(), "missing.yaml".into()];
+        assert_eq!(relative.gone(), Some(here.join("missing.yaml")));
+
+        // Cannot tell: kept.
+        let mut unparsable = alive.clone();
+        unparsable.argv_globals = vec!["-f".into()];
+        assert_eq!(unparsable.gone(), None, "an argv that does not parse");
+        let mut relative_cwd = alive.clone();
+        relative_cwd.cwd = "not/absolute".into();
+        assert_eq!(relative_cwd.gone(), None, "a cwd that is not absolute");
+        let mut through_a_file = alive.clone();
+        through_a_file.cwd = compose.join("inside").display().to_string();
+        assert_eq!(
+            through_a_file.gone(),
+            None,
+            "a parent that is a file is not NotFound"
+        );
     }
 
     /// A declaration `up` would write for a real project directory, so

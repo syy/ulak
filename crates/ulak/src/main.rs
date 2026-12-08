@@ -109,6 +109,9 @@ fn host_flag(cli: &Cli) -> Result<Option<String>> {
     // they were declared on; a shim's children are separate processes the
     // flag never reaches. Accepting it there would be a no-op that reads
     // like a choice.
+    if let Some(command) = machine_wide_clean(cli) {
+        return Err(machine_wide_refusal("--host", &command));
+    }
     let elsewhere = match &cli.command {
         Command::Service { .. } => Some("service"),
         Command::Shim { .. } => Some("shim"),
@@ -148,6 +151,9 @@ fn profile_flag(cli: &Cli) -> Result<()> {
         return Ok(());
     };
     let flag = config::PROFILE_FLAG_NAME;
+    if let Some(command) = machine_wide_clean(cli) {
+        return Err(machine_wide_refusal(flag, &command));
+    }
     let elsewhere = match &cli.command {
         Command::Service { .. } => Some("service"),
         Command::Shim { .. } => Some("shim"),
@@ -179,6 +185,37 @@ fn profile_flag(cli: &Cli) -> Result<()> {
     }
     config::set_profile_flag(name);
     Ok(())
+}
+
+/// `clean --forget-destination <HOST> --all` and `clean --prune` select
+/// across this machine — by the server named on the command, or by a
+/// checkout that is gone — so no config layer takes part, and a server
+/// chosen for the command would select nothing. The command as typed, minus
+/// the flag, when it is one of them.
+fn machine_wide_clean(cli: &Cli) -> Option<String> {
+    match &cli.command {
+        Command::Clean {
+            forget_destination: Some(destination),
+            all: true,
+            yes,
+            ..
+        } => Some(format!(
+            "{}{}",
+            management::forget_all_command(destination.trim()).trim_start_matches("ulak "),
+            if *yes { " --yes" } else { "" }
+        )),
+        Command::Clean {
+            prune: true, yes, ..
+        } => Some(format!("clean --prune{}", if *yes { " --yes" } else { "" })),
+        _ => None,
+    }
+}
+
+fn machine_wide_refusal(flag: &str, command: &str) -> anyhow::Error {
+    ui::fail!("{flag} does not apply to `ulak {command}`")
+        .now("it selects across this machine, by the server it names or by a checkout that is gone")
+        .now(format!("run it without {flag}: ulak {command}"))
+        .into_err()
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {
@@ -318,8 +355,20 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Clean {
             stack,
             forget_destination,
+            all,
+            prune,
+            yes,
             ..
-        } => commands::clean(&globals, stack.as_deref(), forget_destination.as_deref()),
+        } => commands::clean(
+            &globals,
+            &commands::CleanArgs {
+                stack: stack.as_deref(),
+                forget: forget_destination.as_deref(),
+                all,
+                prune,
+                yes,
+            },
+        ),
         Command::Volume { command } => match command {
             VolumeCommand::Copy {
                 volume,
@@ -424,5 +473,61 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("run it without --server-profile"), "{text}");
+    }
+
+    /// The machine-wide `clean` forms select by the server they name or by
+    /// a checkout that is gone; a `--host` or `--server-profile` beside
+    /// them would select nothing, so each is refused before it is recorded,
+    /// with the command as typed minus the flag.
+    #[test]
+    fn host_and_server_profile_are_refused_on_the_machine_wide_clean() {
+        let cases = [
+            (
+                vec!["ulak", "--host", "box", "clean", "--prune"],
+                "--host",
+                "ulak clean --prune",
+            ),
+            (
+                vec!["ulak", "--host", "box", "clean", "--prune", "--yes"],
+                "--host",
+                "ulak clean --prune --yes",
+            ),
+            (
+                vec![
+                    "ulak",
+                    "--server-profile",
+                    "gpu",
+                    "clean",
+                    "--forget-destination",
+                    "dead box",
+                    "--all",
+                ],
+                "--server-profile",
+                "ulak clean --forget-destination 'dead box' --all",
+            ),
+        ];
+        for (argv, flag, retry) in cases {
+            let cli = Cli::try_parse_from(&argv).unwrap();
+            let err = if flag == "--host" {
+                host_flag(&cli).unwrap_err()
+            } else {
+                profile_flag(&cli).unwrap_err()
+            };
+            let text = ui::flatten(&err);
+            assert!(text.contains(&format!("{flag} does not apply")), "{text}");
+            assert!(
+                text.contains(&format!("run it without {flag}: {retry}")),
+                "{argv:?}: {text}"
+            );
+        }
+        // The per-checkout forget and a plain clean are not machine-wide.
+        for argv in [
+            ["ulak", "clean", "--forget-destination", "dead-box"].as_slice(),
+            &["ulak", "clean"],
+            &["ulak", "clean", "shop"],
+        ] {
+            let cli = Cli::try_parse_from(argv).unwrap();
+            assert_eq!(machine_wide_clean(&cli), None, "{argv:?}");
+        }
     }
 }
