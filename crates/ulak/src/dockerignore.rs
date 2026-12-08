@@ -33,7 +33,8 @@
 //! **What this file may narrow, and what it may not touch.** A
 //! `.dockerignore` speaks for a BUILD. A path the stack needs for any
 //! other reason — a bind mount, a config, a secret, an env_file, a
-//! compose file — overrides it and travels. That is not a special case
+//! compose file, a `develop.watch` path another service's build would
+//! drop — overrides it and travels. That is not a special case
 //! invented here: a local bind mount does not consult `.dockerignore`
 //! either, so filtering one would make the user live something they do
 //! not live locally. Measured on a large monorepo: applying the ignore

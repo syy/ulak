@@ -1421,13 +1421,26 @@ fn classify(
 
         // Docker CREATES a missing bind source, so "not here yet" is
         // only a problem when something has to read content out of it.
-        let needs_content = !e.writable || !matches!(e.why, Why::Volume);
+        // A watch path is a trigger, not a mount: `compose watch` waits
+        // for one that is absent or empty, and nothing reads it until
+        // then.
+        let needs_content = match e.why {
+            Why::Volume => !e.writable,
+            Why::Watch => false,
+            _ => true,
+        };
         let mut notes: Vec<String> = Vec::new();
         let tag = if protected {
             // Server-owned by declaration: what it looks like locally is
             // beside the point, and it must never read as a problem.
             notes.push(format!("{}server-owned · protected{}", s.green, s.off));
             ("SYNC      ", s.green)
+        } else if !e.exists && e.why == Why::Watch {
+            notes.push(format!(
+                "{}not on this machine — compose watch has nothing to send{}",
+                s.dim, s.off
+            ));
+            ("ABSENT ", s.blue)
         } else if !e.exists && !needs_content {
             notes.push(format!(
                 "{}not here yet — the container creates it{}",
@@ -1473,6 +1486,18 @@ fn classify(
         match existing.get(&r.source) {
             Some(true) => rows.push(format!(
                 "  {}SERVER {}  {:<10} {:<8} {:<26} {}the server's own copy is used{}",
+                s.blue,
+                s.off,
+                r.service,
+                r.why.label(),
+                r.source,
+                s.dim,
+                s.off
+            )),
+            // The same trigger rule as a local watch path: `compose
+            // watch` waits for it, so its absence is not a failure.
+            _ if r.why == Why::Watch => rows.push(format!(
+                "  {}ABSENT {}  {:<10} {:<8} {:<26} {}not on the server — compose watch has nothing to watch{}",
                 s.blue,
                 s.off,
                 r.service,
@@ -1629,6 +1654,45 @@ mod tests {
         // sync, so it only gets the caveat.
         assert_eq!(out.unprotected_writable, vec!["pgdata"]);
         assert_eq!(out.writable_shared, vec!["data"]);
+    }
+
+    /// A watch path is a trigger `compose watch` waits on, not a mount
+    /// something reads: absent or empty, it is reported for what it is
+    /// and never turns a passing doctor into a failing one.
+    #[test]
+    fn an_absent_or_empty_watch_path_is_not_a_problem() {
+        let mut empty = entry("web", Why::Watch, "web/src", false, true);
+        empty.empty = true;
+        let f = fp(
+            vec![
+                entry("web", Why::Watch, "web/package.json", false, false),
+                empty,
+                entry("web", Why::Watch, "hooks", false, true),
+            ],
+            vec![],
+        );
+        let out = classify(&f, Path::new("/m"), &[], &[], &BTreeMap::new());
+        assert!(out.hollow.is_empty(), "{:?}", out.hollow);
+        assert!(out.unprotected_writable.is_empty());
+        assert!(out.writable_shared.is_empty());
+        assert!(out.rows[0].contains("ABSENT"), "{}", out.rows[0]);
+        assert!(out.rows[0].contains("watch"), "{}", out.rows[0]);
+        assert!(
+            out.rows[0].contains("compose watch has nothing to send"),
+            "{}",
+            out.rows[0]
+        );
+        assert!(out.rows[1].contains("SYNC"), "{}", out.rows[1]);
+        assert!(out.rows[2].contains("SYNC"), "{}", out.rows[2]);
+
+        // The same rule for a watch path the server owns.
+        let mut absent = server("web", "/srv/abs");
+        absent.why = Why::Watch;
+        let f = fp(vec![], vec![absent, server("web", "/opt/certs")]);
+        let out = classify(&f, Path::new("/m"), &[], &[], &BTreeMap::new());
+        assert_eq!(out.missing_server, 1, "only the volume is missing");
+        assert!(out.rows[0].contains("ABSENT"), "{}", out.rows[0]);
+        assert!(out.rows[1].contains("MISSING"), "{}", out.rows[1]);
     }
 
     #[test]

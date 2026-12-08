@@ -31,6 +31,13 @@
 //! without one keeps everything its parent's file would drop
 //! (`dockerignore::BuildFilter`).
 //!
+//! A `develop.watch` path travels for every action, as `Why::Watch`:
+//! `compose watch` runs on the server and watches the workspace copy. It
+//! is pinned against every `.dockerignore` but one — its own service's
+//! main build, which compose watch consults itself (`pinned_paths`) — and
+//! it is the one model path compose spells with its first symlink
+//! resolved, which `Boot::resolved` exists to read back.
+//!
 //! Why the pushed set can be that small — the compose files and the
 //! env files, nothing else — is measured: `docker compose config`
 //! exits 0 with a bind-mount source, a build context or a `configs:`
@@ -69,8 +76,9 @@ use crate::ui::{self, fail};
 use crate::walk;
 
 /// Bumping this invalidates every cached footprint. 4: build
-/// `additional_contexts` entered the footprint.
-const CACHE_VERSION: u32 = 4;
+/// `additional_contexts` entered the footprint. 5: `develop.watch` paths
+/// did.
+const CACHE_VERSION: u32 = 5;
 /// Each round is one ssh + one small rsync; compose only ever reports
 /// one missing file at a time, so this bounds a pathological chain.
 const MAX_ROUNDS: usize = 6;
@@ -83,6 +91,7 @@ pub enum Why {
     Build,
     Config,
     Secret,
+    Watch,
 }
 
 impl Why {
@@ -94,6 +103,7 @@ impl Why {
             Why::Build => "build",
             Why::Config => "config",
             Why::Secret => "secret",
+            Why::Watch => "watch",
         }
     }
 
@@ -103,6 +113,7 @@ impl Why {
             RefKind::Build => Why::Build,
             RefKind::Config => Why::Config,
             RefKind::Secret => Why::Secret,
+            RefKind::Watch => Why::Watch,
         }
     }
 }
@@ -161,8 +172,9 @@ pub struct Footprint {
     pub contexts: Vec<BuildContext>,
     /// Paths the stack needs for a reason a `.dockerignore` has no say
     /// over: a bind mount, a config, a secret, an env_file, a compose
-    /// file. Locally a bind mount ignores `.dockerignore` completely, so
-    /// the workspace does too.
+    /// file, and a `develop.watch` path outside its own service's build
+    /// context. Locally a bind mount ignores `.dockerignore` completely,
+    /// so the workspace does too.
     #[serde(default)]
     pub pinned: Vec<PathBuf>,
     /// The model that produced this, so callers need not fetch it twice.
@@ -449,6 +461,7 @@ pub fn resolve(project: &Project, ssh: &Ssh) -> Result<(Footprint, Vec<PathBuf>)
         let script = format!(
             "cd {d} || exit 9\n\
              echo '==ULAK:root=='; pwd\n\
+             echo '==ULAK:resolved=='; {RESOLVED_ROOT}\n\
              echo '==ULAK:model=='\n\
              {cmd}\n",
             d = sh_quote(&boot_rel_dir),
@@ -457,7 +470,7 @@ pub fn resolve(project: &Project, ssh: &Ssh) -> Result<(Footprint, Vec<PathBuf>)
         let out = ssh.run_script(&script)?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        let (boot_abs, model) = split_two(&stdout);
+        let (boot_abs, resolved, model) = split_markers(&stdout);
         let boot_abs = boot_abs.trim().to_string();
         if boot_abs.is_empty() {
             return Err(fail!(
@@ -468,7 +481,15 @@ pub fn resolve(project: &Project, ssh: &Ssh) -> Result<(Footprint, Vec<PathBuf>)
             .now(format!("check the server by hand: ssh {} true", ssh.dest))
             .into_err());
         }
-        let boot = Boot { abs: boot_abs };
+        let resolved = resolved.trim();
+        let boot = Boot {
+            resolved: if resolved.is_empty() {
+                boot_abs.clone()
+            } else {
+                resolved.to_string()
+            },
+            abs: boot_abs,
+        };
 
         if out.status.success() && model.trim_start().starts_with(['{', '[']) {
             let footprint = build(project, &boot, model, &set)?;
@@ -497,6 +518,13 @@ pub fn resolve(project: &Project, ssh: &Ssh) -> Result<(Footprint, Vec<PathBuf>)
     }
     unreachable!("the loop returns on both exits")
 }
+
+/// The current directory as compose spells it in a `develop.watch` path:
+/// the shallowest symlink in `$PWD` replaced by its target, the rest left
+/// alone (`Boot::resolved`). `pwd -P` is not that answer — it resolves
+/// every symlink, and compose only the first. A subshell, so the loop's
+/// variables never reach the compose command after it.
+const RESOLVED_ROOT: &str = r#"( d=$PWD; f=; while [ -n "$d" ]; do [ -L "$d" ] && f=$d; d=${d%/*}; done; if [ -n "$f" ]; then printf '%s%s\n' "$(cd -P "$f" && pwd -P)" "${PWD#"$f"}"; else pwd; fi )"#;
 
 /// Take this invocation's bootstrap directory back out, and sweep any an
 /// earlier run was killed before removing.
@@ -531,17 +559,34 @@ fn clear_bootstrap(ssh: &Ssh, project: &Project, boot_rel_dir: &str) {
 struct Boot {
     /// Absolute remote path of the bootstrap root, as the server sees it.
     abs: String,
+    /// The same directory as compose spells it in a `develop.watch` path,
+    /// which alone has its FIRST symlink component resolved
+    /// (`compose::WatchRule`). Equal to `abs` unless the server's
+    /// workspace path crosses a symlink — `/home` → `/usr/home`, a
+    /// symlinked `~/.ulak` — and without it every watch path there would
+    /// read as the server's own and silently never travel.
+    resolved: String,
 }
 
 impl Boot {
+    #[cfg(test)]
+    fn at(abs: &str) -> Boot {
+        Boot {
+            abs: abs.into(),
+            resolved: abs.into(),
+        }
+    }
+
     /// `/Users/you/repo/x` → `Users/you/repo/x`, relative to the boot dir.
     fn rel_of(local: &Path) -> String {
         local.to_string_lossy().trim_start_matches('/').to_string()
     }
 
     fn back(&self, remote: &str) -> Option<PathBuf> {
-        let rest = remote.strip_prefix(&self.abs)?;
-        rest.starts_with('/').then(|| PathBuf::from(rest))
+        [&self.abs, &self.resolved].into_iter().find_map(|root| {
+            let rest = remote.strip_prefix(root.as_str())?;
+            rest.starts_with('/').then(|| PathBuf::from(rest))
+        })
     }
 }
 
@@ -650,7 +695,6 @@ fn push_bootstrap(ssh: &Ssh, project: &Project, boot_rel_dir: &str, set: &[PathB
 fn build(project: &Project, boot: &Boot, model_json: &str, set: &[PathBuf]) -> Result<Footprint> {
     let model = compose::parse_model(model_json)?;
     let mut entries: Vec<Entry> = Vec::new();
-    let mut server_refs: Vec<ServerRef> = Vec::new();
 
     // Everything that had to travel for the model to exist travels for
     // real too — compose parses these files again on every command.
@@ -669,15 +713,25 @@ fn build(project: &Project, boot: &Boot, model_json: &str, set: &[PathBuf]) -> R
             writable: false,
         });
     }
+    Ok(assemble(&model, boot, model_json, entries))
+}
 
-    model_entries(&model, boot, &mut entries, &mut server_refs);
+/// The model's references added to `entries`, and the footprint they make.
+fn assemble(
+    model: &compose::Model,
+    boot: &Boot,
+    model_json: &str,
+    mut entries: Vec<Entry>,
+) -> Footprint {
+    let mut server_refs: Vec<ServerRef> = Vec::new();
+    model_entries(model, boot, &mut entries, &mut server_refs);
 
     entries.sort_by(|a, b| a.local.cmp(&b.local).then(a.why.label().cmp(b.why.label())));
     entries.dedup_by(|a, b| a.local == b.local && a.why == b.why && a.service == b.service);
     // Harvested while the entries still say WHY each path is here —
     // `drop_contained` is about to fold most of them into one.
-    let contexts = model_contexts(&entries, &model, boot);
-    let pinned = pinned_paths(&entries);
+    let contexts = model_contexts(&entries, model, boot);
+    let pinned = pinned_paths(&entries, &own_contexts(model, boot));
     let entries = drop_contained(entries);
 
     let anchor = common_ancestor(
@@ -694,7 +748,7 @@ fn build(project: &Project, boot: &Boot, model_json: &str, set: &[PathBuf]) -> R
     );
     let whole_anchor = entries.iter().any(|e| e.is_dir && e.local == anchor);
 
-    Ok(Footprint {
+    Footprint {
         anchor,
         entries,
         server_refs,
@@ -702,7 +756,7 @@ fn build(project: &Project, boot: &Boot, model_json: &str, set: &[PathBuf]) -> R
         contexts,
         pinned,
         model_json: model_json.to_string(),
-    })
+    }
 }
 
 /// Every local reference in the model, back-mapped: the ones compose
@@ -724,7 +778,10 @@ fn model_entries(
                 entries.push(Entry {
                     // A path compose has not created yet is a directory
                     // for mounts and build contexts, a file otherwise —
-                    // the same assumption docker makes.
+                    // the same assumption docker makes. A watch path can
+                    // be either (`./src`, `package.json`); read as a file
+                    // its parent is what the anchor and watcher sit on,
+                    // which holds it whichever it turns out to be.
                     is_dir: if exists {
                         local.is_dir()
                     } else {
@@ -819,11 +876,41 @@ fn model_contexts(entries: &[Entry], model: &compose::Model, boot: &Boot) -> Vec
     out
 }
 
+/// Each service's main build context on THIS machine.
+fn own_contexts(model: &compose::Model, boot: &Boot) -> BTreeMap<String, PathBuf> {
+    model
+        .services
+        .iter()
+        .filter_map(|(name, service)| {
+            let ctx = service.build.as_ref()?.context.as_deref()?;
+            Some((name.clone(), boot.back(ctx)?))
+        })
+        .collect()
+}
+
 /// Every path in the footprint for a reason other than a build.
-fn pinned_paths(entries: &[Entry]) -> Vec<PathBuf> {
+///
+/// Except a watch path inside its own service's build context: `compose
+/// watch` ignores what that build's ignore file drops — the file docker's
+/// build reads, `<dockerfile>.dockerignore` first. Read from Compose's
+/// source (`watch.LoadDockerIgnore`, a symbol in the v5.5.0 binary), not
+/// measured. So that context
+/// already narrows it exactly as compose will. Pinned, the common `rebuild`
+/// of the context root would switch its `.dockerignore` off and send
+/// `node_modules`. Anywhere else — no build, another service's context, a
+/// named context — nothing compose consults narrows a watch path, so it is
+/// pinned like a bind mount, and a watch path that CONTAINS its own
+/// context is pinned whole: a few extra bytes rather than a missed file.
+fn pinned_paths(entries: &[Entry], own_contexts: &BTreeMap<String, PathBuf>) -> Vec<PathBuf> {
+    let narrowed_by_own_build = |e: &Entry| {
+        e.why == Why::Watch
+            && own_contexts
+                .get(&e.service)
+                .is_some_and(|ctx| e.local.starts_with(ctx))
+    };
     let mut out: Vec<PathBuf> = entries
         .iter()
-        .filter(|e| e.why != Why::Build)
+        .filter(|e| e.why != Why::Build && !narrowed_by_own_build(e))
         .map(|e| e.local.clone())
         .collect();
     out.sort();
@@ -876,7 +963,7 @@ fn model_failure(boot_rel_dir: &str, ssh: &Ssh, boot: &Boot, stderr: &str) -> an
         .lines()
         .filter(|l| !l.trim().is_empty())
         .take(6)
-        .map(|l| l.replace(&boot.abs, ""))
+        .map(|l| l.replace(&boot.abs, "").replace(&boot.resolved, ""))
         .collect::<Vec<_>>()
         .join("\n    ");
     let named: Vec<String> = missing_local_paths(stderr, boot)
@@ -915,12 +1002,14 @@ fn model_failure(boot_rel_dir: &str, ssh: &Ssh, boot: &Boot, stderr: &str) -> an
     .into_err()
 }
 
-fn split_two(stdout: &str) -> (&str, &str) {
+fn split_markers(stdout: &str) -> (&str, &str, &str) {
     let after_root = stdout
         .split_once("==ULAK:root==")
         .map(|(_, r)| r)
         .unwrap_or("");
-    after_root.split_once("==ULAK:model==").unwrap_or(("", ""))
+    let (head, model) = after_root.split_once("==ULAK:model==").unwrap_or(("", ""));
+    let (root, resolved) = head.split_once("==ULAK:resolved==").unwrap_or((head, ""));
+    (root, resolved, model)
 }
 
 // ─── cache ──────────────────────────────────────────────────────────
@@ -1309,9 +1398,7 @@ mod tests {
 
     #[test]
     fn back_mapping_survives_any_number_of_dot_dots() {
-        let boot = Boot {
-            abs: "/home/dev/.ulak/workspaces/ab/bootstrap".into(),
-        };
+        let boot = Boot::at("/home/dev/.ulak/workspaces/ab/bootstrap");
         // A sibling reference climbs out of the compose file's dir but
         // NEVER out of the bootstrap root — that is the whole design.
         assert_eq!(
@@ -1400,7 +1487,7 @@ mod tests {
             "a bind mount is not a build context and nothing narrows it"
         );
         assert_eq!(
-            pinned_paths(&[mount]),
+            pinned_paths(&[mount], &BTreeMap::new()),
             vec![PathBuf::from("/repo")],
             "…it is pinned instead, so no other build's ignore file can touch it"
         );
@@ -1438,7 +1525,7 @@ mod tests {
 
     #[test]
     fn missing_paths_are_extracted_from_compose_prose() {
-        let boot = Boot { abs: "/b".into() };
+        let boot = Boot::at("/b");
         let stderr = "env file /b/Users/me/repo/missing.env not found: stat \
                       /b/Users/me/repo/missing.env: no such file or directory";
         assert_eq!(
@@ -1478,7 +1565,7 @@ mod tests {
             PathBuf::from("/repo/vendor/Dockerfile"),
         )]);
         let contexts = build_contexts(&entries, &dockerfiles);
-        let pinned = pinned_paths(&entries);
+        let pinned = pinned_paths(&entries, &BTreeMap::new());
 
         // Five builds from one root are ONE thing to filter by.
         assert_eq!(
@@ -1523,7 +1610,7 @@ mod tests {
         std::fs::write(repo.join("libs/.dockerignore"), "build-cache\n").unwrap();
         std::fs::write(repo.join(".dockerignore"), "libs\nnotes\n").unwrap();
         let shared = tmp.path().join("shared");
-        let boot = Boot { abs: "/b".into() };
+        let boot = Boot::at("/b");
         let on_boot = |p: &Path| format!("/b{}", p.display());
         let model = compose::parse_model(
             &serde_json::json!({"services": {"api": {"build": {
@@ -1583,7 +1670,10 @@ mod tests {
                 (shared.clone(), None),
             ]
         );
-        let filter = BuildFilter::new(&contexts, &pinned_paths(&entries));
+        let filter = BuildFilter::new(
+            &contexts,
+            &pinned_paths(&entries, &own_contexts(&model, &boot)),
+        );
         use crate::dockerignore::Verdict;
         assert_eq!(
             filter.verdict(&repo.join("libs/util.rs"), false),
@@ -1626,7 +1716,7 @@ mod tests {
         std::fs::write(repo.join("api/Dockerfile"), "FROM scratch\n").unwrap();
         std::fs::write(repo.join("api/Dockerfile.dockerignore"), "assets\ncache\n").unwrap();
         std::fs::write(repo.join(".dockerignore"), "cache\n").unwrap();
-        let boot = Boot { abs: "/b".into() };
+        let boot = Boot::at("/b");
         let on_boot = |p: &Path| format!("/b{}", p.display());
         let model = compose::parse_model(
             &serde_json::json!({"services": {
@@ -1654,7 +1744,10 @@ mod tests {
                 (repo.join("web"), Some(repo.join("web/Dockerfile"))),
             ]
         );
-        let filter = BuildFilter::new(&contexts, &pinned_paths(&entries));
+        let filter = BuildFilter::new(
+            &contexts,
+            &pinned_paths(&entries, &own_contexts(&model, &boot)),
+        );
         use crate::dockerignore::Verdict;
         assert_eq!(
             filter.verdict(&repo.join("assets"), true),
@@ -1667,6 +1760,237 @@ mod tests {
                 Verdict::Drop { .. }
             ),
             "both builds drop it"
+        );
+    }
+
+    /// `develop.watch` as compose resolves it, end to end through
+    /// `assemble`: every action's local path travels and is watched, a
+    /// server path stays the server's, and only the watching service's
+    /// OWN build ignore file narrows what it watches — another service's
+    /// never does.
+    #[test]
+    fn develop_watch_paths_travel_and_only_their_own_build_narrows_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let shared = tmp.path().join("shared");
+        for dir in [
+            "web/src",
+            "web/public",
+            "web/node_modules/left-pad",
+            "api/fixtures",
+            "api/cache",
+            "hooks",
+        ] {
+            std::fs::create_dir_all(repo.join(dir)).unwrap();
+        }
+        std::fs::create_dir_all(shared.join("conf")).unwrap();
+        std::fs::write(repo.join("web/src/app.js"), "x").unwrap();
+        std::fs::write(repo.join("web/node_modules/left-pad/i.js"), "x").unwrap();
+        std::fs::write(repo.join("web/.dockerignore"), "node_modules\n").unwrap();
+        std::fs::write(repo.join("api/.dockerignore"), "fixtures\ncache\n").unwrap();
+        std::fs::write(repo.join("api/fixtures/seed.sql"), "x").unwrap();
+        std::fs::write(repo.join("hooks/post.sh"), "x").unwrap();
+        std::fs::write(shared.join("conf/app.toml"), "x").unwrap();
+        // The bootstrap root behind a symlink: compose spells watch paths
+        // with it resolved (`/rb`) and everything else without (`/b`).
+        let boot = Boot {
+            abs: "/b".into(),
+            resolved: "/rb".into(),
+        };
+        let on_boot = |p: &Path| format!("/b{}", p.display());
+        let resolved = |p: &Path| format!("/rb{}", p.display());
+        let watch =
+            |action: &str, p: &Path| serde_json::json!({"action": action, "path": resolved(p)});
+        let model_json = serde_json::json!({"services": {
+            "web": {
+                "build": {"context": on_boot(&repo.join("web"))},
+                "volumes": [{"type": "bind", "source": on_boot(&repo.join("web/public")), "target": "/p"}],
+                "develop": {"watch": [
+                    watch("sync", &repo.join("web/src")),
+                    watch("rebuild", &repo.join("web")),
+                    watch("rebuild", &repo.join("web/package.json")),
+                    watch("sync", &repo.join("web/public")),
+                    watch("sync+restart", &shared.join("conf")),
+                    {"action": "restart", "path": "/srv/abs"},
+                ]}
+            },
+            "api": {"build": {"context": on_boot(&repo.join("api"))}},
+            "seeder": {"image": "postgres", "develop": {"watch": [
+                watch("sync", &repo.join("api/fixtures")),
+                watch("sync+exec", &repo.join("hooks")),
+            ]}}
+        }})
+        .to_string();
+        let model = compose::parse_model(&model_json).unwrap();
+        let f = assemble(&model, &boot, &model_json, Vec::new());
+
+        assert_eq!(
+            f.server_refs
+                .iter()
+                .map(|r| (r.source.as_str(), r.why))
+                .collect::<Vec<_>>(),
+            [("/srv/abs", Why::Watch)],
+            "an absolute watch path compose did not resolve here is the server's"
+        );
+        let watched: BTreeSet<(PathBuf, bool, bool)> = {
+            let (mut e, mut s) = (Vec::new(), Vec::new());
+            model_entries(&model, &boot, &mut e, &mut s);
+            e.into_iter()
+                .filter(|e| e.why == Why::Watch)
+                .inspect(|e| assert!(!e.writable))
+                .map(|e| (e.local, e.is_dir, e.exists))
+                .collect()
+        };
+        assert_eq!(
+            watched,
+            BTreeSet::from([
+                (repo.join("web/src"), true, true),
+                (repo.join("web"), true, true),
+                // Not here yet, so read as a file: its parent is watched.
+                (repo.join("web/package.json"), false, false),
+                (repo.join("web/public"), true, true),
+                (shared.join("conf"), true, true),
+                (repo.join("api/fixtures"), true, true),
+                (repo.join("hooks"), true, true),
+            ])
+        );
+
+        // Deduplicated with the build contexts and the bind mount: a
+        // context swallows every watch path inside it, whoever watches.
+        assert_eq!(f.anchor, tmp.path());
+        assert_eq!(
+            f.sync_dirs(),
+            [
+                repo.join("api"),
+                repo.join("hooks"),
+                repo.join("web"),
+                shared.join("conf"),
+            ]
+        );
+        assert_eq!(
+            f.watch_dirs(),
+            [
+                repo.join("api"),
+                repo.join("hooks"),
+                repo.join("web"),
+                shared.join("conf"),
+            ]
+        );
+        assert!(f.filter_rules().iter().any(|r| r == "+ /shared/conf/***"));
+
+        // Pinned: the seeder watches paths in api's context; web's bind
+        // mount; web's sibling outside its context. Not pinned: web's
+        // watch paths inside web's own context.
+        assert_eq!(
+            f.pinned,
+            [
+                repo.join("api/fixtures"),
+                repo.join("hooks"),
+                repo.join("web/public"),
+                shared.join("conf"),
+            ]
+        );
+        use crate::dockerignore::Verdict;
+        let filter = f.build_filter();
+        assert_eq!(
+            filter.verdict(&repo.join("api/fixtures/seed.sql"), false),
+            Verdict::Keep,
+            "api's .dockerignore must not eat what the seeder watches"
+        );
+        assert!(
+            matches!(
+                filter.verdict(&repo.join("api/cache"), true),
+                Verdict::Drop { .. }
+            ),
+            "…while it still narrows the rest of api's context"
+        );
+        assert!(
+            matches!(
+                filter.verdict(&repo.join("web/node_modules"), true),
+                Verdict::Drop { .. }
+            ),
+            "`rebuild` on its own context root leaves that context's .dockerignore in charge"
+        );
+        assert_eq!(
+            filter.verdict(&repo.join("web/src/app.js"), false),
+            Verdict::Keep
+        );
+    }
+
+    /// The cost side of pinning, named: a watch path that CONTAINS its
+    /// service's context, or a service with no build, has nothing compose
+    /// would narrow it by, so it switches off every ignore file under it.
+    #[test]
+    fn a_watch_path_outside_its_own_build_is_pinned_whole() {
+        let mut around = entry("/repo", true);
+        around.why = Why::Watch;
+        around.service = "web".into();
+        let mut inside = entry("/repo/web/src", true);
+        inside.why = Why::Watch;
+        inside.service = "web".into();
+        let mut other = entry("/repo/web/src", true);
+        other.why = Why::Watch;
+        other.service = "seeder".into();
+        let own = BTreeMap::from([("web".to_string(), PathBuf::from("/repo/web"))]);
+        assert_eq!(
+            pinned_paths(&[around.clone(), inside.clone()], &own),
+            [PathBuf::from("/repo")]
+        );
+        assert_eq!(pinned_paths(&[inside.clone()], &own), Vec::<PathBuf>::new());
+        assert_eq!(
+            pinned_paths(&[other], &own),
+            [PathBuf::from("/repo/web/src")],
+            "another service's context is not the watcher's own"
+        );
+        assert_eq!(
+            pinned_paths(&[inside], &BTreeMap::new()),
+            [PathBuf::from("/repo/web/src")],
+            "a service without a build has no ignore file compose consults"
+        );
+    }
+
+    /// `RESOLVED_ROOT` against a real tree with two symlinks on the way
+    /// down: compose resolves the FIRST and leaves the second as typed
+    /// (Compose v5.5.0: `/tmp/…/link/api` came back `/private/tmp/…/link/api`),
+    /// and the script has to print that same spelling — not `pwd`'s,
+    /// which resolves none, nor `pwd -P`'s, which resolves both.
+    #[test]
+    fn the_resolved_bootstrap_root_follows_composes_first_symlink_rule() {
+        let tmp = tempfile::tempdir().unwrap();
+        // The tempdir itself may sit under a symlink (`/var` on macOS);
+        // start from its physical path so the first link is ours.
+        let base = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(base.join("real/inner-real/boot")).unwrap();
+        std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
+        std::os::unix::fs::symlink(base.join("real/inner-real"), base.join("real/inner-link"))
+            .unwrap();
+        let run = |dir: &Path| {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!(
+                    "cd {} && {RESOLVED_ROOT}",
+                    sh_quote(&dir.to_string_lossy())
+                ))
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .trim_end()
+                .to_string()
+        };
+        assert_eq!(
+            run(&base.join("link/inner-link/boot")),
+            format!("{}/inner-link/boot", base.join("real").display())
+        );
+        assert_eq!(
+            run(&base.join("real/inner-real/boot")),
+            format!("{}", base.join("real/inner-real/boot").display()),
+            "no symlink: the logical path itself"
+        );
+        assert_eq!(
+            split_markers("==ULAK:root==\n/b\n==ULAK:resolved==\n/rb\n==ULAK:model==\n{}"),
+            ("\n/b\n", "\n/rb\n", "\n{}")
         );
     }
 

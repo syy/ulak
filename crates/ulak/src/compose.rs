@@ -98,6 +98,74 @@ pub struct Service {
     pub ports: Vec<Port>,
     #[serde(default)]
     pub network_mode: Option<String>,
+    /// `develop:` as compose resolved it, or None when it is absent or in
+    /// a shape this does not read — a model that cannot be read stops
+    /// every command, and `develop` only ever adds paths.
+    #[serde(default, deserialize_with = "lenient")]
+    pub develop: Option<Develop>,
+}
+
+/// The `develop:` section; only `watch` is read.
+#[derive(Debug, Default, Deserialize)]
+pub struct Develop {
+    #[serde(default, deserialize_with = "watch_rules")]
+    pub watch: Vec<WatchRule>,
+}
+
+/// One `develop.watch` rule. Only the path is read: every action —
+/// `sync`, `rebuild`, `restart`, `sync+restart`, `sync+exec` — needs the
+/// path on the server, because `compose watch` runs there and watches the
+/// workspace copy.
+///
+/// Measured on Compose v5.5.0 with `docker compose config --format json`
+/// over one rule per action plus `path: /etc/abs` and `path: ~/home-thing`:
+/// every relative path came back ABSOLUTE, an absolute one stayed
+/// absolute, and `~` expanded to the resolving machine's home — so the
+/// back-mapping in `footprint` tells local from server exactly as it
+/// does for a bind mount. Unlike the build context, named context and
+/// bind source measured beside it, though, compose also replaced the
+/// FIRST symlink component of each watch path with its target
+/// (compose-go's `utils.ResolveSymbolicLink`): run from `/tmp/p/link` with
+/// `link → real`, watch paths came back `/private/tmp/p/link/…`; run from
+/// `/private/tmp/p/link`, they came back `/private/tmp/p/real/…` while
+/// the context kept `link`, and a symlink below that stayed as typed.
+/// `footprint::Boot` carries that spelling of the bootstrap root too.
+/// `ignore`, `include`, `target` and `exec` come back as typed and are
+/// not read: they choose what compose copies INTO the container, while
+/// the workspace has to hold whatever compose may pick. A list `path:`
+/// is refused by v5.5.0 (`path must be a string`), so a non-string path
+/// is skipped rather than failing the model.
+#[derive(Debug, Default, PartialEq)]
+pub struct WatchRule {
+    pub path: Option<String>,
+}
+
+/// A value in a shape this does not understand reads as absent.
+fn lenient<'de, D, T>(de: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    Ok(serde_json::from_value(serde_json::Value::deserialize(de)?).ok())
+}
+
+fn watch_rules<'de, D>(de: D) -> Result<Vec<WatchRule>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match serde_json::Value::deserialize(de)? {
+        serde_json::Value::Array(items) => items
+            .iter()
+            .filter_map(serde_json::Value::as_object)
+            .map(|rule| WatchRule {
+                path: rule
+                    .get("path")
+                    .and_then(|p| p.as_str())
+                    .map(str::to_string),
+            })
+            .collect(),
+        _ => Vec::new(),
+    })
 }
 
 /// Ports as `config --format json` emits them (long syntax).
@@ -569,6 +637,7 @@ pub enum RefKind {
     Config,
     Secret,
     Build,
+    Watch,
 }
 
 /// One `external: true` network or volume, with the name compose will
@@ -652,6 +721,18 @@ pub fn local_refs(model: &Model) -> Vec<LocalRef> {
                     writable: false,
                 });
             }
+        }
+        // `compose watch` runs on the server against the workspace copy,
+        // so a path it watches has to be there whatever the action. Only
+        // the local side writes it: the container never writes back.
+        let watched = service.develop.iter().flat_map(|d| &d.watch);
+        for source in watched.filter_map(|w| w.path.as_deref()) {
+            refs.push(LocalRef {
+                service: name.clone(),
+                kind: RefKind::Watch,
+                source: source.to_string(),
+                writable: false,
+            });
         }
     }
     for (name, cfg) in &model.configs {
@@ -819,6 +900,90 @@ mod tests {
         )
         .unwrap();
         assert_eq!(local_refs(&m).len(), 1);
+    }
+
+    /// Every watch action names a path the server-side `compose watch`
+    /// reads, so each one is a reference — alongside, never instead of,
+    /// the bind mounts and builds of the same service. The JSON is the
+    /// shape Compose v5.5.0 printed, `exec: {command: null}` included.
+    #[test]
+    fn every_develop_watch_action_references_its_path() {
+        let m = parse_model(
+            r#"{"services": {
+                 "web": {
+                   "build": {"context": "/w/repo/web"},
+                   "volumes": [{"type": "bind", "source": "/w/repo/web/public", "target": "/p"}],
+                   "develop": {"watch": [
+                     {"path": "/w/repo/web/src", "action": "sync", "target": "/app/src",
+                      "exec": {"command": null}, "ignore": ["node_modules/"]},
+                     {"path": "/w/repo/web/package.json", "action": "rebuild",
+                      "exec": {"command": null}},
+                     {"path": "/w/shared/conf", "action": "sync+restart", "target": "/etc/conf",
+                      "exec": {"command": null}},
+                     {"path": "/w/repo/hooks", "action": "sync+exec", "target": "/hooks",
+                      "exec": {"command": ["echo", "hi"]}},
+                     {"path": "/w/repo/web", "action": "rebuild", "exec": {"command": null}}
+                   ]}
+                 },
+                 "db": {"image": "postgres"}
+               }}"#,
+        )
+        .unwrap();
+        let refs = local_refs(&m);
+        let watched: Vec<&str> = refs
+            .iter()
+            .filter(|r| r.kind == RefKind::Watch)
+            .inspect(|r| {
+                assert_eq!(r.service, "web");
+                assert!(
+                    !r.writable,
+                    "the container never writes a watched path back"
+                );
+            })
+            .map(|r| r.source.as_str())
+            .collect();
+        assert_eq!(
+            watched,
+            [
+                "/w/repo/web/src",
+                "/w/repo/web/package.json",
+                "/w/shared/conf",
+                "/w/repo/hooks",
+                "/w/repo/web",
+            ]
+        );
+        // The build and the bind mount it overlaps are still reported for
+        // their own reasons; collapsing them is the footprint's job.
+        assert!(
+            refs.iter()
+                .any(|r| r.kind == RefKind::Build && r.source == "/w/repo/web")
+        );
+        assert!(
+            refs.iter()
+                .any(|r| r.kind == RefKind::Volume && r.source == "/w/repo/web/public")
+        );
+        assert_eq!(refs.len(), 7);
+    }
+
+    /// `develop` only ever adds paths, so a shape this does not read
+    /// must cost those paths and nothing else.
+    #[test]
+    fn an_unreadable_develop_section_still_reads_the_model() {
+        for develop in [
+            "null",
+            "7",
+            r#"{"watch": null}"#,
+            r#"{"watch": "./src"}"#,
+            r#"{"watch": [7, {"action": "rebuild"}, {"path": ["/w/a", "/w/b"]}, {"path": null}]}"#,
+        ] {
+            let m = parse_model(&format!(
+                r#"{{"services": {{"a": {{"build": {{"context": "/w/a"}}, "develop": {develop}}}}}}}"#
+            ))
+            .unwrap_or_else(|e| panic!("{develop}: {e}"));
+            let refs = local_refs(&m);
+            assert_eq!(refs.len(), 1, "{develop}");
+            assert_eq!(refs[0].kind, RefKind::Build, "{develop}");
+        }
     }
 
     #[test]
