@@ -2550,7 +2550,26 @@ fn push_and_claim(
                         }
                         for_rsync = rest;
                     }
-                    Sent::Unavailable | Sent::Lost => {}
+                    Sent::Unavailable | Sent::Lost => {
+                        // A dead channel must not silently downgrade a
+                        // `--keep-local` conflict choice to unguarded
+                        // rsync: hold those names so `fail_unresolved`
+                        // reports them and asks the user to retry.
+                        if !survey.overwrite.is_empty() {
+                            for_rsync.retain(|p| {
+                                if survey.overwrite.contains_key(p) {
+                                    ui::warn(&format!(
+                                        "{p}: could not send over the persistent channel; both copies are preserved"
+                                    ));
+                                    held.push(p.clone());
+                                    survey.conflicts.insert(p.clone());
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                        }
+                    }
                 }
             }
         }

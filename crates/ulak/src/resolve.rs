@@ -8,9 +8,12 @@
 //! file already has a direction, and a deletion on either end is never a
 //! conflict. A kept local copy goes through the one push with the
 //! server copy AS SURVEYED standing in for its ancestor
-//! (`Survey::overwrite`), so it is guarded, claimed and recorded like any
-//! send, and held again if the server moved since. The stand-in is never
-//! written to the common record. A kept server copy comes home over the
+//! (`Survey::overwrite`), so over the persistent channel it is guarded,
+//! claimed and recorded like any send, and held again if the server
+//! moved since (a lost or unavailable channel holds it rather than
+//! downgrading to unguarded rsync; files that do not fit the channel,
+//! such as > 1 MiB, still go via rsync with its concurrent-edit limit).
+//! The stand-in is never written to the common record. A kept server copy comes home over the
 //! channel alone and lands under the survey's local stamp (`take_theirs`);
 //! the pull's `--update` would silently keep a newer local edit. Either
 //! way the record advances only on a receipt or an observed agreement,

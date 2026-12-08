@@ -233,10 +233,22 @@ impl TextView {
                 self.scroll = self.lines.len().saturating_sub(page);
             }
             Subject::Container(_) => {
-                self.lines = pretty(text).lines().map(str::to_string).collect();
-                if let Some(summary) = engine::parse_inspected(text) {
-                    self.other = std::mem::replace(&mut self.lines, summary_lines(&summary));
-                    self.format = Format::Summary;
+                let raw: Vec<String> = pretty(text).lines().map(str::to_string).collect();
+                match engine::parse_inspected(text) {
+                    Some(summary) => {
+                        self.lines = summary_lines(&summary);
+                        self.other = raw;
+                        self.format = Format::Summary;
+                    }
+                    None if text.trim_start().starts_with(['[', '{']) => {
+                        self.lines = vec![
+                            "summary unavailable for this inspect output — press v for raw JSON"
+                                .to_string(),
+                        ];
+                        self.other = raw;
+                        self.format = Format::Summary;
+                    }
+                    None => self.lines = raw,
                 }
             }
             _ => self.lines = pretty(text).lines().map(str::to_string).collect(),
@@ -908,6 +920,18 @@ mod tests {
         assert_eq!(view.format, Format::Json);
         assert_eq!(view.lines, ["Error: No such container"]);
         assert!(!view.swap());
+
+        // Unparseable JSON fails closed to a placeholder so env values stay hidden until `v`.
+        let mut view = TextView::default();
+        view.land(
+            &Subject::Container("x".into()),
+            r#"{"Config":{"Env":["SECRET=topsecret"]}}"#,
+        );
+        assert_eq!(view.format, Format::Summary);
+        assert!(view.lines.iter().all(|l| !l.contains("topsecret")));
+        assert!(view.swap());
+        assert_eq!(view.format, Format::Json);
+        assert!(view.lines.iter().any(|l| l.contains("topsecret")));
     }
 
     #[test]

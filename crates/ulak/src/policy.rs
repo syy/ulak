@@ -250,11 +250,12 @@ pub fn plan_eval(root: &Path, cwd: &Path, argv: &[String], words: &Words) -> Res
                 .now("Buildx appends .rego to the name: -f Dockerfile reads Dockerfile.rego")
                 .into_err());
             }
-            if !file.starts_with(root) {
+            let real_file = file.canonicalize().unwrap_or_else(|_| file.clone());
+            if !file.starts_with(root) || !real_file.starts_with(root) {
                 return Err(fail!(
                     "{} {raw} reads {}, outside this workspace {}",
                     flag.typed,
-                    file.display(),
+                    real_file.display(),
                     root.display()
                 )
                 .now("Ulak carries files under the workspace only; moving its root for one policy would re-lay the whole server copy")
@@ -622,5 +623,23 @@ mod tests {
         );
         assert_eq!(fp.pinned, vec![file]);
         assert!(footprint(&cwd, &cwd, None).whole_anchor);
+    }
+
+    #[test]
+    fn a_symlinked_policy_file_pointing_outside_the_workspace_is_refused() {
+        let (_t, root) = repo();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.rego");
+        std::fs::write(&secret, "package docker\n").unwrap();
+        let link = root.join("app/escape.rego");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        let err = eval(
+            &root.join("app"),
+            &["buildx", "policy", "eval", "-f", "escape", "."],
+        )
+        .unwrap_err();
+        let msg = crate::ui::flatten(&err);
+        assert!(msg.contains("outside this workspace"), "{msg}");
+        assert!(msg.contains("-f - <"), "{msg}");
     }
 }
