@@ -635,6 +635,9 @@ impl World {
             Effect::Fetch { req, argv } => {
                 feed::fetch(req, self.quiet.clone(), argv, self.out.clone())
             }
+            Effect::ServiceLog { req } => {
+                feed::service_log(req, crate::app::SERVICE_LOG_LINES, self.out.clone())
+            }
             Effect::Poke(want) => self.poller.poke(want),
             Effect::Interest(want) => self.poller.interest(want),
             Effect::Open(url) => {

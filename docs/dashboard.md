@@ -41,9 +41,12 @@ Press `?` for the full list. The ones you need first:
 | `⏎` | Logs of a container; fold a stack; inspect an image, volume or network |
 | `l` | On a stack: every container's logs, merged by time |
 | `e` | A shell inside the container (`bash` where the image has it, else `sh`) |
+| `i` | Inspect a container: its ports, mounts and variables; `v` shows the raw `docker inspect` |
 | `s` `r` `p` `K` | Stop or start, restart, pause or resume, kill |
 | `d` `P` | Delete the selected item; prune the tab's unused ones — both ask first |
 | `u` `D` `S` | `compose up -d`, `compose down` (asks first), sync now |
+| `B` `p` | On a stack: `compose up -d --build`, `compose pull` |
+| `L` | On the Ulak tab: the background service's log |
 | `o` `y` | Open its forwarded `localhost` port in a browser, or list several; copy its id |
 | `/` | Filter the list; in logs and inspect, search (`n` older, `N` newer) |
 | `:` | Run any `ulak docker …` command and watch its output |
@@ -75,6 +78,32 @@ says how many newer lines are waiting. On a stack, `l` merges every
 container's lines by time, each in its own colour:
 
 ![ulak ui: a stack's logs merged by time, searched for timeout](images/dashboard-logs.svg)
+
+A container's `2 Inspect` pane opens on a summary: the ports it publishes
+and where, what is mounted where (read-only ones say so), and the names of
+the variables it was handed. Their values are hidden there, the rule the
+audit trail keeps, since a summary is what ends up on a shared screen; `v`
+swaps in the raw `docker inspect` document, values and all, and back.
+
+`B` and `p` on a stack run `ulak docker compose up -d --build` and
+`ulak docker compose pull` with its own Compose flags, as `u` runs `up -d`,
+so they do what typing them would; the task list shows the build or the
+pull. On the
+Containers tab `P` stays the tab's prune; `p` is the stack's pull, as it is
+an image's on the Images tab.
+
+`L` on the Ulak tab shows the last 2,000 lines of the background service's
+log, newest at the bottom: what each stack's sync moved and every warning
+the service raised, such as a sync that failed or a stack it could not
+keep up. The files a sync held as conflicts are in the stack's preview on
+the same tab. `/` searches the log and `L` reads it again; `ulak service
+logs -f` follows it in a terminal.
+
+The header names the server's Docker version, CPUs, memory and the disk
+Docker keeps its data on. When that disk has under 10 GiB free, or under a
+tenth of its size, it reads `⚠ low disk` in red. A narrow window drops the
+other facts first and then shortens the warning, rather than losing it; the
+Ulak tab gives it a line of its own and adds that builds may fail.
 
 A container's `3 Stats` pane charts its last two minutes of CPU and memory,
 one sample a second:

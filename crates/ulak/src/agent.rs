@@ -665,14 +665,7 @@ const TAIL_CHUNK: u64 = 64 * 1024;
 /// went away (`| head`) ends the command as successfully as Ctrl-C does.
 pub fn logs(lines: usize, follow: bool) -> Result<ExitCode> {
     let path = log_file()?;
-    let file = match File::open(&path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let installed = kind().and_then(unit_path).is_ok_and(|unit| unit.exists());
-            return Err(no_log(&path, installed));
-        }
-        Err(e) => return Err(unreadable_log(&path, &e)),
-    };
+    let file = open_log(&path)?;
     let stop = Arc::new(AtomicBool::new(false));
     if follow {
         // Ctrl-C and a polite kill end the loop at its next look instead
@@ -693,6 +686,27 @@ pub fn logs(lines: usize, follow: bool) -> Result<ExitCode> {
         Ok(()) => Ok(ExitCode::SUCCESS),
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(ExitCode::SUCCESS),
         Err(e) => Err(unreadable_log(&path, &e)),
+    }
+}
+
+/// The last `lines` of the service's log, as `ulak service logs` prints
+/// them and with its errors: what the dashboard's `L` shows.
+pub fn log_tail(lines: usize) -> Result<Vec<u8>> {
+    let path = log_file()?;
+    let mut file = open_log(&path)?;
+    tail_in(&mut file, lines)
+        .map(|(tail, _)| tail)
+        .map_err(|e| unreadable_log(&path, &e))
+}
+
+fn open_log(path: &Path) -> Result<File> {
+    match File::open(path) {
+        Ok(file) => Ok(file),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let installed = kind().and_then(unit_path).is_ok_and(|unit| unit.exists());
+            Err(no_log(path, installed))
+        }
+        Err(e) => Err(unreadable_log(path, &e)),
     }
 }
 

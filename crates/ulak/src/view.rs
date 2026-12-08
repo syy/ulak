@@ -13,7 +13,9 @@
 //! squeezed into unreadable stubs. A list that does not fit keeps its
 //! first items whole and accounts for the rest: a row's ports count them
 //! (`+3`) and `o` lists them all; the footer drops its last keys, never
-//! `?` or `q`, because help names every key.
+//! `?` or `q`, because help names every key; the header's server facts
+//! drop from the end too, never a warning (`header_facts`), because low
+//! disk is the one there worth acting on.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -26,8 +28,8 @@ use ratatui::widgets::{
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{
-    App, Detail, Group, History, Hits, Link, LogView, Overlay, Pane, PortKey, Ports, Prompt, Row,
-    Screen, Sel, Subject, TABS, Tab, TaskView, Tone,
+    App, Detail, Format, Group, History, Hits, Link, LogView, Overlay, Pane, PortKey, Ports,
+    Prompt, Row, Screen, Sel, Subject, TABS, Tab, TaskView, Tone,
 };
 use crate::engine::{self, Container, Tone as Dot};
 use crate::verbs::Install;
@@ -170,29 +172,67 @@ fn header(f: &mut Frame, area: Rect, app: &App) {
             Style::new().fg(BAD),
         )),
     }
-    let mut right: Vec<String> = Vec::new();
-    if let Some(info) = &app.info {
-        right.push(format!("Docker {}", info.version));
-        right.push(format!("{} CPU", info.ncpu));
-        right.push(gib(info.mem));
-    }
-    if let Some(disk) = &app.disk {
-        right.push(format!("{} free", gib(disk.free_kb.saturating_mul(1024))));
-    }
     let left_width: usize = left.iter().map(|s| s.width()).sum();
-    let mut right_text = right.join(" · ");
-    while !right_text.is_empty() && left_width + right_text.width() + 2 > area.width as usize {
-        right.pop();
-        right_text = right.join(" · ");
-    }
+    let facts = header_facts(app, (area.width as usize).saturating_sub(left_width + 2));
     f.render_widget(Paragraph::new(Line::from(left)), area);
-    if !right_text.is_empty() {
+    if !facts.is_empty() {
+        let mut spans = Vec::new();
+        for (i, (text, warn)) in facts.into_iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::styled(" · ", dim()));
+            }
+            spans.push(if warn {
+                Span::styled(text, Style::new().fg(BAD).add_modifier(Modifier::BOLD))
+            } else {
+                Span::styled(text, dim())
+            });
+        }
+        spans.push(Span::raw(" "));
         f.render_widget(
-            Paragraph::new(Line::from(Span::styled(format!("{right_text} "), dim())))
-                .alignment(ratatui::layout::Alignment::Right),
+            Paragraph::new(Line::from(spans)).alignment(ratatui::layout::Alignment::Right),
             area,
         );
     }
+}
+
+/// The server's facts at the header's right, each with whether it warns,
+/// fitted into `room` cells. The least useful go first, but never a
+/// warning: low disk is the one fact there worth acting on.
+pub fn header_facts(app: &App, room: usize) -> Vec<(String, bool)> {
+    let mut facts: Vec<(String, bool)> = Vec::new();
+    if let Some(info) = &app.info {
+        facts.push((format!("Docker {}", info.version), false));
+        facts.push((format!("{} CPU", info.ncpu), false));
+        facts.push((gib(info.mem), false));
+    }
+    let mut short = None;
+    if let Some(disk) = &app.disk {
+        let free = gib(disk.free_kb.saturating_mul(1024));
+        facts.push(if disk.low() {
+            short = Some(format!("⚠ {free} free"));
+            (format!("⚠ low disk: {free} free"), true)
+        } else {
+            (format!("{free} free"), false)
+        });
+    }
+    let width = |facts: &[(String, bool)]| {
+        facts.iter().map(|(t, _)| t.width()).sum::<usize>() + 3 * facts.len().saturating_sub(1)
+    };
+    while let Some(i) = facts.iter().rposition(|(_, warn)| !warn)
+        && width(&facts) > room
+    {
+        facts.remove(i);
+    }
+    // Only the warning is left, and it does not fit: say less of it.
+    if width(&facts) > room
+        && let (Some(short), Some(last)) = (short, facts.last_mut())
+    {
+        last.0 = short;
+    }
+    if width(&facts) > room {
+        facts.clear();
+    }
+    facts
 }
 
 fn tab_count(app: &App, tab: Tab) -> Option<usize> {
@@ -1095,21 +1135,29 @@ fn project_tab(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
         None => app.dest.clone(),
     };
     let mut server_line = vec![Span::styled(" server   ", bold()), Span::raw(server)];
+    let mut warning = None;
     if let Some(d) = &app.disk {
-        server_line.push(Span::styled(
-            format!(
-                " · disk {} free of {}",
-                gib(d.free_kb.saturating_mul(1024)),
-                gib(d.total_kb.saturating_mul(1024))
-            ),
-            if d.free_kb < 10 * 1024 * 1024 {
-                Style::new().fg(BAD)
-            } else {
-                dim()
-            },
-        ));
+        let free = gib(d.free_kb.saturating_mul(1024));
+        let total = gib(d.total_kb.saturating_mul(1024));
+        if d.low() {
+            // A line of its own: at the end of the server's it is the
+            // first thing a window cuts.
+            warning = Some(Line::from(vec![
+                Span::styled(" disk     ", bold()),
+                Span::styled(
+                    format!("⚠ low disk: {free} free of {total} — builds may fail"),
+                    Style::new().fg(BAD),
+                ),
+            ]));
+        } else {
+            server_line.push(Span::styled(
+                format!(" · disk {free} free of {total}"),
+                dim(),
+            ));
+        }
     }
     lines.push(Line::from(server_line));
+    lines.extend(warning);
     f.render_widget(Paragraph::new(lines), top);
 
     let rows = app.rows();
@@ -1931,6 +1979,7 @@ pub fn wrap(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
 
 fn inspect_pane(f: &mut Frame, area: Rect, d: &Detail) {
     let text = &d.inspect;
+    text.page.set(area.height as usize);
     if text.loading {
         f.render_widget(
             Paragraph::new(Line::styled("  reading…", Style::new().fg(BUSY))),
@@ -1939,11 +1988,27 @@ fn inspect_pane(f: &mut Frame, area: Rect, d: &Detail) {
         return;
     }
     if let Some(err) = &text.error {
+        let what = if d.subject == Subject::ServiceLog {
+            "  cannot show the service log"
+        } else {
+            "  docker inspect failed"
+        };
+        // Wrapped: the step that fixes it comes last.
+        let mut lines = vec![Line::styled(what, Style::new().fg(BAD))];
+        lines.extend(
+            wrap_words(err, (area.width as usize).saturating_sub(4).max(20))
+                .into_iter()
+                .map(|l| Line::raw(format!("  {l}"))),
+        );
+        f.render_widget(Paragraph::new(lines), area);
+        return;
+    }
+    if text.lines.is_empty() && text.format == Format::Log {
         f.render_widget(
-            Paragraph::new(vec![
-                Line::styled("  docker inspect failed", Style::new().fg(BAD)),
-                Line::raw(format!("  {err}")),
-            ]),
+            Paragraph::new(Line::styled(
+                "  the service has not written anything yet",
+                dim(),
+            )),
             area,
         );
         return;
@@ -1955,7 +2020,11 @@ fn inspect_pane(f: &mut Frame, area: Rect, d: &Detail) {
         .skip(text.scroll)
         .take(area.height as usize)
         .map(|l| {
-            let line = json_line(l);
+            let line = match text.format {
+                Format::Json => json_line(l),
+                Format::Summary => summary_line(l),
+                Format::Log => Line::from(levels(vec![Span::raw(l.clone())])),
+            };
             match &term {
                 Some(t) if l.to_lowercase().contains(t.as_str()) => {
                     Line::from(highlight(line.spans, t))
@@ -1971,6 +2040,33 @@ fn inspect_pane(f: &mut Frame, area: Rect, d: &Detail) {
         text.lines.len() + area.height as usize - 1,
         text.scroll,
     );
+}
+
+/// One line of a container's summary (`app::summary_lines`): a section's
+/// heading, or an entry under it, whose hidden values are dimmed.
+fn summary_line(line: &str) -> Line<'static> {
+    if !line.starts_with(' ') {
+        return match line.split_once("  ") {
+            Some((title, note)) => Line::from(vec![
+                Span::styled(
+                    title.to_string(),
+                    Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("  {note}"), dim()),
+            ]),
+            None => Line::styled(
+                line.to_string(),
+                Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+        };
+    }
+    match line.strip_suffix("***") {
+        Some(name) => Line::from(vec![
+            Span::raw(name.to_string()),
+            Span::styled("***", dim()),
+        ]),
+        None => Line::raw(line.to_string()),
+    }
 }
 
 /// Colour one line of pretty-printed JSON: keys, strings, numbers and
@@ -2396,6 +2492,14 @@ pub fn hints(app: &App) -> Vec<(String, String)> {
                     out.push(h("t", "time"));
                 }
                 Pane::Inspect => {
+                    match d.inspect.format {
+                        Format::Summary => out.push(h("v", "raw JSON")),
+                        Format::Json if !d.inspect.other.is_empty() => out.push(h("v", "summary")),
+                        _ => {}
+                    }
+                    if d.subject == Subject::ServiceLog {
+                        out.push(h("L", "read again"));
+                    }
                     out.push(h("↑↓", "scroll"));
                     out.push(h("/", "search"));
                     out.push(h("n/N", "next/prev"));
@@ -2490,9 +2594,13 @@ pub fn hints(app: &App) -> Vec<(String, String)> {
             }
             // The tab's own verb, which needs no row. `B` is named beside
             // the build cache's numbers instead: one more hint here pushes
-            // `?` and `q` off a 100-column footer.
+            // `?` and `q` off a 100-column footer. A stack's `B` and `p`
+            // are left to help for the same reason.
             if matches!(app.tab, Tab::Images | Tab::Volumes | Tab::Networks) {
                 out.push(h("P", "prune"));
+            }
+            if app.tab == Tab::Project {
+                out.push(h("L", "service log"));
             }
             out.push(h("/", "filter"));
             out.push(h("tab", "next tab"));
@@ -3048,7 +3156,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("p · K", "pause / resume · kill"),
             ("d", "delete (asks first)"),
             ("o", "open its port, or pick one of several"),
-            ("i · y", "inspect · copy id"),
+            ("i · y", "inspect (v: raw JSON) · copy id"),
             ("a", "show / hide stopped"),
             ("P", "delete every stopped one (asks)"),
         ],
@@ -3056,10 +3164,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
     (
         "Stacks",
         &[
-            ("u", "compose up -d"),
+            ("u · B", "compose up -d · with --build"),
             ("D", "compose down (asks first)"),
-            ("S", "sync files now"),
-            ("c", "doctor (Ulak tab)"),
+            ("S · p", "sync files now · compose pull"),
+            ("c · L", "doctor · service log (Ulak tab)"),
             ("⏎ space", "fold / unfold"),
         ],
     ),
@@ -3727,6 +3835,136 @@ mod tests {
             text.contains("Everywhere") && text.contains("Destructive"),
             "{text}"
         );
+    }
+
+    fn with_disk(free_gib: u64, total_gib: u64) -> App {
+        let mut a = app();
+        a.info = Some(engine::Info {
+            version: "29.6.2".into(),
+            os: "Ubuntu 24.04.3 LTS".into(),
+            arch: "x86_64".into(),
+            ncpu: 4,
+            mem: 8 << 30,
+            ..engine::Info::default()
+        });
+        a.disk = Some(engine::Disk {
+            total_kb: total_gib << 20,
+            used_kb: (total_gib - free_gib) << 20,
+            free_kb: free_gib << 20,
+        });
+        a
+    }
+
+    #[test]
+    fn low_disk_warns_in_the_header_and_is_the_last_fact_a_narrow_one_drops() {
+        let roomy = with_disk(57, 80);
+        let text = render(&roomy, 110, 24);
+        let top = text.lines().next().unwrap();
+        assert!(
+            top.contains("57.0 GiB free") && !top.contains("low disk"),
+            "{top}"
+        );
+
+        let low = with_disk(3, 80);
+        let text = render(&low, 110, 24);
+        let top = text.lines().next().unwrap();
+        assert!(top.contains("Docker 29.6.2"), "{top}");
+        assert!(top.contains("⚠ low disk: 3.0 GiB free"), "{top}");
+        // A narrow header sheds the other facts first, never the warning.
+        assert_eq!(
+            header_facts(&low, 30),
+            [("⚠ low disk: 3.0 GiB free".to_string(), true)]
+        );
+        assert_eq!(
+            header_facts(&roomy, 13),
+            [("Docker 29.6.2".to_string(), false)]
+        );
+        let text = render(&low, 80, 24);
+        assert!(text.lines().next().unwrap().contains("low disk"), "{text}");
+        // Narrower still, it says less rather than nothing.
+        assert_eq!(
+            header_facts(&low, 16),
+            [("⚠ 3.0 GiB free".to_string(), true)]
+        );
+        let text = render(&low, 66, 24);
+        assert!(
+            text.lines().next().unwrap().contains("⚠ 3.0 GiB free"),
+            "{text}"
+        );
+        // The Ulak tab says it too, with what it costs.
+        let mut low = low;
+        low.on_key(key('5'), Instant::now());
+        let text = render(&low, 110, 24);
+        assert!(
+            text.contains("⚠ low disk: 3.0 GiB free of 80.0 GiB — builds may fail"),
+            "{text}"
+        );
+        assert!(text.contains("L service log"), "{text}");
+    }
+
+    #[test]
+    fn the_service_log_and_a_containers_summary_name_their_own_keys() {
+        let now = Instant::now();
+        let mut a = app();
+        a.on_key(key('5'), now);
+        let fx = a.on_key(key('L'), now);
+        let [crate::app::Effect::ServiceLog { req }] = fx[..] else {
+            panic!("{fx:?}");
+        };
+        a.on_msg(
+            crate::feed::Msg::Fetched {
+                req,
+                result: Ok("12:00:01 sync demo: 3 files\n12:00:02 ERROR conflict on app.py".into()),
+            },
+            now,
+        );
+        let text = render(&a, 110, 24);
+        assert!(text.contains("service log"), "{text}");
+        assert!(text.contains("ERROR conflict on app.py"), "{text}");
+        assert!(text.contains("L read again"), "{text}");
+        assert!(!text.contains("v raw JSON"), "{text}");
+        // No log yet is the first run's answer, and its fix is the last
+        // thing it says: wrapped, never cut.
+        let fx = a.on_key(key('L'), now);
+        let [crate::app::Effect::ServiceLog { req }] = fx[..] else {
+            panic!("{fx:?}");
+        };
+        let why = "the background service has not written a log on this machine yet (/Users/someone/Library/Application Support/ulak/service/service.log does not exist) — only the installed service writes it — install and start it: ulak service install";
+        a.on_msg(
+            crate::feed::Msg::Fetched {
+                req,
+                result: Err(why.into()),
+            },
+            now,
+        );
+        let text = render(&a, 80, 24);
+        assert!(text.contains("cannot show the service log"), "{text}");
+        assert!(text.contains("ulak service install"), "{text}");
+
+        let mut a = app();
+        a.on_key(code(ratatui::crossterm::event::KeyCode::Down), now);
+        let fx = a.on_key(key('i'), now);
+        let [crate::app::Effect::Fetch { req, .. }] = fx[..] else {
+            panic!("{fx:?}");
+        };
+        a.on_msg(
+            crate::feed::Msg::Fetched {
+                req,
+                result: Ok(crate::app::tests::INSPECT.into()),
+            },
+            now,
+        );
+        let text = render(&a, 110, 24);
+        assert!(text.contains("Environment  values hidden"), "{text}");
+        assert!(
+            text.contains("DB_PASSWORD=***") && !text.contains("hunter2"),
+            "{text}"
+        );
+        assert!(text.contains("v raw JSON"), "{text}");
+        a.on_key(key('v'), now);
+        let text = render(&a, 110, 24);
+        assert!(text.contains("v summary"), "{text}");
+        assert!(text.contains("\"Id\": \"abc\""), "{text}");
     }
 
     #[test]

@@ -57,6 +57,8 @@ const BLIND_POLL: Duration = Duration::from_secs(5);
 /// see `App::leave`.
 pub const LEAVE_GRACE: Duration = Duration::from_secs(4);
 const FEED_BACKOFF: &[u64] = &[2, 5, 15, 30];
+/// Lines of the service's log `L` shows: `ulak service logs` has the rest.
+pub const SERVICE_LOG_LINES: usize = 2_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tab {
@@ -343,18 +345,74 @@ impl LogView {
     }
 }
 
-/// A scrollable text: an inspect document.
+/// How a `TextView`'s lines read, and so how the view colours them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Format {
+    /// `docker inspect`, pretty-printed.
+    #[default]
+    Json,
+    /// A container's ports, mounts and variables: `summary_lines`.
+    Summary,
+    /// The service's log, as it wrote it.
+    Log,
+}
+
+/// A scrollable text: an inspect document, or the service's log.
 #[derive(Debug, Clone, Default)]
 pub struct TextView {
     pub req: u64,
     pub lines: Vec<String>,
+    pub format: Format,
+    /// The other reading of the same document — the raw JSON behind a
+    /// summary, or the summary behind the JSON — which `v` swaps in.
+    pub other: Vec<String>,
     pub scroll: usize,
     pub loading: bool,
     pub error: Option<String>,
     pub search: Option<String>,
+    /// Rows the view last drew, so a log can open on its newest lines.
+    pub page: std::cell::Cell<usize>,
 }
 
 impl TextView {
+    /// `v`: the summary and the raw JSON trade places.
+    fn swap(&mut self) -> bool {
+        let format = match self.format {
+            Format::Summary => Format::Json,
+            Format::Json if !self.other.is_empty() => Format::Summary,
+            _ => return false,
+        };
+        std::mem::swap(&mut self.lines, &mut self.other);
+        self.format = format;
+        self.scroll = 0;
+        self.search = None;
+        true
+    }
+
+    /// The document as it arrived, read the way its subject asks.
+    fn land(&mut self, subject: &Subject, text: &str) {
+        self.scroll = 0;
+        self.other.clear();
+        self.format = Format::Json;
+        match subject {
+            Subject::ServiceLog => {
+                self.format = Format::Log;
+                self.lines = text.lines().map(str::to_string).collect();
+                // Newest last, and that is what anyone opens it for.
+                let page = self.page.get().max(1);
+                self.scroll = self.lines.len().saturating_sub(page);
+            }
+            Subject::Container(_) => {
+                self.lines = pretty(text).lines().map(str::to_string).collect();
+                if let Some(summary) = engine::parse_inspected(text) {
+                    self.other = std::mem::replace(&mut self.lines, summary_lines(&summary));
+                    self.format = Format::Summary;
+                }
+            }
+            _ => self.lines = pretty(text).lines().map(str::to_string).collect(),
+        }
+    }
+
     fn jump(&mut self, forward: bool) -> bool {
         let Some(term) = self.search.as_ref().map(|s| s.to_lowercase()) else {
             return false;
@@ -390,15 +448,19 @@ pub enum Subject {
     Image(String),
     Volume(String),
     Network(String),
+    /// The background service's log on this machine: `L` on the Ulak tab.
+    ServiceLog,
 }
 
 impl Subject {
-    fn kind(&self) -> &'static str {
+    /// Docker's object type, for `docker inspect --type`.
+    fn kind(&self) -> Option<&'static str> {
         match self {
-            Subject::Container(_) | Subject::Stack(_) => "container",
-            Subject::Image(_) => "image",
-            Subject::Volume(_) => "volume",
-            Subject::Network(_) => "network",
+            Subject::Container(_) => Some("container"),
+            Subject::Image(_) => Some("image"),
+            Subject::Volume(_) => Some("volume"),
+            Subject::Network(_) => Some("network"),
+            Subject::Stack(_) | Subject::ServiceLog => None,
         }
     }
 }
@@ -417,7 +479,9 @@ impl Detail {
         match self.subject {
             Subject::Container(_) => &[Pane::Logs, Pane::Inspect, Pane::Stats],
             Subject::Stack(_) => &[Pane::Logs],
-            _ => &[Pane::Inspect],
+            Subject::Image(_) | Subject::Volume(_) | Subject::Network(_) | Subject::ServiceLog => {
+                &[Pane::Inspect]
+            }
         }
     }
 }
@@ -542,12 +606,29 @@ pub struct Toast {
 /// `App::ring`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
-    Run { task: u64, action: Action },
-    Cancel { task: u64 },
+    Run {
+        task: u64,
+        action: Action,
+    },
+    Cancel {
+        task: u64,
+    },
     Shell(Box<Container>),
-    OpenLogs { stream: u64, ids: Vec<String> },
-    CloseLogs { stream: u64 },
-    Fetch { req: u64, argv: Vec<String> },
+    OpenLogs {
+        stream: u64,
+        ids: Vec<String>,
+    },
+    CloseLogs {
+        stream: u64,
+    },
+    Fetch {
+        req: u64,
+        argv: Vec<String>,
+    },
+    /// Read the tail of the service's log on this machine.
+    ServiceLog {
+        req: u64,
+    },
     Poke(Want),
     Interest(Want),
     Open(String),
@@ -1245,7 +1326,7 @@ impl App {
                     d.inspect.loading = false;
                     match result {
                         Ok(text) => {
-                            d.inspect.lines = pretty(&text).lines().map(str::to_string).collect();
+                            d.inspect.land(&d.subject, &text);
                             d.inspect.error = None;
                         }
                         Err(why) => d.inspect.error = Some(why),
@@ -1581,6 +1662,9 @@ impl App {
             }
             KeyCode::Char('B') if self.tab == Tab::Images => {
                 return self.act(verbs::prune_build_cache(self.usage_of("Build Cache")), now);
+            }
+            KeyCode::Char('L') if self.tab == Tab::Project => {
+                return self.open(Subject::ServiceLog, "service log".into(), Pane::Inspect);
             }
             KeyCode::Char('a') if self.tab == Tab::Containers => {
                 self.show_stopped = !self.show_stopped;
@@ -2025,6 +2109,22 @@ impl App {
                 None if group.key.is_empty() => Vec::new(),
                 None => no_driver(self),
             },
+            KeyCode::Char('B') => match &group.driver {
+                Some(d) => {
+                    let action = verbs::compose_rebuild(d, &stack);
+                    self.act(action, now)
+                }
+                None if group.key.is_empty() => Vec::new(),
+                None => no_driver(self),
+            },
+            KeyCode::Char('p') => match &group.driver {
+                Some(d) => {
+                    let action = verbs::compose_pull(d, &stack);
+                    self.act(action, now)
+                }
+                None if group.key.is_empty() => Vec::new(),
+                None => no_driver(self),
+            },
             KeyCode::Char('s') => {
                 let action = match (&group.driver, any_running) {
                     (Some(d), true) => verbs::compose(d, &stack, &["stop"]),
@@ -2104,7 +2204,7 @@ impl App {
                 }
                 vec![Effect::Interest(Tab::Containers.interest())]
             }
-            KeyCode::Char('u' | 'D' | 'S' | 'c') => {
+            KeyCode::Char('u' | 'D' | 'S' | 'c' | 'B' | 'p') => {
                 let Some(d) = driver else {
                     self.toast(Tone::Bad, format!("the declaration for {stack} no longer rebuilds — its compose file may be gone"), now);
                     return Vec::new();
@@ -2113,6 +2213,8 @@ impl App {
                     KeyCode::Char('u') => verbs::compose(&d, &stack, &["up", "-d"]),
                     KeyCode::Char('D') => verbs::compose(&d, &stack, &["down"]),
                     KeyCode::Char('S') => verbs::sync(&d, &stack),
+                    KeyCode::Char('B') => verbs::compose_rebuild(&d, &stack),
+                    KeyCode::Char('p') => verbs::compose_pull(&d, &stack),
                     _ => verbs::doctor(&d, &stack),
                 };
                 self.act(action, now)
@@ -2192,17 +2294,29 @@ impl App {
                     ids: vec![id.clone()],
                 }]
             }
+            (Pane::Inspect, Subject::ServiceLog)
+                if !detail.inspect.loading && detail.inspect.lines.is_empty() =>
+            {
+                let req = self.id();
+                detail.inspect.req = req;
+                detail.inspect.loading = true;
+                detail.inspect.error = None;
+                vec![Effect::ServiceLog { req }]
+            }
             (Pane::Inspect, subject)
                 if !detail.inspect.loading && detail.inspect.lines.is_empty() =>
             {
-                let id = match subject {
+                let (
+                    Some(kind),
                     Subject::Container(id)
                     | Subject::Image(id)
                     | Subject::Volume(id)
-                    | Subject::Network(id) => id.clone(),
-                    Subject::Stack(_) => return Vec::new(),
+                    | Subject::Network(id),
+                ) = (subject.kind(), subject)
+                else {
+                    return Vec::new();
                 };
-                match verbs::inspect_argv(subject.kind(), &id) {
+                match verbs::inspect_argv(kind, id) {
                     Ok(argv) => {
                         let req = self.id();
                         detail.inspect.req = req;
@@ -2282,9 +2396,15 @@ impl App {
                 Some(c) => self.container_verb(&c, key, now),
                 None => Vec::new(),
             },
-            Subject::Image(_) | Subject::Volume(_) | Subject::Network(_) | Subject::Stack(_) => {
-                Vec::new()
+            // Read it again: the service keeps writing.
+            Subject::ServiceLog if key.code == KeyCode::Char('L') => {
+                self.open(Subject::ServiceLog, "service log".into(), Pane::Inspect)
             }
+            Subject::Image(_)
+            | Subject::Volume(_)
+            | Subject::Network(_)
+            | Subject::Stack(_)
+            | Subject::ServiceLog => Vec::new(),
         }
     }
 
@@ -2365,6 +2485,7 @@ impl App {
                     KeyCode::Char('N') => {
                         text.jump(false);
                     }
+                    KeyCode::Char('v') if text.swap() => {}
                     _ => return None,
                 }
                 Some(Vec::new())
@@ -2751,6 +2872,49 @@ fn pretty(text: &str) -> String {
         .ok()
         .and_then(|v| serde_json::to_string_pretty(&v).ok())
         .unwrap_or_else(|| text.to_string())
+}
+
+/// A container's inspect as a person reads it: a heading per section,
+/// its entries indented under it. Variables keep their names and lose
+/// their values, the rule the audit trail keeps (`audit::hide_value`):
+/// a summary is what ends up on a shared screen, and `v` shows the raw
+/// document, values and all, to whoever asks for it.
+pub fn summary_lines(s: &engine::Inspected) -> Vec<String> {
+    let none = || "  none".to_string();
+    let mut out = vec!["Ports".to_string()];
+    if s.ports.is_empty() {
+        out.push(none());
+    }
+    for (port, hosts) in &s.ports {
+        out.push(if hosts.is_empty() {
+            format!("  {port}  not published")
+        } else {
+            format!("  {} → {port}", hosts.join(", "))
+        });
+    }
+    out.push(String::new());
+    out.push("Mounts".to_string());
+    if s.mounts.is_empty() {
+        out.push(none());
+    }
+    for m in &s.mounts {
+        let from = match m.kind.as_str() {
+            "volume" if !m.name.is_empty() => m.name.as_str(),
+            "tmpfs" => "tmpfs",
+            _ => m.source.as_str(),
+        };
+        let mode = if m.rw { "" } else { "  read-only" };
+        out.push(format!("  {:<6} {from} → {}{mode}", m.kind, m.destination));
+    }
+    out.push(String::new());
+    out.push("Environment  values hidden — v shows docker inspect".to_string());
+    if s.env.is_empty() {
+        out.push(none());
+    }
+    for pair in &s.env {
+        out.push(format!("  {}", crate::audit::hide_value(pair, true)));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -4086,6 +4250,215 @@ pub(crate) mod tests {
         let toast = a.toasts.last().unwrap();
         assert_eq!(toast.tone, Tone::Good);
         assert_eq!(toast.text, "prune unused images · 3.404GB freed");
+    }
+
+    fn ran(fx: &[Effect]) -> Vec<String> {
+        fx.iter()
+            .filter_map(|e| match e {
+                Effect::Run { action, .. } => Some(action.title.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn b_rebuilds_and_p_pulls_a_stack_on_both_tabs_and_p_still_prunes_containers() {
+        let mut a = app();
+        let now = Instant::now();
+        a.select(0);
+        assert_eq!(a.selected(), Some(Row::Group(0)), "demo comes first");
+        assert_eq!(
+            ran(&a.on_key(key('B'), now)),
+            ["compose up -d --build (demo)"]
+        );
+        assert_eq!(ran(&a.on_key(key('p'), now)), ["compose pull (demo)"]);
+        // A stack nobody declared here has no files to build or pull from.
+        let other = a.groups.iter().position(|g| g.key == "other").unwrap();
+        let at = a
+            .rows()
+            .iter()
+            .position(|r| *r == Row::Group(other))
+            .unwrap();
+        a.select(at);
+        for k in ['B', 'p'] {
+            assert!(a.on_key(key(k), now).is_empty());
+            assert!(
+                a.toasts
+                    .last()
+                    .is_some_and(|t| t.text.contains("not started from this machine")),
+                "{k}"
+            );
+        }
+        // `P` on the Containers tab is the tab's own prune, whatever is selected.
+        a.on_key(key('P'), now);
+        assert!(
+            matches!(&a.overlay, Overlay::Confirm(c) if matches!(&c.then, Then::Run(act) if act.title == "prune stopped containers")),
+            "{:?}",
+            a.overlay
+        );
+        a.overlay = Overlay::None;
+
+        a.on_key(key('5'), now);
+        a.select(0);
+        assert_eq!(a.selected(), Some(Row::Here));
+        assert_eq!(
+            ran(&a.on_key(key('B'), now)),
+            ["compose up -d --build (demo)"]
+        );
+        assert_eq!(ran(&a.on_key(key('p'), now)), ["compose pull (demo)"]);
+    }
+
+    #[test]
+    fn l_on_the_ulak_tab_opens_the_services_log_at_its_newest_lines() {
+        let mut a = app();
+        let now = Instant::now();
+        assert!(
+            a.on_key(key('L'), now).is_empty(),
+            "L belongs to the Ulak tab"
+        );
+        assert!(matches!(a.screen, Screen::Main));
+        a.on_key(key('5'), now);
+        let fx = a.on_key(key('L'), now);
+        let [Effect::ServiceLog { req }] = fx[..] else {
+            panic!("{fx:?}");
+        };
+        let Screen::Detail(d) = &a.screen else {
+            panic!("no detail screen");
+        };
+        assert_eq!(d.subject, Subject::ServiceLog);
+        assert_eq!(d.panes(), &[Pane::Inspect]);
+        assert!(d.inspect.loading);
+        d.inspect.page.set(4);
+        let log: String = (1..=10).map(|i| format!("line {i}\n")).collect();
+        a.on_msg(
+            Msg::Fetched {
+                req,
+                result: Ok(log),
+            },
+            now,
+        );
+        let Screen::Detail(d) = &a.screen else {
+            panic!("no detail screen");
+        };
+        assert_eq!(d.inspect.format, Format::Log);
+        assert_eq!(d.inspect.lines.len(), 10);
+        assert_eq!(
+            d.inspect.scroll, 6,
+            "the last page shows, newest line at the bottom"
+        );
+        // The service keeps writing: L reads it again.
+        let fx = a.on_key(key('L'), now);
+        let [Effect::ServiceLog { req }] = fx[..] else {
+            panic!("{fx:?}");
+        };
+        a.on_msg(
+            Msg::Fetched {
+                req,
+                result: Err("the background service has not written a log".into()),
+            },
+            now,
+        );
+        let Screen::Detail(d) = &a.screen else {
+            panic!("no detail screen");
+        };
+        assert!(
+            d.inspect
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("not written"))
+        );
+        a.on_key(code(KeyCode::Esc), now);
+        assert!(matches!(a.screen, Screen::Main));
+        assert_eq!(a.tab, Tab::Project);
+    }
+
+    pub(crate) const INSPECT: &str = r#"[{
+        "Id": "abc",
+        "Config": {"Env": ["PATH=/usr/bin", "DB_PASSWORD=hunter2", "EMPTY="]},
+        "Mounts": [
+            {"Type": "volume", "Name": "pgdata", "Source": "/var/lib/docker/volumes/pgdata/_data",
+             "Destination": "/var/lib/postgresql/data", "RW": true},
+            {"Type": "bind", "Source": "/srv/conf", "Destination": "/etc/app", "RW": false}
+        ],
+        "NetworkSettings": {"Ports": {
+            "8080/tcp": [{"HostIp": "0.0.0.0", "HostPort": "18080"}, {"HostIp": "::", "HostPort": "18080"}],
+            "443/tcp": null,
+            "80/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8000"}]
+        }}
+    }]"#;
+
+    #[test]
+    fn a_containers_inspect_opens_as_a_summary_with_values_hidden_and_v_shows_the_json() {
+        let mut a = app();
+        let now = Instant::now();
+        a.select(1);
+        let Some(Row::Container(i)) = a.selected() else {
+            panic!("{:?}", a.selected());
+        };
+        let id = a.containers[i].id.clone();
+        let fx = a.on_key(key('i'), now);
+        let [Effect::Fetch { req, .. }] = fx[..] else {
+            panic!("{fx:?}");
+        };
+        a.on_msg(
+            Msg::Fetched {
+                req,
+                result: Ok(INSPECT.into()),
+            },
+            now,
+        );
+        let Screen::Detail(d) = &a.screen else {
+            panic!("no detail screen");
+        };
+        assert_eq!(d.subject, Subject::Container(id));
+        assert_eq!(d.inspect.format, Format::Summary);
+        assert_eq!(
+            d.inspect.lines,
+            [
+                "Ports",
+                "  127.0.0.1:8000 → 80/tcp",
+                "  443/tcp  not published",
+                "  18080 → 8080/tcp",
+                "",
+                "Mounts",
+                "  bind   /srv/conf → /etc/app  read-only",
+                "  volume pgdata → /var/lib/postgresql/data",
+                "",
+                "Environment  values hidden — v shows docker inspect",
+                "  DB_PASSWORD=***",
+                "  EMPTY=***",
+                "  PATH=***",
+            ]
+        );
+        a.on_key(code(KeyCode::Down), now);
+        a.on_key(key('v'), now);
+        let Screen::Detail(d) = &a.screen else {
+            panic!("no detail screen");
+        };
+        assert_eq!(d.inspect.format, Format::Json);
+        assert_eq!(d.inspect.scroll, 0, "the other reading starts at its top");
+        assert!(d.inspect.lines.iter().any(|l| l.contains("hunter2")));
+        assert_eq!(d.inspect.lines[0], "[");
+        a.on_key(key('v'), now);
+        let Screen::Detail(d) = &a.screen else {
+            panic!("no detail screen");
+        };
+        assert_eq!(d.inspect.format, Format::Summary);
+        // The container's own verbs still answer on its page.
+        assert_eq!(ran(&a.on_key(key('r'), now)), ["restart demo-db-1"]);
+    }
+
+    #[test]
+    fn an_inspect_that_is_not_one_containers_stays_raw_and_v_does_nothing() {
+        let mut view = TextView::default();
+        view.land(&Subject::Image("sha".into()), INSPECT);
+        assert_eq!(view.format, Format::Json);
+        assert!(!view.swap(), "an image has no summary to swap in");
+        let mut view = TextView::default();
+        view.land(&Subject::Container("x".into()), "Error: No such container");
+        assert_eq!(view.format, Format::Json);
+        assert_eq!(view.lines, ["Error: No such container"]);
+        assert!(!view.swap());
     }
 
     #[test]

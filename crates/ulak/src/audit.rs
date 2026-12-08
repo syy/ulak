@@ -187,7 +187,7 @@ fn redact(arg: &str) -> String {
 /// the key has to LOOK like an environment variable, and that is what
 /// keeps the rest of the trail legible: `--filter=dangling` is the
 /// question being asked, not a payload, and a reader needs to see it.
-fn hide_value(word: &str, vouched: bool) -> String {
+pub(crate) fn hide_value(word: &str, vouched: bool) -> String {
     match word.split_once('=') {
         Some((key, _))
             if !key.is_empty()
