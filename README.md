@@ -217,8 +217,9 @@ For scripts and agents, `ulak status --json`, `ulak doctor --json` and
 and no color. `doctor --json` keeps doctor's exit code. See
 [machine-readable output](https://github.com/syy/ulak/blob/main/docs/env.md#machine-readable-output).
 
-`ulak sync --dry-run` previews uploads and remote deletions, not downloads.
-It still contacts the server; its upload list can differ from the real sync.
+`ulak sync --dry-run` previews uploads, downloads, remote deletions and held
+conflicts without changing synchronized files or sync state. It still contacts
+the server to compare contents.
 See [preview details](https://github.com/syy/ulak/blob/main/docs/synchronization.md#previewing-a-sync).
 
 When you change `host`, Ulak's management commands can keep addressing the

@@ -32,7 +32,9 @@ An optional second argument names a digest cache. It answers for a file only
 while the recorded device, inode, size, mode and nanosecond times still match
 and the hashing moment lay SLACK past the file's last change; hashcache.rs
 states the rule and the two must not diverge. A cache that cannot be read or
-written is an empty cache, never a failed comparison.
+written is an empty cache, never a failed comparison. A full survey that
+carries "read_only": true reads the cache and never writes it: a preview
+(sync.rs dry_run) leaves the server as it found it.
 
 Needs Python 3.7 or later (time.time_ns); an older python3 is refused right
 below, before anything that needs 3.7 runs. An interpreter compiles the whole
@@ -230,6 +232,7 @@ class Inventory:
         self.cache_path = cache_path
         self.known = load_cache(cache_path) if cache_path else {}
         self.fresh = {}
+        self.read_only = False
         # Directories whose every name this call asked about (digest mode).
         self.surveyed = set()
         self.parents = Parents(root)
@@ -254,7 +257,7 @@ class Inventory:
 
     def close(self):
         self.parents.close()
-        if self.cache_path:
+        if self.cache_path and not self.read_only:
             save_cache(self.cache_path, self.fresh, self.known, self.surveyed)
 
 
@@ -276,6 +279,7 @@ def run(root, cache_path):
                     result['held'][path] = {'why': answer[1], 'denied': answer[2]}
         else:
             differs = {}
+            inventory.read_only = request.get('read_only') is True
             inventory.surveyed = set(request.get('dirs', {}))
             for directory, asked in sorted(request.get('dirs', {}).items()):
                 pairs = [(name, inventory.answer(name if directory == '' else directory + '/' + name))

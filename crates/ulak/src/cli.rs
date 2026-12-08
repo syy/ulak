@@ -155,10 +155,11 @@ pub enum Command {
         /// NAME@SERVER when two servers have a stack of that name.
         #[arg(value_name = "STACK")]
         stack: Option<String>,
-        /// Preview uploads and remote deletions without applying them
+        /// Preview uploads, downloads, remote deletions and conflicts
         ///
-        /// Resolving the Compose model may upload temporary configuration
-        /// files to the server. Downloads are not previewed.
+        /// Compares contents on both machines without changing synchronized
+        /// files or sync state. Resolving the Compose model may upload temporary configuration
+        /// files to the server.
         #[arg(long)]
         dry_run: bool,
         /// Allow up to N server-side deletions without asking, or

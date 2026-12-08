@@ -120,13 +120,34 @@ SSH host-key checking is never disabled.
 
 ## Previewing a sync
 
-`ulak sync --dry-run` previews uploads and remote deletions without applying
-them. It does not preview downloads.
+`ulak sync --dry-run` compares file contents on both machines, as a real
+sync does, and lists what that sync would do without doing it:
 
-The upload list comes from rsync's size-and-time check; the real sync compares
-contents, so a file listed for upload may be held as a conflict. A locally
-deleted file that changed on the server is listed separately: the real sync
-keeps the server copy and brings it back.
+- **would push**: files and directories it would upload.
+- **would pull**: files it would bring home: what the server changed while
+  your copy stayed as last synced, files the server created, and files you
+  deleted that the server changed since. The server's edit wins over a
+  deletion, so those files come back instead of being deleted.
+- **would delete on the server**: files you deleted that Ulak sent earlier,
+  less the ones the real sync would keep. Each kept file is named with the
+  reason. A count over `sync.max_delete` (or `--max-delete`) warns that the
+  real sync will ask first.
+- **would hold**: conflicts, where both copies changed since they last
+  agreed. Without agreed content on record, `[sync] no_history = "hold"`
+  holds a differing file too, and `"send"` lists it for upload with a
+  warning. Settle a conflict afterwards with `--keep-local` or
+  `--keep-remote`; neither can be combined with `--dry-run`.
+
+The sync itself changes nothing during a dry run. It does not touch project
+files on either machine, does not create or change the remote workspace,
+does not record what was sent or agreed, and does not save either digest
+cache. `[sync] protect` paths are never listed. Before the first sync the
+server holds none of the files, so everything is listed for upload. Because
+the dry run does not save the digest caches, repeated dry runs may read more
+files than a real sync. A dry run still writes Ulak's local audit log.
+
+Files can still change between the preview and the sync, so the real sync
+decides again.
 
 Resolving the Compose model still requires a server connection and may upload
 temporary Compose and environment files.

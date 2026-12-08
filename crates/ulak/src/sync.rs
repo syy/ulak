@@ -212,6 +212,15 @@
 //! full reconcile for a row the server changed, whether that read or the
 //! helper's refused unlink finds it.
 //!
+//! A dry run is the same survey with nothing written (`Survey::read`):
+//! neither digest cache is saved, the workspace is not created (a missing
+//! one reads as a server holding nothing), and no selection is recorded,
+//! claimed or sent. `preview_sync` makes every decision with the
+//! functions above, so the preview names the pushes, the pulls (with the
+//! deleted rows whose server copy comes home), the deletions and the held
+//! conflicts the real sync would reach over the same survey. A
+//! resolution is refused rather than previewed (`dry_run_refusal`).
+//!
 //! Deletion budget: the doomed set is known exactly and up front, so
 //! within budget it is applied, and over budget it is either confirmed
 //! (a terminal) or reported and left pending (the background daemon).
@@ -254,6 +263,10 @@ pub enum OverBudget {
     Report,
 }
 
+/// What one sync did. A dry run's report counts what the real sync would
+/// do over the same survey (`Preview::report`): directories in `pushed`
+/// and `deleted`, every file coming home in `pulled`, and no
+/// `pending_deletions`, since nothing was listed and left.
 #[derive(Debug, Default)]
 pub struct SyncReport {
     pub pushed: usize,
@@ -1587,6 +1600,60 @@ impl Survey {
         for_pull: bool,
         deadline: &crate::proc::Budget,
     ) -> Result<Survey> {
+        Self::take_in(project, fp, ssh, plan, for_pull, true, deadline)
+    }
+
+    /// The survey a dry run takes: the same comparison, with the server's
+    /// inventory listed for the pull, that writes nothing anywhere. Neither
+    /// digest cache is saved, and a workspace the server does not have yet
+    /// is not created: it is read as a server holding none of the files.
+    /// A survey read here is never `finish`ed. The flag says whether the
+    /// server has the workspace.
+    fn read(
+        project: &Project,
+        fp: &Footprint,
+        ssh: &Ssh,
+        plan: walk::WalkReport,
+        deadline: &crate::proc::Budget,
+    ) -> Result<(Survey, bool)> {
+        if workspace_exists(ssh, project)? {
+            let survey = Self::take_in(project, fp, ssh, plan, true, false, deadline)?;
+            return Ok((survey, true));
+        }
+        let state = project.state_key(&ssh.dest);
+        let common = crate::baseline::State::load(&state, &fp.anchor)?;
+        let mut cache = crate::hashcache::Cache::open(&state, &fp.anchor);
+        let local = cache.local(&fp.anchor, &plan.kept)?;
+        let local_dirs = crate::baseline::directories(&fp.anchor, &plan.kept_dirs)?;
+        let absent = |c: &crate::baseline::Contents| -> crate::baseline::Contents {
+            c.keys().map(|p| (p.clone(), None)).collect()
+        };
+        let survey = Survey {
+            remote: absent(&local),
+            remote_dirs: absent(&local_dirs),
+            plan,
+            local,
+            local_dirs,
+            listing: Some(Vec::new()),
+            returning_when_listed: common.returning_names(),
+            common,
+            cache,
+            conflicts: std::collections::BTreeSet::new(),
+            overwrite: std::collections::BTreeMap::new(),
+        };
+        Ok((survey, false))
+    }
+
+    /// `persist` saves both digest caches; only a dry run passes false.
+    fn take_in(
+        project: &Project,
+        fp: &Footprint,
+        ssh: &Ssh,
+        plan: walk::WalkReport,
+        for_pull: bool,
+        persist: bool,
+        deadline: &crate::proc::Budget,
+    ) -> Result<Survey> {
         let state = project.state_key(&ssh.dest);
         let common = crate::baseline::State::load(&state, &fp.anchor)?;
         let returning_when_listed = common.returning_names();
@@ -1600,7 +1667,9 @@ impl Survey {
         let listing =
             for_pull.then(|| inventory_in_background(project, fp, ssh, &plan.excludes, deadline));
         let local = cache.local(&fp.anchor, &plan.kept);
-        cache.save();
+        if persist {
+            cache.save();
+        }
         let local = local?;
         let local_dirs = crate::baseline::directories(&fp.anchor, &plan.kept_dirs)?;
         let answer = crate::baseline::survey_in_background(
@@ -1609,6 +1678,7 @@ impl Survey {
             &crate::baseline::remote_cache(project),
             &local,
             &local_dirs,
+            !persist,
             deadline,
         );
         let answer = answer.join().map_err(|_| {
@@ -2162,7 +2232,7 @@ pub fn run_sync(
 ) -> Result<SyncReport> {
     let plan = checked_plan(project, fp)?;
     if opts.dry_run {
-        return dry_run(project, fp, ssh, opts, &plan, deadline);
+        return dry_run(project, fp, ssh, opts, plan, deadline);
     }
     let (mut survey, doomed, doomed_dirs) = prepare(project, fp, ssh, plan, false, deadline)?;
     let report = push(
@@ -2180,85 +2250,268 @@ pub fn run_sync(
     Ok(report)
 }
 
-/// What a real sync would do, told without a survey: a traversing
-/// `--dry-run` itemizes what rsync's quick check would send, and the
-/// ledger names what would be removed — less the rows a real sync would
-/// keep, judged over a read of their server copies that retires nothing
-/// (`preview_deletions`). The over-budget error sends people here to
-/// review the list, so it must not name a file the sync would keep.
+/// What a real sync would do, read over the same survey and decided by
+/// the same selections, with nothing written anywhere: the survey saves
+/// neither digest cache and creates no workspace (`Survey::read`), the
+/// doomed rows are judged over a read of their server copies that retires
+/// nothing (`preview_deletions`), and no selection is recorded, claimed or
+/// transferred. The over-budget error sends people here to review the
+/// list, so it must not name a file the sync would keep. Before the first
+/// sync the server is read as holding none of the files; a re-layout the
+/// real sync would make is not previewed.
 fn dry_run(
     project: &Project,
     fp: &Footprint,
     ssh: &Ssh,
     opts: &SyncOptions,
-    plan: &walk::WalkReport,
+    plan: walk::WalkReport,
     deadline: &crate::proc::Budget,
 ) -> Result<SyncReport> {
-    let rsync_bin = local_rsync()?;
     let state = project.state_key(&ssh.dest);
     let budget = opts
         .max_delete_override
         .unwrap_or(project.config.sync.max_delete);
     let doomed = doomed_files(project, &state, &fp.anchor, &plan.kept);
     let doomed_dirs = doomed_directories(project, &state, &fp.anchor);
-    let events = rsync_pass(
-        &rsync_bin,
-        project,
-        fp,
-        ssh,
-        &plan.excludes,
-        &[],
-        &["--dry-run"],
-        deadline,
-    )?
-    .or_fail()?;
-    let mut report = render_events(&events, opts.quiet);
-    let (doomed, doomed_dirs, kept) = if doomed.is_empty() {
-        (doomed, doomed_dirs, Vec::new())
+    let (survey, on_server) = Survey::read(project, fp, ssh, plan, deadline)?;
+    let copies = if !on_server || doomed.is_empty() {
+        // Nothing there to read: a real sync's removal finds nothing either.
+        Some(crate::baseline::Copies {
+            remote: doomed.iter().map(|p| (p.clone(), None)).collect(),
+            ..Default::default()
+        })
     } else {
-        let judged = crate::baseline::State::load(&state, &fp.anchor).and_then(|common| {
-            let copies = read_doomed(ssh, project, &doomed, deadline)?;
-            Ok((common, copies))
-        });
-        match judged {
-            Ok((common, copies)) => {
-                let (doomed, kept) = preview_deletions(doomed, &common, &copies);
-                (doomed, spare_dirs_above(doomed_dirs, &copies), kept)
-            }
+        match read_doomed(ssh, project, &doomed, deadline) {
+            Ok(copies) => Some(copies),
             Err(error) => {
                 ui::warn(&format!(
                     "could not read the server's copies of the files a sync would delete, so every deletion is listed; a real sync stops on the same error: {}",
                     ui::flatten(&error)
                 ));
-                (doomed, doomed_dirs, Vec::new())
+                None
             }
         }
     };
-    for p in &doomed {
-        report.deleted += 1;
-        if !opts.quiet {
-            ui::dim(&format!("- {p}"));
-        }
-    }
-    for d in &doomed_dirs {
-        report.deleted += 1;
-        if !opts.quiet {
-            ui::dim(&format!("- {d}/"));
-        }
-    }
+    let preview = preview_sync(
+        project.config.sync.no_history,
+        &survey,
+        &ledger::synced_files(&state),
+        doomed,
+        doomed_dirs,
+        copies.as_ref(),
+        |name| {
+            std::fs::symlink_metadata(fp.anchor.join(name))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        },
+    )?;
     if !opts.quiet {
-        for line in &kept {
-            ui::dim(line);
+        let keep_local = crate::management::root_command(project, &["sync", KEEP_LOCAL, "PATH"]);
+        let keep_remote = crate::management::root_command(project, &["sync", KEEP_REMOTE, "PATH"]);
+        for said in preview_lines(&preview, &keep_local, &keep_remote) {
+            match said {
+                Said::Heading(line) => ui::info(&line),
+                Said::Item(line) => ui::dim(&line),
+                Said::Warn(line) => ui::warn(&line),
+            }
         }
     }
+    let report = preview.report();
     summarize(&report, opts.quiet, true, budget);
-    if !budget.allows(doomed.len()) {
+    let files = preview.delete.iter().filter(|p| !p.ends_with('/')).count();
+    if !budget.allows(files) {
         ui::warn(&format!(
-            "{} deletions exceed the budget of {budget} — a real sync will ask first",
-            doomed.len()
+            "{files} deletions exceed the budget of {budget} — a real sync will ask first"
         ));
     }
     Ok(report)
+}
+
+/// What a dry run found a real sync would do, in the order it would.
+/// Every list is sorted; a directory ends in `/`.
+#[derive(Debug, Default, PartialEq)]
+struct Preview {
+    /// Files and directories the push would send (`push_selection`,
+    /// `dir_selection`).
+    push: Vec<String>,
+    /// The pushes that replace a differing server copy with no agreed
+    /// content on record, under `[sync] no_history = "send"`.
+    over_history: Vec<String>,
+    /// Files the pull would bring home: server output over an unchanged
+    /// local copy (`pull_selection`), server-born files absent here, and
+    /// deleted files whose server copy comes home instead.
+    pull: Vec<String>,
+    /// Files and directories the removal would take off the server.
+    delete: Vec<String>,
+    /// A line for each claimed deletion a real sync keeps, saying why.
+    kept: Vec<String>,
+    /// Files held with both copies kept and neither chosen
+    /// (`conflicts_among`), including no-history divergence under
+    /// `[sync] no_history = "hold"`.
+    conflicts: Vec<String>,
+}
+
+impl Preview {
+    /// The report a dry run returns: what a real sync would count, with
+    /// no deletion pending, since none was listed and left.
+    fn report(&self) -> SyncReport {
+        SyncReport {
+            pushed: self.push.len(),
+            deleted: self.delete.len(),
+            pulled: self.pull.len(),
+            pending_deletions: 0,
+            conflicts: self.conflicts.clone(),
+        }
+    }
+}
+
+/// Every decision a dry run shows, made over one survey by the functions
+/// the real sync decides with, and nothing sent: `push_selection` and
+/// `dir_selection` for the way up, `pull_selection` and the creating
+/// pass's `selection::unclaimed` for the way down, `conflicts_among` for
+/// what is held, and `preview_deletions` for the removal. `copies` is
+/// None when the server's copies of the doomed rows could not be read;
+/// every row is then listed. `absent_here` is the creating pass's
+/// `--ignore-existing`, asked of this machine's tree.
+fn preview_sync(
+    no_history: crate::config::NoHistory,
+    survey: &Survey,
+    claimed: &[Vec<u8>],
+    doomed: Vec<String>,
+    doomed_dirs: Vec<String>,
+    copies: Option<&crate::baseline::Copies>,
+    absent_here: impl Fn(&str) -> bool,
+) -> Result<Preview> {
+    let base = survey.ancestors();
+    let (held, mut push) = push_selection(no_history, &base, &survey.local, &survey.remote);
+    let over_history = sent_without_history(&push, &base, &survey.local, &survey.remote)
+        .into_iter()
+        .cloned()
+        .collect();
+    let conflicts = conflicts_among(&held, &base, &survey.local, &survey.remote);
+    push.extend(
+        dir_selection(&survey.local_dirs, &survey.remote_dirs)
+            .into_iter()
+            .map(|d| format!("{d}/")),
+    );
+    push.sort();
+    let (pull_held, refresh) =
+        pull_selection(&survey.common.entries, &survey.local, &survey.remote);
+    let excluded = crate::selection::Excludes::new(
+        survey
+            .plan
+            .excludes
+            .iter()
+            .cloned()
+            .chain(pull_held.iter().map(|p| p.as_bytes().to_vec())),
+    );
+    let created = crate::selection::unclaimed(
+        survey.listing.as_deref().unwrap_or_default(),
+        claimed,
+        &excluded,
+    )?;
+    let (deletions, doomed_dirs) = match copies {
+        Some(copies) => (
+            preview_deletions(doomed, &survey.common, copies),
+            spare_dirs_above(doomed_dirs, copies),
+        ),
+        None => (
+            DeletionPreview {
+                delete: doomed,
+                ..Default::default()
+            },
+            doomed_dirs,
+        ),
+    };
+    let mut pull: Vec<String> = refresh
+        .into_iter()
+        .chain(
+            created
+                .into_iter()
+                .filter_map(|n| String::from_utf8(n).ok())
+                .filter(|n| absent_here(n)),
+        )
+        .chain(
+            deletions
+                .home
+                .into_iter()
+                .filter(|n| !excluded.contains(n.as_bytes())),
+        )
+        .collect();
+    pull.sort();
+    pull.dedup();
+    let mut delete = deletions.delete;
+    delete.extend(doomed_dirs.into_iter().map(|d| format!("{d}/")));
+    delete.sort();
+    Ok(Preview {
+        push,
+        over_history,
+        pull,
+        delete,
+        kept: deletions.kept,
+        conflicts,
+    })
+}
+
+/// One line of a dry run's report, by how it is shown.
+#[derive(Debug, PartialEq)]
+enum Said {
+    Heading(String),
+    Item(String),
+    Warn(String),
+}
+
+/// A dry run's report, split from the printing so it is tested without a
+/// terminal. `keep_local` and `keep_remote` are the resolution commands as
+/// this project spells them.
+fn preview_lines(preview: &Preview, keep_local: &str, keep_remote: &str) -> Vec<Said> {
+    fn section(out: &mut Vec<Said>, heading: String, mark: &str, names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        out.push(Said::Heading(heading));
+        out.extend(names.iter().map(|p| Said::Item(format!("{mark} {p}"))));
+    }
+    let mut out = Vec::new();
+    section(
+        &mut out,
+        format!("would push {} to the server:", preview.push.len()),
+        "+",
+        &preview.push,
+    );
+    section(
+        &mut out,
+        format!("would pull {} from the server:", preview.pull.len()),
+        "<",
+        &preview.pull,
+    );
+    section(
+        &mut out,
+        format!("would delete {} on the server:", preview.delete.len()),
+        "-",
+        &preview.delete,
+    );
+    // Said beside the deletions they are not.
+    out.extend(preview.kept.iter().cloned().map(Said::Item));
+    section(
+        &mut out,
+        format!(
+            "would hold {} conflict(s), keeping both copies and choosing neither:",
+            preview.conflicts.len()
+        ),
+        "!",
+        &preview.conflicts,
+    );
+    if !preview.conflicts.is_empty() {
+        out.push(Said::Item(format!(
+            "settle a conflict with {keep_local} (send this machine's copy) or {keep_remote} (bring the server's home)"
+        )));
+    }
+    out.extend(preview.over_history.iter().map(|p| {
+        Said::Warn(format!(
+            "sync: {p} — no shared history; a real sync sends the local copy over the server's (set [sync] no_history = \"hold\" to keep both instead)"
+        ))
+    }));
+    out
 }
 
 /// The ledger's doomed files (`ledger::doomed`) less every `[sync] protect`
@@ -3063,16 +3316,29 @@ fn forget_removed(common: &mut crate::baseline::State, removed: &[String]) -> Re
     common.record(gone)
 }
 
-/// What a dry run says of the doomed rows: those a real sync would
-/// delete, and a line for each one it would keep, split by the same
-/// judgements as `judge_doomed` without retiring anything — a dry run
-/// writes nothing. Split from the printing for the reason
-/// `slipped_past_the_ignores` is.
+/// What a dry run says of the doomed rows, split by the same judgements
+/// as `judge_doomed` without retiring anything — a dry run writes nothing.
+#[derive(Debug, Default, PartialEq)]
+struct DeletionPreview {
+    /// The rows a real sync would delete.
+    delete: Vec<String>,
+    /// The rows whose server copy a real sync would bring home instead:
+    /// changed on the server since they last agreed (`retire_moved`), or
+    /// the server's own file under a send that never landed
+    /// (`retire_never_landed`). Both claims are retired, so the pull's
+    /// creating pass lands them.
+    home: Vec<String>,
+    /// A line for each row a real sync keeps, saying why.
+    kept: Vec<String>,
+}
+
+/// The doomed rows as a real sync would judge them over `copies`. Split
+/// from the printing for the reason `slipped_past_the_ignores` is.
 fn preview_deletions(
     doomed: Vec<String>,
     common: &crate::baseline::State,
     copies: &crate::baseline::Copies,
-) -> (Vec<String>, Vec<String>) {
+) -> DeletionPreview {
     let (doomed, restructured, held) = split_verdicts(doomed, copies);
     let (foreign, doomed) = split_never_landed(doomed, common, &copies.remote);
     let (doomed, moved) = split_moved(doomed, common, &copies.remote);
@@ -3089,7 +3355,13 @@ fn preview_deletions(
             format!("kept: {p} (changed on the server since it was last synced; the server's copy comes home)")
         }))
         .collect();
-    (doomed, kept)
+    let mut home: Vec<String> = foreign.into_iter().chain(moved).collect();
+    home.sort();
+    DeletionPreview {
+        delete: doomed,
+        home,
+        kept,
+    }
 }
 
 /// Whether a claimed row stands only on a send whose receipt was lost
@@ -4786,6 +5058,9 @@ fn summarize(report: &SyncReport, quiet: bool, dry_run: bool, budget: crate::con
     if report.pulled > 0 {
         line.push_str(&format!(", {} from the server", report.pulled));
     }
+    if dry_run && !report.conflicts.is_empty() {
+        line.push_str(&format!(", {} held as conflicts", report.conflicts.len()));
+    }
     ui::ok(&line);
     if let Some(note) = budget_note(budget) {
         ui::dim(&note);
@@ -4825,6 +5100,20 @@ enum Layout {
 pub fn claim_workspace(ssh: &Ssh, project: &Project) -> Result<()> {
     ensure_workspace(ssh, project)?;
     Ok(())
+}
+
+/// Whether the server holds this workspace's project directory, asked
+/// without creating it: a dry run must not do what `ensure_workspace`
+/// does, and baseline.py cannot open a directory that is not there.
+fn workspace_exists(ssh: &Ssh, project: &Project) -> Result<bool> {
+    let out = ssh.run_checked(
+        &format!(
+            "if [ -d {} ]; then echo present; fi",
+            sh_quote(&project.remote_dir())
+        ),
+        "checking the workspace",
+    )?;
+    Ok(out.stdout.trim_ascii() == b"present")
 }
 
 /// Create the 0700 workspace tree AND settle the identity contract in one
@@ -9097,8 +9386,13 @@ mod tests {
         );
 
         // A dry run previews the same split and retires nothing.
-        let (deleted, kept) = preview_deletions(doomed.clone(), &common, &copies);
+        let DeletionPreview {
+            delete: deleted,
+            home: back,
+            kept,
+        } = preview_deletions(doomed.clone(), &common, &copies);
         assert_eq!(deleted, ["gone.txt"]);
+        assert_eq!(back, ["edited.txt"], "the server's edit comes home");
         let kept_as = |row: &str, why: &str| {
             kept.iter()
                 .any(|l| l.starts_with(&format!("kept: {row} ")) && l.contains(why))
@@ -9820,6 +10114,361 @@ mod tests {
         }
     }
 
+    /// Every file under `root`, by relative path, with its bytes.
+    fn tree_bytes(root: &std::path::Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let mut out = std::collections::BTreeMap::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    let bytes = std::fs::read(&path).unwrap();
+                    out.insert(path.strip_prefix(root).unwrap().to_path_buf(), bytes);
+                }
+            }
+        }
+        out
+    }
+
+    /// A survey of two local trees, taken the way `Survey::take_in` reads
+    /// the server, with baseline.py answering for `remote` and the
+    /// creating pull's listing spelled as `find` prints it.
+    fn survey_between(
+        state: &crate::config::WorkspaceStateKey,
+        local: &std::path::Path,
+        remote: &std::path::Path,
+    ) -> Survey {
+        let kept: Vec<Vec<u8>> = tree_bytes(local)
+            .into_keys()
+            .filter(|p| p != std::path::Path::new("compose.yaml"))
+            .map(|p| p.to_str().unwrap().as_bytes().to_vec())
+            .collect();
+        let listing: Vec<u8> = tree_bytes(remote)
+            .into_keys()
+            .flat_map(|p| format!("./{}\0", p.display()).into_bytes())
+            .collect();
+        let common = crate::baseline::State::load(state, local).unwrap();
+        let cache = crate::hashcache::Cache::open(state, local);
+        let local_contents = crate::baseline::local(local, &kept).unwrap();
+        let remote_contents = crate::baseline::local_remote(remote, &kept)
+            .expect("install python3 to exercise the remote content protocol");
+        Survey {
+            plan: walk::WalkReport {
+                kept,
+                ..Default::default()
+            },
+            local: local_contents,
+            remote: remote_contents,
+            local_dirs: Default::default(),
+            remote_dirs: Default::default(),
+            listing: Some(listing),
+            returning_when_listed: common.returning_names(),
+            common,
+            cache,
+            conflicts: Default::default(),
+            overwrite: Default::default(),
+        }
+    }
+
+    /// A dry run shows all four things a real sync would do over one
+    /// survey: what goes up, what comes home (server output, server-born
+    /// files and a deleted file the server edited since), what the server
+    /// loses, and what is held with both copies kept. `[sync] no_history`
+    /// moves a file with no agreed content between the push and the held
+    /// list. And it writes nothing: both trees, the ledger, the common
+    /// record and the digest cache are byte for byte as they were.
+    #[test]
+    fn a_dry_run_previews_pushes_pulls_deletions_and_conflicts_and_writes_nothing() {
+        use crate::config::NoHistory::{Hold, Send};
+        let local = tempfile::tempdir().unwrap();
+        let remote = tempfile::tempdir().unwrap();
+        let (project, ssh) = helper_project(local.path());
+        let state = project.state_key(&ssh.dest);
+        let put = |root: &std::path::Path, name: &str, bytes: &str| {
+            std::fs::write(root.join(name), bytes).unwrap();
+        };
+        let scratch = tempfile::tempdir().unwrap();
+        let fingerprint = |bytes: &str| {
+            put(scratch.path(), "f", bytes);
+            crate::baseline::fingerprint(&scratch.path().join("f")).unwrap()
+        };
+        // name: (agreed, here, on the server); None is no copy.
+        type Copy = Option<&'static str>;
+        let files: [(&str, Copy, Copy, Copy); 9] = [
+            ("same.rs", Some("a"), Some("a"), Some("a")),
+            ("new.rs", None, Some("new"), None),
+            ("edit.rs", Some("a"), Some("mine"), Some("a")),
+            ("out.log", Some("a"), Some("a"), Some("theirs")),
+            ("born.txt", None, None, Some("server-born")),
+            ("both.rs", Some("a"), Some("mine"), Some("theirs")),
+            ("unagreed.rs", None, Some("mine"), Some("theirs")),
+            ("gone.rs", Some("a"), None, Some("a")),
+            ("moved.rs", Some("a"), None, Some("theirs")),
+        ];
+        let mut agreed = crate::baseline::Contents::new();
+        let mut claimed = Vec::new();
+        for (name, common, here, there) in files {
+            if let Some(bytes) = here {
+                put(local.path(), name, bytes);
+            }
+            if let Some(bytes) = there {
+                put(remote.path(), name, bytes);
+            }
+            if let Some(bytes) = common {
+                agreed.insert(name.to_string(), fingerprint(bytes));
+                claimed.push(name.as_bytes().to_vec());
+            }
+        }
+        crate::baseline::State::load(&state, local.path())
+            .unwrap()
+            .record(agreed)
+            .unwrap();
+        ledger::store(&state, local.path(), &claimed, &[], &[]);
+        let workspace_state =
+            crate::intent::workspace_dir_path(state.workspace_id()).expect("a state dir");
+        let before = (
+            tree_bytes(local.path()),
+            tree_bytes(remote.path()),
+            tree_bytes(&workspace_state),
+        );
+
+        let preview = |no_history| {
+            let survey = survey_between(&state, local.path(), remote.path());
+            let doomed = ledger::doomed(&state, local.path(), &survey.plan.kept);
+            let copies = crate::baseline::local_verdicts(remote.path(), &doomed).unwrap();
+            preview_sync(
+                no_history,
+                &survey,
+                &ledger::synced_files(&state),
+                doomed,
+                Vec::new(),
+                Some(&copies),
+                |name| !local.path().join(name).exists(),
+            )
+            .unwrap()
+        };
+        let sent = preview(Send);
+        assert_eq!(sent.push, ["edit.rs", "new.rs", "unagreed.rs"]);
+        assert_eq!(sent.over_history, ["unagreed.rs"]);
+        // moved.rs: the server's edit wins over the local deletion, so it
+        // comes home and is not deleted.
+        assert_eq!(sent.pull, ["born.txt", "moved.rs", "out.log"]);
+        assert_eq!(sent.delete, ["gone.rs"]);
+        assert_eq!(sent.conflicts, ["both.rs"]);
+        assert!(
+            sent.kept.iter().any(|l| l.starts_with("kept: moved.rs ")),
+            "{:?}",
+            sent.kept
+        );
+        let report = sent.report();
+        assert_eq!(
+            (report.pushed, report.pulled, report.deleted),
+            (3, 3, 1),
+            "one per file, as a real sync counts its rsync events"
+        );
+        assert_eq!(
+            report.pending_deletions, 0,
+            "a preview leaves nothing pending"
+        );
+        assert_eq!(report.conflicts, ["both.rs"]);
+
+        let held = preview(Hold);
+        assert_eq!(held.push, ["edit.rs", "new.rs"]);
+        assert!(held.over_history.is_empty(), "{:?}", held.over_history);
+        assert_eq!(held.conflicts, ["both.rs", "unagreed.rs"]);
+        assert_eq!(held.pull, sent.pull, "a held file is not pulled either");
+        assert_eq!(held.delete, sent.delete);
+
+        assert_eq!(
+            (
+                tree_bytes(local.path()),
+                tree_bytes(remote.path()),
+                tree_bytes(&workspace_state),
+            ),
+            before,
+            "a dry run wrote something"
+        );
+    }
+
+    /// A dry run that could not read the server's copies of the doomed
+    /// rows lists every row, as a real sync would meet the same error. A
+    /// server without the workspace yet holds none of the files: every
+    /// local file is pushed, nothing comes home, and every row's removal
+    /// finds nothing to keep. A directory row is listed with its slash.
+    #[test]
+    fn a_dry_run_that_cannot_judge_its_deletions_lists_every_row() {
+        let local = tempfile::tempdir().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        let (project, ssh) = helper_project(local.path());
+        let state = project.state_key(&ssh.dest);
+        std::fs::write(local.path().join("here.rs"), b"here").unwrap();
+        let survey = survey_between(&state, local.path(), empty.path());
+        let doomed = vec!["a.rs".to_string(), "b.rs".to_string()];
+        let absent = crate::baseline::Copies {
+            remote: doomed.iter().map(|p| (p.clone(), None)).collect(),
+            ..Default::default()
+        };
+        for copies in [None, Some(&absent)] {
+            let preview = preview_sync(
+                crate::config::NoHistory::Send,
+                &survey,
+                &[],
+                doomed.clone(),
+                vec!["old".to_string()],
+                copies,
+                |name| !local.path().join(name).exists(),
+            )
+            .unwrap();
+            assert_eq!(preview.delete, ["a.rs", "b.rs", "old/"], "{copies:?}");
+            assert_eq!(preview.push, ["here.rs"]);
+            assert!(preview.pull.is_empty() && preview.kept.is_empty());
+            assert_eq!(preview.report().deleted, 3);
+        }
+    }
+
+    /// The report a dry run prints: one heading per kind with every name
+    /// under it, the conflict hint spelled with this project's commands,
+    /// and a warning per file a real sync would send over a server copy
+    /// with no shared history. Nothing to do prints nothing but the
+    /// summary.
+    #[test]
+    fn a_dry_run_report_names_each_kind_under_its_own_heading() {
+        let preview = Preview {
+            push: vec!["src/".into(), "src/a.rs".into()],
+            over_history: vec!["src/a.rs".into()],
+            pull: vec!["out.log".into()],
+            delete: vec!["gone.rs".into()],
+            kept: vec!["kept: moved.rs (changed on the server)".into()],
+            conflicts: vec!["both.rs".into()],
+        };
+        let said = preview_lines(
+            &preview,
+            "ulak sync --keep-local PATH",
+            "ulak sync --keep-remote PATH",
+        );
+        let item = |s: &str| Said::Item(s.to_string());
+        let heading = |s: &str| Said::Heading(s.to_string());
+        assert_eq!(
+            said[..10],
+            [
+                heading("would push 2 to the server:"),
+                item("+ src/"),
+                item("+ src/a.rs"),
+                heading("would pull 1 from the server:"),
+                item("< out.log"),
+                heading("would delete 1 on the server:"),
+                item("- gone.rs"),
+                item("kept: moved.rs (changed on the server)"),
+                heading("would hold 1 conflict(s), keeping both copies and choosing neither:"),
+                item("! both.rs"),
+            ]
+        );
+        assert!(
+            matches!(&said[10], Said::Item(l) if l.contains("ulak sync --keep-local PATH")
+                && l.contains("ulak sync --keep-remote PATH")),
+            "{said:?}"
+        );
+        assert!(
+            matches!(&said[11], Said::Warn(l) if l.starts_with("sync: src/a.rs — no shared history")
+                && l.contains("a real sync sends")),
+            "{said:?}"
+        );
+        assert_eq!(said.len(), 12);
+        assert!(preview_lines(&Preview::default(), "", "").is_empty());
+    }
+
+    /// A choice of copy is refused before a dry run connects: the
+    /// preview of a sync that settles a conflict cannot be shown
+    /// truthfully, so it is not shown at all. `Ssh` here names a host
+    /// that does not exist, so reaching the server would fail differently.
+    #[test]
+    fn a_dry_run_still_refuses_a_chosen_copy_before_it_connects() {
+        let local = tempfile::tempdir().unwrap();
+        let (project, ssh) = helper_project(local.path());
+        let fp = inventory_footprint(local.path());
+        let opts = SyncOptions {
+            dry_run: true,
+            max_delete_override: None,
+            quiet: true,
+            over_budget: OverBudget::Report,
+        };
+        for (keep_local, keep_remote, flag) in [
+            (vec!["a.rs".to_string()], vec![], "--keep-local"),
+            (vec![], vec!["a.rs".to_string()], "--keep-remote"),
+        ] {
+            let resolve = resolution(&keep_local, &keep_remote, false).unwrap();
+            let said =
+                ui::flatten(&reconcile_once(&project, &fp, &ssh, &opts, &resolve).unwrap_err());
+            assert!(
+                said.contains(&format!("{flag} cannot be combined with --dry-run")),
+                "{said}"
+            );
+        }
+    }
+
+    /// Pinned on the source: the dry run's path writes nothing. It never
+    /// prepares the workspace, records content, claims or retires rows,
+    /// saves a digest cache, opens the channel or runs a transfer; its
+    /// survey saves the caches only when asked to persist.
+    #[test]
+    fn the_dry_run_path_holds_no_writer() {
+        let mine = include_str!("sync.rs");
+        let code = &mine[..mine.find("\n#[cfg(test)]").expect("the tests")];
+        let body_of = |head: &str| {
+            let at = code.find(head).expect(head);
+            &code[at..][..code[at..].find("\n}\n").expect("it ends")]
+        };
+        let method_of = |head: &str| {
+            let at = code.find(head).expect(head);
+            &code[at..][..code[at..].find("\n    }\n").expect("it ends")]
+        };
+        for (name, body) in [
+            ("dry_run", body_of("\nfn dry_run(")),
+            ("preview_sync", body_of("\nfn preview_sync(")),
+            ("Survey::read", method_of("\n    fn read(")),
+        ] {
+            for writer in [
+                "ensure_workspace(",
+                "prepare(",
+                ".record(",
+                "record_unconfirmed(",
+                "mark_returning(",
+                "end_return(",
+                "ledger::store(",
+                "ledger::forget(",
+                ".save(",
+                ".finish(",
+                ".confirm(",
+                "channel_send(",
+                "rsync_pass",
+                "delete_remote(",
+                "record_pending_deletions(",
+                "retire_",
+                "claim_returned(",
+            ] {
+                assert!(!body.contains(writer), "{name} calls {writer}");
+            }
+        }
+        let take = method_of("\n    fn take_in(");
+        assert!(
+            take.find("if persist {").expect("a guarded save")
+                < take.find("cache.save()").expect("the save"),
+        );
+        assert!(
+            take.contains("!persist,"),
+            "the server's cache is read only"
+        );
+        assert!(
+            body_of("\nfn dry_run(").contains("Survey::read("),
+            "the dry run surveys read-only"
+        );
+    }
+
     /// A dry run lists the rows a real sync would keep apart from its
     /// deletions and leaves them out of the count. The over-budget error
     /// sends people to `ulak sync --dry-run` to review the list, and that
@@ -9857,8 +10506,13 @@ mod tests {
             remote,
             ..Default::default()
         };
-        let (deleted, kept) = preview_deletions(doomed, &common, &copies);
+        let DeletionPreview {
+            delete: deleted,
+            home,
+            kept,
+        } = preview_deletions(doomed, &common, &copies);
         assert_eq!(deleted, ["gone.rs", "unagreed.rs"]);
+        assert_eq!(home, ["edited.rs", "theirs.rs"], "both come home instead");
         assert_eq!(kept.len(), 2, "{kept:?}");
         assert!(
             kept.iter()
@@ -9879,13 +10533,20 @@ mod tests {
         // Pinned on the source: the dry run counts only what the judgement
         // leaves, and still lists everything when it cannot judge.
         let mine = include_str!("sync.rs");
-        let at = mine.find("\nfn dry_run(").expect("the dry run");
-        let body = &mine[at..][..mine[at..].find("\n}\n").expect("it ends")];
+        let body_of = |head: &str| {
+            let at = mine.find(head).expect(head);
+            &mine[at..][..mine[at..].find("\n}\n").expect("it ends")]
+        };
+        let decided = body_of("\nfn preview_sync(");
         assert!(
-            body.find("preview_deletions(").expect("the dry run judges")
-                < body.find("report.deleted += 1").expect("and counts"),
+            decided
+                .find("preview_deletions(")
+                .expect("the dry run judges")
+                < decided.find("delete: doomed").expect("or lists every row"),
         );
-        assert!(!body.contains("retire_"), "a dry run retires nothing");
+        for body in [decided, body_of("\nfn dry_run(")] {
+            assert!(!body.contains("retire_"), "a dry run retires nothing");
+        }
     }
 
     /// `[sync] no_history = "send"` names each file it sends over a
@@ -9934,6 +10595,12 @@ mod tests {
                 let body = &code[head..][..code[head..].find("\n}\n").expect("it ends")];
                 // The selection itself sends nothing; its caller is checked.
                 if body.trim_start().starts_with("fn push_selection(") {
+                    continue;
+                }
+                // Neither does a dry run's preview, which names the same
+                // files as ones a real sync would send over.
+                if body.trim_start().starts_with("fn preview_sync(") {
+                    assert!(body.contains("sent_without_history("), "{body}");
                     continue;
                 }
                 assert!(
