@@ -63,6 +63,7 @@ mod tui;
 mod ui;
 mod verbs;
 mod view;
+mod volume;
 mod walk;
 mod workspace;
 
@@ -71,7 +72,7 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::Parser;
 
-use crate::cli::{Cli, Command, ServiceCommand, ShimCommand};
+use crate::cli::{Cli, Command, ServiceCommand, ShimCommand, VolumeCommand};
 
 fn main() -> ExitCode {
     // `ulak __link` stands in for ssh (`link.rs`) and is addressed like it.
@@ -112,10 +113,15 @@ fn host_flag(cli: &Cli) -> Result<Option<String>> {
         Command::Service { .. } => Some("service"),
         Command::Shim { .. } => Some("shim"),
         Command::Completions { .. } => Some("completions"),
+        // Its two servers are --from and --to; a third would select nothing.
+        Command::Volume { .. } => Some("volume"),
         _ => None,
     };
     if let Some(command) = elsewhere {
         let mut err = ui::fail!("--host does not apply to `ulak {command}`");
+        if command == "volume" {
+            err = err.now("name both servers on the command: ulak volume copy <volume> --from <ssh-host> --to <ssh-host>");
+        }
         if command == "shim" {
             err = err.now(format!(
                 "aim a script's docker with the environment instead: env ULAK_HOST={} ulak shim run -- <command>",
@@ -272,6 +278,39 @@ fn run(cli: Cli) -> Result<ExitCode> {
             forget_destination,
             ..
         } => commands::clean(&globals, stack.as_deref(), forget_destination.as_deref()),
+        Command::Volume { command } => match command {
+            VolumeCommand::Copy {
+                volume,
+                from,
+                to,
+                to_name,
+                force,
+                image,
+            } => volume::run(
+                &volume::Request {
+                    volume,
+                    from,
+                    to,
+                    to_name,
+                    force,
+                    image,
+                },
+                &globals,
+            ),
+            VolumeCommand::Docker(argv) => {
+                let forwarded = argv
+                    .iter()
+                    .map(|v| v.to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                Err(ui::fail!("`ulak volume {forwarded}` is not an Ulak command")
+                    .now(format!(
+                        "Docker's volume commands live below `ulak docker`: ulak docker volume {forwarded}"
+                    ))
+                    .now("Ulak's own is: ulak volume copy <volume> --from <ssh-host> --to <ssh-host>")
+                    .into_err())
+            }
+        },
         Command::Docker { args } => docker::dispatch(&globals, args),
         Command::Shim { command } => match command {
             ShimCommand::Install => shim::install(),

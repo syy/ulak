@@ -201,6 +201,7 @@ for every key and what it runs on the server.
 | `ulak shim ...` | Let project scripts use the remote Docker daemon. |
 | `ulak clean [stack]` | Remove the selected remote workspace when no stack uses it. |
 | `ulak clean --forget-destination <ssh-host>` | Retire what this checkout declared on a server that no longer exists, without contacting it. |
+| `ulak volume copy <volume> --from <ssh-host> --to <ssh-host>` | Copy a named Docker volume to another server, for moving a stack. |
 | `ulak service ...` | Install, restart, remove, run, inspect, or read the log of the local background service. |
 | `ulak completions <shell>` | Generate Bash, Zsh, or Fish completions. |
 
@@ -224,8 +225,9 @@ See [preview details](https://github.com/syy/ulak/blob/main/docs/synchronization
 
 When you change `host`, Ulak's management commands can keep addressing the
 server recorded for a running stack. See
-[Changing a stack's server](https://github.com/syy/ulak/blob/main/docs/destinations.md) for destination selection and
-retiring a server that no longer exists.
+[Changing a stack's server](https://github.com/syy/ulak/blob/main/docs/destinations.md) for destination selection,
+copying named volumes with `ulak volume copy`, and retiring a server that no
+longer exists.
 
 ## Configuration
 

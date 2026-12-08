@@ -24,5 +24,56 @@ env ULAK_HOST=new-server ulak docker compose up -d
 ```
 
 Repeat any Compose flags used to start the stack, such as `-f compose.dev.yaml`
-or `-p my-app`. This starts the project on the new server; it does not migrate
-Docker volumes or other server-owned data.
+or `-p my-app`. This starts the project on the new server. It does not migrate
+Docker volumes or other server-owned data by itself.
+
+## Copying named volumes
+
+`ulak volume copy` copies one named Docker volume from one server to another.
+Run it after `down` and before `up`, once for each volume the stack keeps:
+
+```bash
+env ULAK_HOST=old-server ulak docker compose down
+ulak volume copy my-app_db --from old-server --to new-server
+env ULAK_HOST=new-server ulak docker compose up -d
+```
+
+The volume is named by its Docker name. Compose names volume `db` of project
+`my-app` as `my-app_db`; `env ULAK_HOST=old-server ulak docker volume ls` lists
+them. `--to-name <name>` gives the copy another name, which also allows a copy
+on the same server. `--from` and `--to` are SSH destinations, like `host`.
+The command does not use the project's configuration and does not need to run
+in a project directory.
+
+How the copy works:
+
+- A throwaway helper container on each server runs `tar`, and the archive
+  travels through this machine over SSH. The helper image (`busybox` unless
+  `--image` names another) must already be on both servers: Ulak never pulls
+  it. A missing image stops the copy before anything moves and prints the
+  `docker pull` to run.
+- A destination that does not exist is created with the source volume's
+  labels. For a Compose volume copied under its own name, this lets
+  `docker compose up` on the new server use it without warning that it was
+  not created by Compose. With `--to-name`, the labels still name the source's
+  project and volume.
+- The archive lands in a hidden directory inside the destination volume and
+  moves into place only when both ends succeed. A failed or interrupted copy
+  leaves an existing destination's contents as they were, and removes a
+  destination volume it created.
+- File contents, modes, numeric owners (including the volume root's),
+  symlinks, hard links and file modification times are kept. Extended
+  attributes, ACLs and directory modification times are not.
+
+Some situations need consent. A terminal asks, with No as the default.
+`--force` gives consent in scripts. Without a terminal or `--force`, the copy
+is refused:
+
+- **The destination volume is not empty.** With consent its contents are
+  *replaced* by the copy, never merged with it.
+- **A running container uses the destination volume.**
+- **A running container uses the source volume.** A database copied while it
+  writes may be inconsistent; stop the stack first.
+
+A copy onto the same volume is always refused, including when `--from` and
+`--to` are two names for one server: Ulak compares the Docker daemons' IDs.

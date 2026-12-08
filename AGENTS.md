@@ -53,6 +53,7 @@ that header when its rationale changes. Modules below are in `crates/ulak/src/`.
 | Remote commands as channels of one connection | `link.rs` / `link.py` |
 | Bounded subprocesses | `proc.rs` |
 | Service, tunnels and persisted intent | `service.rs`, `agent.rs`, `forward.rs`, `intent.rs` |
+| Copying a named volume between servers | `volume.rs` |
 | Project scripts' Docker shim | `shim.rs` |
 | Audit records and user output | `audit.rs`, `ui.rs` |
 | Dashboard terminal and effects; state and input; drawing | `tui.rs`, `app.rs`, `view.rs` |

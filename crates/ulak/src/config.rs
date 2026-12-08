@@ -1455,12 +1455,21 @@ pub fn host_flag() -> Option<&'static str> {
 /// An empty value is refused, not read as unset: unlike `ULAK_HOST=${MAYBE}`,
 /// nobody types `--host ""` meaning "the layer below".
 pub(crate) fn validate_host_flag(raw: &str) -> Result<String> {
+    validate_dest_flag(HOST_FLAG_NAME, raw)
+}
+
+/// Any flag whose value is one SSH destination (`--host`, and `ulak volume
+/// copy`'s `--from`/`--to`), refused in words that name that flag.
+pub(crate) fn validate_dest_flag(flag: &str, raw: &str) -> Result<String> {
     ssh_dest_rule(raw).map_err(|why| {
-        fail!("{HOST_FLAG_NAME} {} is not an SSH destination: {why}", shown_value(raw))
-            .now(format!(
-                "pass one SSH destination: an alias, hostname, or user@hostname, e.g. {HOST_FLAG_NAME} me@dev-box"
-            ))
-            .into_err()
+        fail!(
+            "{flag} {} is not an SSH destination: {why}",
+            shown_value(raw)
+        )
+        .now(format!(
+            "pass one SSH destination: an alias, hostname, or user@hostname, e.g. {flag} me@dev-box"
+        ))
+        .into_err()
     })
 }
 
