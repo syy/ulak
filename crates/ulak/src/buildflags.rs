@@ -19,6 +19,11 @@
 //! words are NOT flags — because the context can only be picked out by
 //! a reader that already knows which words a flag has eaten.
 //!
+//! The smaller Buildx commands that name paths too — `policy eval`,
+//! `policy test`, `history trace` — cannot borrow `build`'s table, whose
+//! idea of which words a flag eats is wrong for them. `read` walks any
+//! command's argv by a `Grammar` of its own, by the same pflag rules.
+//!
 //! Every claim here was measured against the client on this machine —
 //! Docker 29.4.0, Buildx 0.33.0 — and not remembered. `docker build`,
 //! `docker image build` and `docker builder build` are all aliases of
@@ -704,7 +709,7 @@ fn resolve(cwd: &Path, raw: &str, found: &Found, carrier: &Carrier) -> Result<Pa
 /// that it does not exist yet. It still has to come back clean: callers
 /// test these against the workspace anchor with `starts_with`, which a
 /// surviving `..` component would quietly defeat.
-fn folded(path: &Path) -> PathBuf {
+pub(crate) fn folded(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for part in path.components() {
         match part {
@@ -1170,6 +1175,159 @@ fn csv_error(flag: &str, value: &str, why: &str) -> anyhow::Error {
         .now("a field holding a comma is quoted WHOLE — \"src=./a,b\" — and a quote inside one is doubled")
         .now("ulak stops here rather than guess where the path ends, because a guess is the wrong machine's filesystem")
         .into_err()
+}
+
+// ─── the smaller Buildx commands ────────────────────────────────────
+
+/// The flags of one Buildx command other than `build`, as its own
+/// `--help` lists them.
+///
+/// `classify` is `build`'s grammar and cannot be borrowed: `policy test
+/// --run x .` and `policy eval --fields a .` would read `x` and `a` as
+/// positionals, because to `build` those words are not flags at all. A
+/// command that has to find its positional or one flag's value gets a
+/// table of its own, read by the same pflag rules: booleans may lead a
+/// short bundle, the first value-taking letter takes the rest of the word
+/// (one `=` stripped), and nothing after `--` is a flag.
+pub struct Grammar {
+    /// Long flags that take a value, each with its short letter if any.
+    pub values: &'static [(&'static str, Option<char>)],
+    /// Long flags that take none.
+    pub switches: &'static [(&'static str, Option<char>)],
+}
+
+/// One flag as it was typed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Flag {
+    /// Its long name, whichever spelling was typed: `--file` for `-f`.
+    pub long: &'static str,
+    /// The flag as typed, without its value — `-f`, `--file` — for an
+    /// error to quote beside the value.
+    pub typed: String,
+    /// The word holding the value and the byte range of the value alone.
+    /// `None` for a switch typed bare, or a value flag that ended argv.
+    pub value: Option<(usize, Range<usize>)>,
+}
+
+/// One command line, read by its own grammar.
+#[derive(Debug, Default)]
+pub struct Words {
+    /// Every flag, in argv order — pflag's last one wins, so callers
+    /// look from the end.
+    pub flags: Vec<Flag>,
+    /// Indexes of the words that are not flags or flag values.
+    pub positionals: Vec<usize>,
+}
+
+impl Words {
+    /// The last of these flags typed, which is the one pflag keeps.
+    /// Several names because a deprecated spelling can share a variable:
+    /// `policy eval --filename` writes the same string `--file` does.
+    pub fn last(&self, longs: &[&str]) -> Option<&Flag> {
+        self.flags.iter().rev().find(|f| longs.contains(&f.long))
+    }
+
+    /// Whether a switch ended up on: `--print`, `--print=true`, and not
+    /// `--print=false` or a `--print` that a later `=false` turned off.
+    pub fn on(&self, args: &[String], long: &str) -> bool {
+        match self.last(&[long]) {
+            None => false,
+            Some(Flag { value: None, .. }) => true,
+            Some(Flag {
+                value: Some((i, span)),
+                ..
+            }) => TRUE_WORDS.contains(&&args[*i][span.clone()]),
+        }
+    }
+}
+
+/// Read `args[tail_start..]` with `grammar`.
+pub fn read(args: &[String], tail_start: usize, grammar: &Grammar) -> Words {
+    let mut out = Words::default();
+    let mut i = tail_start;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            out.positionals.extend(i + 1..args.len());
+            break;
+        }
+        if let Some(rest) = arg.strip_prefix("--") {
+            let (name, value_at) = match rest.find('=') {
+                Some(eq) => (&rest[..eq], Some("--".len() + eq + 1)),
+                None => (rest, None),
+            };
+            let long_of = |table: &'static [(&'static str, Option<char>)]| {
+                table.iter().map(|(l, _)| *l).find(|l| l[2..] == *name)
+            };
+            if let Some(long) = long_of(grammar.values) {
+                let value = match value_at {
+                    Some(at) => Some((i, at..arg.len())),
+                    None => args.get(i + 1).map(|v| (i + 1, 0..v.len())),
+                };
+                out.flags.push(Flag {
+                    long,
+                    typed: format!("--{name}"),
+                    value,
+                });
+                i += if value_at.is_some() { 1 } else { 2 };
+                continue;
+            }
+            if let Some(long) = long_of(grammar.switches) {
+                out.flags.push(Flag {
+                    long,
+                    typed: format!("--{name}"),
+                    value: value_at.map(|at| (i, at..arg.len())),
+                });
+            }
+            // An unknown long flag: the client refuses the whole line,
+            // so what it would have eaten cannot matter.
+            i += 1;
+            continue;
+        }
+        if arg == "-" || !arg.starts_with('-') {
+            out.positionals.push(i);
+            i += 1;
+            continue;
+        }
+        let short = |table: &'static [(&'static str, Option<char>)], ch: char| {
+            table.iter().find(|(_, s)| *s == Some(ch)).map(|(l, _)| *l)
+        };
+        let mut step = 1;
+        for (pos, ch) in arg.char_indices().skip(1) {
+            if let Some(long) = short(grammar.switches, ch) {
+                out.flags.push(Flag {
+                    long,
+                    typed: format!("-{ch}"),
+                    value: None,
+                });
+                continue;
+            }
+            let Some(long) = short(grammar.values, ch) else {
+                break;
+            };
+            let after = pos + ch.len_utf8();
+            let tail = &arg[after..];
+            let value = if tail.is_empty() {
+                step = 2;
+                args.get(i + 1).map(|v| (i + 1, 0..v.len()))
+            } else {
+                let at = if tail.starts_with('=') {
+                    after + 1
+                } else {
+                    after
+                };
+                Some((i, at..arg.len()))
+            };
+            out.flags.push(Flag {
+                long,
+                typed: format!("-{ch}"),
+                value,
+            });
+            break;
+        }
+        i += step;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2055,5 +2213,72 @@ mod tests {
             1,
             "the secret beside a help-shaped value is still a local path"
         );
+    }
+
+    const SMALL: Grammar = Grammar {
+        values: &[("--file", Some('f')), ("--run", None)],
+        switches: &[("--debug", Some('D')), ("--print", None)],
+    };
+
+    fn small(args: &[&str]) -> (Vec<String>, Words) {
+        let argv = v(args);
+        let words = read(&argv, 2, &SMALL);
+        (argv, words)
+    }
+
+    #[test]
+    fn a_commands_own_grammar_finds_its_values_in_every_pflag_spelling() {
+        for (args, value) in [
+            (vec!["policy", "eval", "-f", "x", "src"], "x"),
+            (vec!["policy", "eval", "-fx", "src"], "x"),
+            (vec!["policy", "eval", "-f=x", "src"], "x"),
+            (vec!["policy", "eval", "-Df", "x", "src"], "x"),
+            (vec!["policy", "eval", "-Dfx", "src"], "x"),
+            (vec!["policy", "eval", "--file", "x", "src"], "x"),
+            (vec!["policy", "eval", "--file=x", "src"], "x"),
+        ] {
+            let (argv, words) = small(&args);
+            let flag = words.last(&["--file"]).unwrap();
+            let (i, span) = flag.value.clone().unwrap();
+            assert_eq!(&argv[i][span], value, "{args:?}");
+            let typed = if args[2].starts_with("--") {
+                "--file"
+            } else {
+                "-f"
+            };
+            assert_eq!(
+                flag.typed, typed,
+                "the value is never part of the flag quoted"
+            );
+            assert_eq!(words.positionals.len(), 1, "{args:?}");
+            assert_eq!(argv[words.positionals[0]], "src", "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_value_is_not_a_positional_and_nothing_after_dashes_is_a_flag() {
+        let (_, words) = small(&["policy", "test", "--run", "allow", "tests"]);
+        assert_eq!(words.positionals, vec![4]);
+        let (_, words) = small(&["policy", "test", "--", "-f", "x"]);
+        assert_eq!(words.positionals, vec![3, 4]);
+        assert!(words.flags.is_empty());
+        // `-` is stdin, a positional, never a flag.
+        let (_, words) = small(&["policy", "eval", "-"]);
+        assert_eq!(words.positionals, vec![2]);
+    }
+
+    #[test]
+    fn a_switch_is_on_only_as_pflag_leaves_it() {
+        for (args, on) in [
+            (vec!["p", "e", "--print"], true),
+            (vec!["p", "e", "--print=true"], true),
+            (vec!["p", "e", "--print=1"], true),
+            (vec!["p", "e", "--print=false"], false),
+            (vec!["p", "e", "--print", "--print=0"], false),
+            (vec!["p", "e"], false),
+        ] {
+            let (argv, words) = small(&args);
+            assert_eq!(words.on(&argv, "--print"), on, "{args:?}");
+        }
     }
 }

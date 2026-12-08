@@ -122,6 +122,14 @@ pub fn dispatch(globals: &[String], argv: Vec<OsString>) -> Result<ExitCode> {
             reject_compose_globals(globals, &branch)?;
             crate::runspec::run(&resolved)
         }
+        Route::Policy => {
+            reject_compose_globals(globals, &branch)?;
+            crate::policy::run(&resolved)
+        }
+        Route::Trace => {
+            reject_compose_globals(globals, &branch)?;
+            crate::trace::run(&resolved)
+        }
         Route::Excluded(why) => Err(fail!("`docker {branch}` is not carried to the server")
             .now(why)
             .into_err()),
@@ -365,7 +373,14 @@ const STDIN_COMMANDS: &[&str] = &[
 /// sees EOF says so and aborts — where the swallowing it prevents fails
 /// silently.
 fn stdin_for(resolved: &Resolved) -> std::process::Stdio {
-    if wants_this_terminals_stdin(resolved, std::io::stdin().is_terminal()) {
+    stdin_when(wants_this_terminals_stdin(resolved, false))
+}
+
+/// The same rule for an engine that knows for itself whether this
+/// invocation reads stdin — `policy eval -f -` does, `policy eval -f x`
+/// does not, and one leaf cannot say which.
+pub(crate) fn stdin_when(reads_stdin: bool) -> std::process::Stdio {
+    if std::io::stdin().is_terminal() || reads_stdin {
         std::process::Stdio::inherit()
     } else {
         std::process::Stdio::null()
@@ -423,21 +438,7 @@ impl Remote {
         tty: Tty,
         secret_flags: &[&str],
     ) -> (std::process::Command, String) {
-        let head = match workdir {
-            Some(dir) => format!("mkdir -p {d} && cd {d} && docker", d = sh_quote(dir)),
-            None => "docker".into(),
-        };
-        let mut remote = head.clone();
-        let mut redacted = head;
-        for (arg, safe) in args
-            .iter()
-            .zip(crate::passthrough::redact_argv(args, secret_flags))
-        {
-            remote.push(' ');
-            remote.push_str(&sh_quote(arg));
-            redacted.push(' ');
-            redacted.push_str(&sh_quote(&safe));
-        }
+        let (remote, redacted) = remote_line(args, workdir, secret_flags);
         let mut cmd = self.ssh.command();
         let want_tty = match tty {
             Tty::Force => true,
@@ -515,6 +516,30 @@ impl Remote {
         crate::passthrough::record_ssh_audit(&cmd, &redacted, status.code());
         Ok(status)
     }
+}
+
+/// One remote `docker …` line, every word quoted, and its audit-safe twin.
+pub(crate) fn remote_line(
+    args: &[String],
+    workdir: Option<&str>,
+    secret_flags: &[&str],
+) -> (String, String) {
+    let head = match workdir {
+        Some(dir) => format!("mkdir -p {d} && cd {d} && docker", d = sh_quote(dir)),
+        None => "docker".into(),
+    };
+    let mut remote = head.clone();
+    let mut redacted = head;
+    for (arg, safe) in args
+        .iter()
+        .zip(crate::passthrough::redact_argv(args, secret_flags))
+    {
+        remote.push(' ');
+        remote.push_str(&sh_quote(arg));
+        redacted.push(' ');
+        redacted.push_str(&sh_quote(&safe));
+    }
+    (remote, redacted)
 }
 
 pub fn build(resolved: &Resolved) -> Result<ExitCode> {
@@ -1284,7 +1309,7 @@ fn remote_context(raw: &str) -> bool {
     raw.contains("://") || raw.starts_with("git@")
 }
 
-fn relative_from(from: &Path, target: &Path) -> String {
+pub(crate) fn relative_from(from: &Path, target: &Path) -> String {
     let common = crate::invocation::common_ancestor(&[from, target]);
     let mut out = PathBuf::new();
     if let Ok(up) = from.strip_prefix(&common) {

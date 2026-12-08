@@ -35,6 +35,7 @@ mod observer;
 mod passthrough;
 #[cfg(test)]
 mod pictures;
+mod policy;
 mod proc;
 mod runspec;
 mod selection;
@@ -44,6 +45,7 @@ mod ssh;
 mod stack;
 mod stream;
 mod sync;
+mod trace;
 mod tui;
 mod ui;
 mod verbs;

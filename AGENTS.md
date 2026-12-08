@@ -40,6 +40,7 @@ that header when its rationale changes. Modules below are in `crates/ulak/src/`.
 | Docker command routes | `catalog.rs` (table), `docker.rs` (dispatch) |
 | Compose model, footprint, bound configuration | `compose.rs`, `footprint.rs`, `config.rs` |
 | Local paths in argv | `composepaths.rs`, `buildflags.rs`, `runspec.rs` |
+| Build-policy commands' files; the build trace viewer tunnel | `policy.rs`, `trace.rs` |
 | File selection and ignores | `walk.rs`, `dockerignore.rs`, `selection.rs` |
 | Transfers, deletion and claims | `sync.rs`, `ledger.rs` |
 | Common content and digest validity | `baseline.rs` / `baseline.py`, `hashcache.rs` |
