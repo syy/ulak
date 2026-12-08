@@ -152,6 +152,22 @@
 //! watcher notice finds diverged and drops what a guarded send or an
 //! equal notice settles (`settle_conflicts`); only those prove it.
 //!
+//! A person settles a held conflict by naming the copy to keep
+//! (`ulak sync --keep-local/--keep-remote`, `Resolve`), and only then is
+//! one chosen. `take_sides` judges every name before either leg moves a
+//! byte and refuses the lot if one has not diverged on this survey (both
+//! copies moved since they last agreed, or none is on record): any other
+//! file already has a direction, and a deletion on either end is never a
+//! conflict. A kept local copy goes through the one push with the
+//! server copy AS SURVEYED standing in for its ancestor
+//! (`Survey::overwrite`), so it is guarded, claimed and recorded like any
+//! send, and held again if the server moved since. The stand-in is never
+//! written to the common record. A kept server copy comes home over the
+//! channel alone and lands under the survey's local stamp (`take_theirs`);
+//! the pull's `--update` would silently keep a newer local edit. Either
+//! way the record advances only on a receipt or an observed agreement,
+//! and a name it did not reach fails the command after the sync.
+//!
 //! A claimed row deleted here whose server copy changed since the last
 //! agreed content (`moved_on_the_server`) is not deleted and does not stop
 //! the sync: the server's edit wins. A server copy ulak itself sent
@@ -356,7 +372,7 @@ pub fn reconcile_changes(
 ) -> Result<SyncReport> {
     if opts.dry_run {
         *session = Session::default();
-        return reconcile_once(project, fp, ssh, opts);
+        return reconcile_once(project, fp, ssh, opts, &Resolve::default());
     }
     let signature = format!(
         "{}:{:?}:{}",
@@ -1304,19 +1320,31 @@ fn directory_children(
 /// The whole reconcile shares ONE budget. Bounding each rsync leg
 /// separately let a dead link cost ~32 minutes of held lock, which is
 /// also the longest a human `ulak docker compose up` could have waited behind it.
+/// One full reconcile, settling the conflicts `resolve` names on the way
+/// (`take_sides`). A named conflict left unsettled fails the command once
+/// the rest of the sync is done, and both copies are still there.
 pub fn reconcile_once(
     project: &Project,
     fp: &Footprint,
     ssh: &Ssh,
     opts: &SyncOptions,
+    resolve: &Resolve,
 ) -> Result<SyncReport> {
     let deadline = crate::proc::Budget::new(crate::proc::RECONCILE);
     if opts.dry_run {
+        // `resolution` refuses the pair; a preview that silently dropped
+        // the choice would show a sync that is not the one asked for.
+        if !resolve.is_empty() {
+            return Err(dry_run_refusal(resolve.flag()));
+        }
         return run_sync(project, fp, ssh, opts, &deadline);
     }
+    resolve.refuse_protected(&project.sync_rules().protect)?;
     let plan = checked_plan(project, fp)?;
-    let (report, mut survey) = reconcile_full(project, fp, ssh, opts, plan, &deadline)?;
+    let (report, mut survey) = reconcile_full(project, fp, ssh, opts, plan, &deadline, resolve)?;
+    let unresolved = resolve.settled(&survey, opts.quiet);
     survey.finish()?;
+    resolve.fail_unresolved(&unresolved, project)?;
     Ok(report)
 }
 
@@ -1329,9 +1357,20 @@ fn reconcile_full(
     opts: &SyncOptions,
     plan: walk::WalkReport,
     deadline: &crate::proc::Budget,
+    resolve: &Resolve,
 ) -> Result<(SyncReport, Survey)> {
     let started = std::time::SystemTime::now();
     let (mut survey, doomed, doomed_dirs) = prepare(project, fp, ssh, plan, true, deadline)?;
+    let mut channel = None;
+    take_sides(
+        project,
+        fp,
+        ssh,
+        resolve,
+        &mut survey,
+        &doomed,
+        &mut channel,
+    )?;
     let report = transfer(
         project,
         fp,
@@ -1342,7 +1381,7 @@ fn reconcile_full(
         doomed_dirs,
         started,
         deadline,
-        &mut None,
+        &mut channel,
     )?;
     Ok((report, survey))
 }
@@ -1528,6 +1567,11 @@ struct Survey {
     cache: crate::hashcache::Cache,
     /// The leaves this survey's push held as conflicts.
     conflicts: std::collections::BTreeSet<String>,
+    /// Server copies a person chose to overwrite (`--keep-local`), by the
+    /// content the survey read them at. The push judges those names as
+    /// if that copy were the common ancestor (`ancestors`); it is never
+    /// written to `common`, whose `compact` would persist it.
+    overwrite: std::collections::BTreeMap<String, String>,
 }
 
 /// Above this many exact names, one traversing rsync is cheaper than the
@@ -1593,7 +1637,24 @@ impl Survey {
             common,
             cache,
             conflicts: std::collections::BTreeSet::new(),
+            overwrite: std::collections::BTreeMap::new(),
         })
+    }
+
+    /// The ancestors the push judges by: the common record, with each
+    /// server copy in `overwrite` standing in for its name's. Borrowed
+    /// as it is unless a person chose a side.
+    fn ancestors(&self) -> std::borrow::Cow<'_, crate::baseline::Contents> {
+        if self.overwrite.is_empty() {
+            return std::borrow::Cow::Borrowed(&self.common.entries);
+        }
+        let mut base = self.common.entries.clone();
+        base.extend(
+            self.overwrite
+                .iter()
+                .map(|(p, c)| (p.clone(), Some(c.clone()))),
+        );
+        std::borrow::Cow::Owned(base)
     }
 
     /// What a transfer just made equal, re-read on both ends and folded
@@ -1734,6 +1795,362 @@ fn conflicts_among(
     out.sort();
     out.dedup();
     out
+}
+
+/// The conflicts a person settled by naming the copy to keep:
+/// `ulak sync --keep-local PATH` and `--keep-remote PATH`. Each name is
+/// anchor-relative, as the conflict warning and `ulak status` print it.
+/// Built only by `resolution`, so every name is normalized and no name
+/// is on both sides.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Resolve {
+    local: std::collections::BTreeSet<String>,
+    remote: std::collections::BTreeSet<String>,
+}
+
+const KEEP_LOCAL: &str = "--keep-local";
+const KEEP_REMOTE: &str = "--keep-remote";
+
+/// The flags as typed, checked before anything connects: relative names
+/// inside the project, one side per name, and never a preview.
+pub fn resolution(keep_local: &[String], keep_remote: &[String], dry_run: bool) -> Result<Resolve> {
+    let mut resolve = Resolve::default();
+    for raw in keep_local {
+        resolve.local.insert(conflict_name(KEEP_LOCAL, raw)?);
+    }
+    for raw in keep_remote {
+        resolve.remote.insert(conflict_name(KEEP_REMOTE, raw)?);
+    }
+    if dry_run && !resolve.is_empty() {
+        return Err(dry_run_refusal(resolve.flag()));
+    }
+    if let Some(both) = resolve.local.intersection(&resolve.remote).next() {
+        return Err(
+            fail!("{both} is named by both {KEEP_LOCAL} and {KEEP_REMOTE}")
+                .now(format!(
+                    "keep one copy of it: {KEEP_LOCAL} {both} sends this machine's, \
+                     {KEEP_REMOTE} {both} brings the server's home"
+                ))
+                .into_err(),
+        );
+    }
+    Ok(resolve)
+}
+
+/// A resolution changes both copies of a file, which a preview must not
+/// do and cannot show truthfully.
+fn dry_run_refusal(flag: &str) -> anyhow::Error {
+    fail!("{flag} cannot be combined with --dry-run: choosing a copy is not previewed")
+        .now("preview the rest of the sync with ulak sync --dry-run")
+        .now(format!(
+            "then settle the conflict with ulak sync {flag} PATH, which changes only the files it names"
+        ))
+        .into_err()
+}
+
+/// One typed name, spelled the way the survey keys it: `./a//b/` is
+/// `a/b`. Absolute names and `..` are refused rather than resolved
+/// against the working directory, because the name a conflict warning
+/// prints is relative to the synchronized root, not to where it is typed.
+fn conflict_name(flag: &str, raw: &str) -> Result<String> {
+    use std::path::Component;
+    let mut parts = Vec::new();
+    for component in std::path::Path::new(raw).components() {
+        match component {
+            // Typed as a String, so every part is UTF-8 already.
+            Component::Normal(part) => parts.push(part.to_str().unwrap_or_default().to_owned()),
+            Component::CurDir => {}
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(fail!("{flag} {raw}: the path must be relative")
+                    .now("name the file as the conflict warning or ulak status prints it, relative to the project's synchronized root")
+                    .into_err());
+            }
+            Component::ParentDir => {
+                return Err(fail!("{flag} {raw}: the path may not contain ..")
+                    .now("name the file as the conflict warning or ulak status prints it, relative to the project's synchronized root")
+                    .into_err());
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(fail!("{flag} {raw:?} names no file")
+            .now("name the file as the conflict warning or ulak status prints it")
+            .into_err());
+    }
+    Ok(parts.join("/"))
+}
+
+impl Resolve {
+    pub fn is_empty(&self) -> bool {
+        self.local.is_empty() && self.remote.is_empty()
+    }
+
+    /// The flag a refusal quotes: whichever was typed.
+    fn flag(&self) -> &'static str {
+        if self.local.is_empty() {
+            KEEP_REMOTE
+        } else {
+            KEEP_LOCAL
+        }
+    }
+
+    /// Every name with the flag that named it, in sorted order.
+    fn named(&self) -> impl Iterator<Item = (&String, &'static str)> {
+        self.local
+            .iter()
+            .map(|p| (p, KEEP_LOCAL))
+            .chain(self.remote.iter().map(|p| (p, KEEP_REMOTE)))
+    }
+
+    /// A `[sync] protect` path is the server's alone: never sent, never
+    /// brought home, so it can never be a conflict to settle.
+    fn refuse_protected(&self, protect: &[String]) -> Result<()> {
+        for (p, flag) in self.named() {
+            if walk::protected(protect, p) {
+                return Err(fail!("{flag} {p}: the path is under [sync] protect")
+                    .now("protected paths belong to the server and never sync, so they cannot conflict")
+                    .now("remove the entry from [sync] protect in ulak.toml first if this file should sync")
+                    .into_err());
+            }
+        }
+        Ok(())
+    }
+
+    /// The names whose conflict this sync settled, said by name; the
+    /// rest are returned. Settled means recorded: the common record holds
+    /// exactly the server copy the survey now knows, which only a
+    /// confirmed send, a confirmed landing or an observed agreement
+    /// writes (a conflict starts with the server copy away from the record).
+    fn settled(&self, survey: &Survey, quiet: bool) -> Vec<String> {
+        let mut unresolved = Vec::new();
+        for (p, flag) in self.named() {
+            let agreed = survey
+                .remote
+                .get(p)
+                .and_then(Option::as_ref)
+                .is_some_and(|r| survey.common.get(p) == Some(r));
+            if !agreed {
+                unresolved.push(p.clone());
+            } else if !quiet {
+                ui::ok(&format!(
+                    "{p}: conflict resolved — kept {}",
+                    if flag == KEEP_LOCAL {
+                        "this machine's copy"
+                    } else {
+                        "the server's copy"
+                    }
+                ));
+            }
+        }
+        unresolved
+    }
+
+    fn fail_unresolved(&self, unresolved: &[String], project: &Project) -> Result<()> {
+        if unresolved.is_empty() {
+            return Ok(());
+        }
+        let mut retry = vec!["sync"];
+        for p in unresolved {
+            retry.push(if self.local.contains(p) {
+                KEEP_LOCAL
+            } else {
+                KEEP_REMOTE
+            });
+            retry.push(p.as_str());
+        }
+        Err(fail!(
+            "the conflict in {} was not resolved; both copies are preserved",
+            unresolved.join(", ")
+        )
+        .now("a copy changed while this sync ran; the warnings above name it")
+        .now(format!(
+            "try again: {}",
+            crate::management::root_command(project, &retry)
+        ))
+        .into_err())
+    }
+}
+
+/// Whether a side may be chosen for a name: both copies exist, differ,
+/// and neither is the content they last agreed on — both moved since, or
+/// none is on record. That is every conflict the push holds, and also a
+/// divergence without history that `[sync] no_history = "send"` would
+/// settle for the local copy. Anything else has a direction already,
+/// and `unchosen` says which.
+fn diverged(base: Option<&String>, local: &String, remote: &String) -> bool {
+    local != remote && base != Some(local) && base != Some(remote)
+}
+
+/// The refusal for a name that is not diverged, saying what a plain sync
+/// does with it, so the way out never undoes the copy that was asked for.
+fn unchosen(flag: &str, p: &str, base: Option<&String>, local: &String) -> anyhow::Error {
+    let plain = if base == Some(local) {
+        "only the server changed it, so ulak sync without the flag brings the server's copy home"
+    } else {
+        "only this machine changed it, so ulak sync without the flag sends this machine's copy"
+    };
+    fail!("{flag} {p}: the file is not in conflict")
+        .now(plain)
+        .now("to keep the other copy instead, make it match by hand first")
+        .into_err()
+}
+
+/// Settle the conflicts a person named, before either leg moves a byte.
+///
+/// Every name is judged first and one that is not a conflict refuses the
+/// whole sync: a typo must not resolve half the list, and an unconflicted
+/// file never needs a side chosen. A deletion on either end is never a
+/// conflict (module header): the server's edit already wins over a local
+/// deletion, and a pull never deletes a local file.
+///
+/// `--keep-local` names go into `Survey::overwrite`, so the ONE push
+/// (`push_and_claim`) sends them guarded on the server copy as surveyed:
+/// claimed, receipted and recorded like any other send, and held again if
+/// the server moved since. `--keep-remote` names come home here, over the
+/// channel only, and land through `stream::land` under the stamp the
+/// survey read the local copy at. The pull's rsync refresh carries
+/// `--update`, which would quietly keep a newer local edit, so it is not
+/// a way home for a choice.
+fn take_sides(
+    project: &Project,
+    fp: &Footprint,
+    ssh: &Ssh,
+    resolve: &Resolve,
+    survey: &mut Survey,
+    doomed: &[String],
+    channel: &mut Option<crate::stream::Client>,
+) -> Result<()> {
+    if resolve.is_empty() {
+        return Ok(());
+    }
+    let mut overwrite = std::collections::BTreeMap::new();
+    for (p, flag) in resolve.named() {
+        let base = survey.common.get(p);
+        let remote = survey.remote.get(p).and_then(Option::as_ref);
+        let Some(local) = survey.local.get(p) else {
+            return Err(if doomed.contains(p) {
+                fail!("{flag} {p}: the file is deleted here, which is not a conflict")
+                    .now("without the flag, ulak sync deletes the server copy, or brings it back when the server changed it since the last sync")
+                    .now("to keep the server's copy, restore the file here before syncing")
+                    .into_err()
+            } else {
+                fail!("{flag} {p}: not a file this project synchronizes")
+                    .now("name the file as the conflict warning or ulak status prints it")
+                    .now("files outside the Compose footprint or under [sync] exclude never conflict")
+                    .into_err()
+            });
+        };
+        let Some(local) = local.as_ref() else {
+            return Err(
+                fail!("{flag} {p}: the file disappeared here while ulak sync read it")
+                    .now("run the command again once it is back")
+                    .into_err(),
+            );
+        };
+        let Some(remote) = remote else {
+            return Err(fail!("{flag} {p}: the server has no copy, which is not a conflict")
+                .now("without the flag, ulak sync sends this machine's copy back")
+                .now("Ulak never deletes a local file; delete it yourself to keep the server's deletion")
+                .into_err());
+        };
+        if local == remote {
+            return Err(fail!("{flag} {p}: both copies already agree")
+                .now("run ulak sync without the flag")
+                .into_err());
+        }
+        if !diverged(base, local, remote) {
+            return Err(unchosen(flag, p, base, local));
+        }
+        if flag == KEEP_LOCAL {
+            overwrite.insert(p.clone(), remote.clone());
+        }
+    }
+    let theirs: Vec<String> = resolve.remote.iter().cloned().collect();
+    take_theirs(project, fp, ssh, survey, &theirs, channel)?;
+    survey.overwrite = overwrite;
+    Ok(())
+}
+
+/// Bring the server's copy of each conflicted name home, over the channel
+/// alone (`take_sides`). A copy lands only while the server still holds
+/// what the survey read and the local file still carries the survey's
+/// stamp; either moving leaves both copies and the name unresolved. A
+/// batch the channel cannot carry fails before anything lands.
+fn take_theirs(
+    project: &Project,
+    fp: &Footprint,
+    ssh: &Ssh,
+    survey: &mut Survey,
+    names: &[String],
+    channel: &mut Option<crate::stream::Client>,
+) -> Result<()> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let mut batch = crate::stream::Batch::new();
+    if names.iter().any(|p| batch.read(p.clone()).is_none()) {
+        return Err(fail!(
+            "{KEEP_REMOTE} names {} files; one sync brings home at most 64",
+            names.len()
+        )
+        .now("resolve them over several runs of ulak sync")
+        .into_err());
+    }
+    let applied = match channel_send(project, ssh, channel, batch)? {
+        Sent::Applied(applied) => applied,
+        Sent::Refused(refused) => {
+            let named: Vec<String> = refused
+                .iter()
+                .map(|(p, why)| format!("{p} ({why})"))
+                .collect();
+            return Err(fail!(
+                "{KEEP_REMOTE} could not bring the server's copy home: {}",
+                named.join(", ")
+            )
+            .now("only regular files up to 1 MiB come home this way")
+            .now("copy the server's file over the local one yourself, then run ulak sync")
+            .into_err());
+        }
+        Sent::Unavailable | Sent::Lost => {
+            return Err(fail!(
+                "{KEEP_REMOTE} needs the persistent transfer channel, which did not answer"
+            )
+            .now("nothing was brought home; run the command again")
+            .into_err());
+        }
+    };
+    let mut agreed = crate::baseline::Contents::new();
+    for pulled in &applied.pulled {
+        let surveyed = survey.remote.get(&pulled.path).and_then(Option::as_ref);
+        if surveyed != Some(&pulled.content) {
+            ui::warn(&format!(
+                "{}: the server's copy changed since this sync compared it; both copies are preserved",
+                pulled.path
+            ));
+            continue;
+        }
+        let Some(expected) = survey.cache.stamp_of(&pulled.path) else {
+            ui::warn(&format!(
+                "{}: the server's copy was not brought home — the local entry is not a regular file; both copies are preserved",
+                pulled.path
+            ));
+            continue;
+        };
+        if crate::stream::land(&fp.anchor, pulled, Some(expected))?.is_some() {
+            agreed.insert(pulled.path.clone(), Some(pulled.content.clone()));
+        } else {
+            // `land` names an unsafe path itself; a guard that no longer
+            // holds is silent there.
+            ui::warn(&format!(
+                "{}: the server's copy was not brought home — the local copy changed since this sync compared it, or its path is not safe to write; both copies are preserved",
+                pulled.path
+            ));
+        }
+    }
+    survey.common.record(agreed.clone())?;
+    survey.local.extend(agreed.clone());
+    survey.remote.extend(agreed);
+    Ok(())
 }
 
 pub fn run_sync(
@@ -2292,19 +2709,19 @@ fn push_and_claim(
     deadline: &crate::proc::Budget,
     channel: &mut Option<crate::stream::Client>,
 ) -> Result<Vec<Event>> {
+    // One view of the ancestors for all three judgements: a name a person
+    // resolved with `--keep-local` must be neither held nor announced.
+    let base = survey.ancestors();
     let (mut held, selected) = push_selection(
         project.config.sync.no_history,
-        &survey.common.entries,
+        &base,
         &survey.local,
         &survey.remote,
     );
-    say_what_no_history_sends(
-        &selected,
-        &survey.common.entries,
-        &survey.local,
-        &survey.remote,
-    );
-    for p in conflicts_among(&held, &survey.common.entries, &survey.local, &survey.remote) {
+    say_what_no_history_sends(&selected, &base, &survey.local, &survey.remote);
+    let conflicts = conflicts_among(&held, &base, &survey.local, &survey.remote);
+    drop(base);
+    for p in conflicts {
         ui::warn(&format!(
             "sync conflict: {p} — both copies are preserved; make their contents agree to resume syncing this file"
         ));
@@ -6781,6 +7198,7 @@ mod tests {
             common: crate::baseline::State::load(&state, local.path()).unwrap(),
             cache,
             conflicts: Default::default(),
+            overwrite: Default::default(),
         };
         let rp = remote.path().join("new.rs");
         std::fs::write(&rp, b"server's own work").unwrap();
@@ -6835,6 +7253,668 @@ mod tests {
             common: crate::baseline::State::load(&state, &project.anchor).unwrap(),
             cache,
             conflicts: Default::default(),
+            overwrite: Default::default(),
+        }
+    }
+
+    /// A survey of several leaves read from both trees as they are now,
+    /// with `agreed` recorded as the content both ends last shared.
+    fn conflict_survey(
+        project: &Project,
+        ssh: &Ssh,
+        remote: &std::path::Path,
+        agreed: &[(&str, &[u8])],
+        names: &[&str],
+    ) -> Survey {
+        let state = project.state_key(&ssh.dest);
+        let mut cache = crate::hashcache::Cache::open(&state, &project.anchor);
+        let mut local = crate::baseline::Contents::new();
+        let mut theirs = crate::baseline::Contents::new();
+        for name in names {
+            local.insert(
+                name.to_string(),
+                cache.fingerprint(&project.anchor, name).unwrap(),
+            );
+            theirs.insert(
+                name.to_string(),
+                crate::baseline::fingerprint(&remote.join(name)).unwrap(),
+            );
+        }
+        let mut common = crate::baseline::State::load(&state, &project.anchor).unwrap();
+        common
+            .record(
+                agreed
+                    .iter()
+                    .map(|(name, bytes)| {
+                        (
+                            name.to_string(),
+                            Some(crate::baseline::regular(bytes, 0o100644)),
+                        )
+                    })
+                    .collect(),
+            )
+            .unwrap();
+        Survey {
+            plan: walk::WalkReport {
+                kept: names.iter().map(|n| n.as_bytes().to_vec()).collect(),
+                ..Default::default()
+            },
+            local,
+            remote: theirs,
+            local_dirs: Default::default(),
+            remote_dirs: Default::default(),
+            listing: None,
+            returning_when_listed: Default::default(),
+            common,
+            cache,
+            conflicts: Default::default(),
+            overwrite: Default::default(),
+        }
+    }
+
+    /// Two files edited on both ends since they last agreed.
+    fn two_conflicts(local: &std::path::Path, remote: &std::path::Path) {
+        for name in ["a.rs", "b.rs"] {
+            std::fs::write(local.join(name), format!("mine {name}")).unwrap();
+            std::fs::write(remote.join(name), format!("the server's {name}")).unwrap();
+        }
+    }
+
+    const AGREED: &[(&str, &[u8])] = &[("a.rs", b"agreed a.rs"), ("b.rs", b"agreed b.rs")];
+
+    fn the_one_push(
+        project: &Project,
+        ssh: &Ssh,
+        survey: &mut Survey,
+        channel: &mut Option<crate::stream::Client>,
+    ) {
+        push_and_claim(
+            &PathBuf::from("rsync-not-invoked"),
+            project,
+            &inventory_footprint(&project.anchor),
+            ssh,
+            survey,
+            &project.state_key(&ssh.dest),
+            &crate::proc::Budget::new(crate::proc::RECONCILE),
+            channel,
+        )
+        .expect("the push");
+    }
+
+    fn reloaded(project: &Project, ssh: &Ssh, name: &str) -> Option<String> {
+        crate::baseline::State::load(&project.state_key(&ssh.dest), &project.anchor)
+            .unwrap()
+            .get(name)
+            .cloned()
+    }
+
+    #[test]
+    fn a_conflict_name_is_spelled_as_the_survey_keys_it_and_never_leaves_the_project() {
+        let resolve = resolution(
+            &["./src//a.rs/".into(), "src/a.rs".into()],
+            &["b.rs".into()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve.named().collect::<Vec<_>>(),
+            [
+                (&"src/a.rs".to_string(), KEEP_LOCAL),
+                (&"b.rs".to_string(), KEEP_REMOTE)
+            ]
+        );
+        assert!(resolution(&[], &[], false).unwrap().is_empty());
+        for (raw, why) in [
+            ("/etc/passwd", "must be relative"),
+            ("../sibling/a.rs", "may not contain .."),
+            ("src/../../a.rs", "may not contain .."),
+            (".", "names no file"),
+            ("", "names no file"),
+        ] {
+            let refused = resolution(&[raw.into()], &[], false).unwrap_err();
+            let said = ui::flatten(&refused);
+            assert!(said.contains(why), "{raw:?}: {said}");
+            assert!(said.contains("--keep-local"), "the flag as typed: {said}");
+        }
+    }
+
+    #[test]
+    fn one_file_cannot_keep_both_copies_and_a_choice_is_never_previewed() {
+        let both = resolution(&["./a.rs".into()], &["a.rs".into()], false).unwrap_err();
+        let said = ui::flatten(&both);
+        assert!(
+            said.contains("a.rs is named by both --keep-local and --keep-remote"),
+            "{said}"
+        );
+        assert!(said.contains("now:"), "a next step: {said}");
+
+        for (local, remote, flag) in [
+            (vec!["a.rs".to_string()], vec![], "--keep-local"),
+            (vec![], vec!["a.rs".to_string()], "--keep-remote"),
+        ] {
+            let said = ui::flatten(&resolution(&local, &remote, true).unwrap_err());
+            assert!(
+                said.contains(&format!("{flag} cannot be combined with --dry-run")),
+                "{said}"
+            );
+            assert!(said.contains("ulak sync --dry-run"), "{said}");
+        }
+        assert!(
+            resolution(&[], &[], true).unwrap().is_empty(),
+            "a plain preview is still a preview"
+        );
+    }
+
+    #[test]
+    fn a_protected_path_is_never_a_conflict_to_settle() {
+        let protect = vec!["data/".to_string()];
+        let inside = resolution(&[], &["data/db.sqlite".into()], false).unwrap();
+        let said = ui::flatten(&inside.refuse_protected(&protect).unwrap_err());
+        assert!(
+            said.contains("--keep-remote data/db.sqlite: the path is under [sync] protect"),
+            "{said}"
+        );
+        let outside = resolution(&["src/a.rs".into()], &[], false).unwrap();
+        outside.refuse_protected(&protect).unwrap();
+    }
+
+    /// `--keep-local` sends the named file over the server's diverged
+    /// copy through the one push, records the agreement on disk and
+    /// drops it from the conflicts. A second conflict nobody named is
+    /// held as before, both copies intact.
+    #[test]
+    fn keep_local_sends_only_the_named_conflict_and_records_the_agreement() {
+        let local = tempfile::tempdir().unwrap();
+        let remote = tempfile::tempdir().unwrap();
+        let (project, mut ssh) = helper_project(local.path());
+        ssh.offline();
+        let _lock = crate::lockfile::WorkspaceLock::acquire(project.workspace_id()).unwrap();
+        two_conflicts(local.path(), remote.path());
+        let mut survey = conflict_survey(&project, &ssh, remote.path(), AGREED, &["a.rs", "b.rs"]);
+        let mut channel = Some(crate::stream::local_helper(remote.path()));
+        let resolve = resolution(&["a.rs".into()], &[], false).unwrap();
+        take_sides(
+            &project,
+            &inventory_footprint(local.path()),
+            &ssh,
+            &resolve,
+            &mut survey,
+            &[],
+            &mut channel,
+        )
+        .unwrap();
+        the_one_push(&project, &ssh, &mut survey, &mut channel);
+
+        assert_eq!(
+            std::fs::read(remote.path().join("a.rs")).unwrap(),
+            b"mine a.rs"
+        );
+        assert_eq!(
+            std::fs::read(local.path().join("a.rs")).unwrap(),
+            b"mine a.rs"
+        );
+        assert_eq!(
+            reloaded(&project, &ssh, "a.rs"),
+            Some(crate::baseline::regular(b"mine a.rs", 0o100644)),
+            "the agreement is on disk, not only in the survey"
+        );
+        assert!(resolve.settled(&survey, true).is_empty());
+
+        assert_eq!(survey.conflicts.iter().collect::<Vec<_>>(), ["b.rs"]);
+        assert_eq!(
+            std::fs::read(remote.path().join("b.rs")).unwrap(),
+            b"the server's b.rs"
+        );
+        assert_eq!(
+            std::fs::read(local.path().join("b.rs")).unwrap(),
+            b"mine b.rs"
+        );
+        assert_eq!(
+            reloaded(&project, &ssh, "b.rs"),
+            Some(crate::baseline::regular(b"agreed b.rs", 0o100644))
+        );
+    }
+
+    /// The choice covers the server copy the survey read, nothing newer:
+    /// a server edit after the survey is refused by the guard, both copies
+    /// stay, the record does not move, and the name is still a conflict.
+    /// The stand-in ancestor is never written: a reload sees the old one.
+    #[test]
+    fn keep_local_never_overwrites_a_server_copy_newer_than_the_one_chosen_over() {
+        let local = tempfile::tempdir().unwrap();
+        let remote = tempfile::tempdir().unwrap();
+        let (project, mut ssh) = helper_project(local.path());
+        ssh.offline();
+        let _lock = crate::lockfile::WorkspaceLock::acquire(project.workspace_id()).unwrap();
+        two_conflicts(local.path(), remote.path());
+        let mut survey = conflict_survey(&project, &ssh, remote.path(), AGREED, &["a.rs"]);
+        let mut channel = Some(crate::stream::local_helper(remote.path()));
+        let resolve = resolution(&["a.rs".into()], &[], false).unwrap();
+        take_sides(
+            &project,
+            &inventory_footprint(local.path()),
+            &ssh,
+            &resolve,
+            &mut survey,
+            &[],
+            &mut channel,
+        )
+        .unwrap();
+        std::fs::write(remote.path().join("a.rs"), b"newer server work").unwrap();
+        the_one_push(&project, &ssh, &mut survey, &mut channel);
+        survey.finish().unwrap();
+
+        assert_eq!(
+            std::fs::read(remote.path().join("a.rs")).unwrap(),
+            b"newer server work"
+        );
+        assert_eq!(
+            std::fs::read(local.path().join("a.rs")).unwrap(),
+            b"mine a.rs"
+        );
+        assert_eq!(survey.conflicts.iter().collect::<Vec<_>>(), ["a.rs"]);
+        assert_eq!(resolve.settled(&survey, true), ["a.rs"]);
+        assert_eq!(
+            reloaded(&project, &ssh, "a.rs"),
+            Some(crate::baseline::regular(b"agreed a.rs", 0o100644)),
+            "a compaction after the refusal must not persist the stand-in ancestor"
+        );
+    }
+
+    /// `--keep-remote` lands the server's copy over the local edit through
+    /// `stream::land`, records the agreement on disk, and the push that
+    /// follows has nothing to hold for it. The unnamed conflict is held.
+    #[test]
+    fn keep_remote_lands_the_servers_copy_and_records_the_agreement() {
+        let local = tempfile::tempdir().unwrap();
+        let remote = tempfile::tempdir().unwrap();
+        let (project, mut ssh) = helper_project(local.path());
+        ssh.offline();
+        let _lock = crate::lockfile::WorkspaceLock::acquire(project.workspace_id()).unwrap();
+        two_conflicts(local.path(), remote.path());
+        let mut survey = conflict_survey(&project, &ssh, remote.path(), AGREED, &["a.rs", "b.rs"]);
+        let mut channel = Some(crate::stream::local_helper(remote.path()));
+        let resolve = resolution(&[], &["a.rs".into()], false).unwrap();
+        take_sides(
+            &project,
+            &inventory_footprint(local.path()),
+            &ssh,
+            &resolve,
+            &mut survey,
+            &[],
+            &mut channel,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(local.path().join("a.rs")).unwrap(),
+            b"the server's a.rs"
+        );
+        the_one_push(&project, &ssh, &mut survey, &mut channel);
+
+        assert_eq!(
+            std::fs::read(remote.path().join("a.rs")).unwrap(),
+            b"the server's a.rs"
+        );
+        assert_eq!(
+            reloaded(&project, &ssh, "a.rs"),
+            Some(crate::baseline::regular(b"the server's a.rs", 0o100644))
+        );
+        assert!(resolve.settled(&survey, true).is_empty());
+        assert_eq!(survey.conflicts.iter().collect::<Vec<_>>(), ["b.rs"]);
+        assert_eq!(
+            std::fs::read(local.path().join("b.rs")).unwrap(),
+            b"mine b.rs"
+        );
+        assert_eq!(
+            std::fs::read(remote.path().join("b.rs")).unwrap(),
+            b"the server's b.rs"
+        );
+    }
+
+    /// The server's copy lands only over the local copy the survey read: a
+    /// save since then stays, and so does the record.
+    #[test]
+    fn keep_remote_never_lands_over_a_save_made_after_the_survey() {
+        let local = tempfile::tempdir().unwrap();
+        let remote = tempfile::tempdir().unwrap();
+        let (project, mut ssh) = helper_project(local.path());
+        ssh.offline();
+        let _lock = crate::lockfile::WorkspaceLock::acquire(project.workspace_id()).unwrap();
+        two_conflicts(local.path(), remote.path());
+        let mut survey = conflict_survey(&project, &ssh, remote.path(), AGREED, &["a.rs"]);
+        std::fs::write(local.path().join("a.rs"), b"a later save, longer").unwrap();
+        let resolve = resolution(&[], &["a.rs".into()], false).unwrap();
+        take_sides(
+            &project,
+            &inventory_footprint(local.path()),
+            &ssh,
+            &resolve,
+            &mut survey,
+            &[],
+            &mut Some(crate::stream::local_helper(remote.path())),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(local.path().join("a.rs")).unwrap(),
+            b"a later save, longer"
+        );
+        assert_eq!(
+            std::fs::read(remote.path().join("a.rs")).unwrap(),
+            b"the server's a.rs"
+        );
+        assert_eq!(resolve.settled(&survey, true), ["a.rs"]);
+        assert_eq!(
+            reloaded(&project, &ssh, "a.rs"),
+            Some(crate::baseline::regular(b"agreed a.rs", 0o100644))
+        );
+    }
+
+    /// A parent swapped for a symlink after the survey is never written
+    /// through: the file it points at keeps its bytes.
+    #[test]
+    fn keep_remote_never_lands_through_a_symlinked_parent() {
+        let local = tempfile::tempdir().unwrap();
+        let remote = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let (project, mut ssh) = helper_project(local.path());
+        ssh.offline();
+        let _lock = crate::lockfile::WorkspaceLock::acquire(project.workspace_id()).unwrap();
+        std::fs::create_dir(remote.path().join("dir")).unwrap();
+        std::fs::write(remote.path().join("dir/a.rs"), b"the server's").unwrap();
+        // The real file sits elsewhere; the project reaches it through a
+        // symlinked directory, so its stamp is the one the survey read.
+        std::fs::write(elsewhere.path().join("a.rs"), b"mine").unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), local.path().join("dir")).unwrap();
+        let agreed: &[(&str, &[u8])] = &[("dir/a.rs", b"agreed")];
+        let mut survey = conflict_survey(&project, &ssh, remote.path(), agreed, &["dir/a.rs"]);
+        let resolve = resolution(&[], &["dir/a.rs".into()], false).unwrap();
+        take_sides(
+            &project,
+            &inventory_footprint(local.path()),
+            &ssh,
+            &resolve,
+            &mut survey,
+            &[],
+            &mut Some(crate::stream::local_helper(remote.path())),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(elsewhere.path().join("a.rs")).unwrap(),
+            b"mine"
+        );
+        assert_eq!(resolve.settled(&survey, true), ["dir/a.rs"]);
+    }
+
+    /// A name that has not diverged refuses the whole resolution before
+    /// anything moves, and the refusal says which copy a plain sync keeps,
+    /// so its way out never undoes the copy that was asked for. A valid
+    /// name beside it is not settled either.
+    #[test]
+    fn only_a_diverged_file_can_have_a_side_chosen() {
+        let local = tempfile::tempdir().unwrap();
+        let remote = tempfile::tempdir().unwrap();
+        let (project, mut ssh) = helper_project(local.path());
+        ssh.offline();
+        let _lock = crate::lockfile::WorkspaceLock::acquire(project.workspace_id()).unwrap();
+        two_conflicts(local.path(), remote.path());
+        // c.rs: only the server moved; e.rs: only this machine moved.
+        std::fs::write(local.path().join("c.rs"), b"agreed c.rs").unwrap();
+        std::fs::write(remote.path().join("c.rs"), b"the server's c.rs").unwrap();
+        std::fs::write(local.path().join("e.rs"), b"mine e.rs").unwrap();
+        std::fs::write(remote.path().join("e.rs"), b"agreed e.rs").unwrap();
+        // d.rs: the server lost it; the push restores it.
+        std::fs::write(local.path().join("d.rs"), b"mine d.rs").unwrap();
+        // f.rs: both already hold the same bytes.
+        std::fs::write(local.path().join("f.rs"), b"same").unwrap();
+        std::fs::write(remote.path().join("f.rs"), b"same").unwrap();
+        let agreed: &[(&str, &[u8])] = &[
+            ("a.rs", b"agreed a.rs"),
+            ("c.rs", b"agreed c.rs"),
+            ("d.rs", b"agreed d.rs"),
+            ("e.rs", b"agreed e.rs"),
+        ];
+        let fp = inventory_footprint(local.path());
+        for (keep_local, keep_remote, doomed, says) in [
+            (
+                vec!["c.rs"],
+                vec![],
+                vec![],
+                "--keep-local c.rs: the file is not in conflict — now: only the server changed it, so ulak sync without the flag brings the server's copy home",
+            ),
+            (
+                vec![],
+                vec!["a.rs", "e.rs"],
+                vec![],
+                "--keep-remote e.rs: the file is not in conflict — now: only this machine changed it, so ulak sync without the flag sends this machine's copy",
+            ),
+            (
+                vec!["f.rs"],
+                vec![],
+                vec![],
+                "--keep-local f.rs: both copies already agree",
+            ),
+            (
+                vec![],
+                vec!["d.rs"],
+                vec![],
+                "--keep-remote d.rs: the server has no copy",
+            ),
+            (
+                vec!["nowhere.rs"],
+                vec![],
+                vec![],
+                "--keep-local nowhere.rs: not a file this project synchronizes",
+            ),
+            (
+                vec!["gone.rs"],
+                vec![],
+                vec!["gone.rs".to_string()],
+                "--keep-local gone.rs: the file is deleted here",
+            ),
+        ] {
+            let mut survey = conflict_survey(
+                &project,
+                &ssh,
+                remote.path(),
+                agreed,
+                &["a.rs", "c.rs", "d.rs", "e.rs", "f.rs"],
+            );
+            let resolve = resolution(
+                &keep_local.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                &keep_remote
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>(),
+                false,
+            )
+            .unwrap();
+            let refused = take_sides(
+                &project,
+                &fp,
+                &ssh,
+                &resolve,
+                &mut survey,
+                &doomed,
+                &mut Some(crate::stream::local_helper(remote.path())),
+            )
+            .unwrap_err();
+            let said = ui::flatten(&refused);
+            assert!(said.contains(says), "{said}");
+            assert!(said.contains("now:"), "a next step: {said}");
+            assert!(survey.overwrite.is_empty());
+        }
+        assert_eq!(
+            std::fs::read(local.path().join("a.rs")).unwrap(),
+            b"mine a.rs"
+        );
+        assert_eq!(
+            std::fs::read(local.path().join("c.rs")).unwrap(),
+            b"agreed c.rs"
+        );
+        assert_eq!(
+            std::fs::read(local.path().join("e.rs")).unwrap(),
+            b"mine e.rs"
+        );
+        assert!(!remote.path().join("d.rs").exists());
+    }
+
+    /// Copies that differ with no agreed content on record are a conflict
+    /// too (under `no_history = "hold"` the push holds them), and either
+    /// side can be chosen. A refused send under no history retires the
+    /// claim it made before the exchange: a claim on the server's own file
+    /// is a licence to delete it later.
+    #[test]
+    fn either_side_settles_a_conflict_with_no_agreed_content() {
+        for keep in [KEEP_LOCAL, KEEP_REMOTE] {
+            let local = tempfile::tempdir().unwrap();
+            let remote = tempfile::tempdir().unwrap();
+            let (mut project, mut ssh) = helper_project(local.path());
+            project.config.sync.no_history = crate::config::NoHistory::Hold;
+            ssh.offline();
+            let _lock = crate::lockfile::WorkspaceLock::acquire(project.workspace_id()).unwrap();
+            two_conflicts(local.path(), remote.path());
+            let mut survey = conflict_survey(&project, &ssh, remote.path(), &[], &["a.rs"]);
+            let mut channel = Some(crate::stream::local_helper(remote.path()));
+            let named = vec!["a.rs".to_string()];
+            let resolve = if keep == KEEP_LOCAL {
+                resolution(&named, &[], false)
+            } else {
+                resolution(&[], &named, false)
+            }
+            .unwrap();
+            take_sides(
+                &project,
+                &inventory_footprint(local.path()),
+                &ssh,
+                &resolve,
+                &mut survey,
+                &[],
+                &mut channel,
+            )
+            .unwrap();
+            the_one_push(&project, &ssh, &mut survey, &mut channel);
+            let kept: &[u8] = if keep == KEEP_LOCAL {
+                b"mine a.rs"
+            } else {
+                b"the server's a.rs"
+            };
+            assert_eq!(
+                std::fs::read(local.path().join("a.rs")).unwrap(),
+                kept,
+                "{keep}"
+            );
+            assert_eq!(
+                std::fs::read(remote.path().join("a.rs")).unwrap(),
+                kept,
+                "{keep}"
+            );
+            assert_eq!(
+                reloaded(&project, &ssh, "a.rs"),
+                Some(crate::baseline::regular(kept, 0o100644)),
+                "{keep}"
+            );
+            assert!(survey.conflicts.is_empty(), "{keep}");
+            assert!(resolve.settled(&survey, true).is_empty(), "{keep}");
+        }
+
+        let local = tempfile::tempdir().unwrap();
+        let remote = tempfile::tempdir().unwrap();
+        let (mut project, mut ssh) = helper_project(local.path());
+        project.config.sync.no_history = crate::config::NoHistory::Hold;
+        ssh.offline();
+        let _lock = crate::lockfile::WorkspaceLock::acquire(project.workspace_id()).unwrap();
+        two_conflicts(local.path(), remote.path());
+        let mut survey = conflict_survey(&project, &ssh, remote.path(), &[], &["a.rs"]);
+        let mut channel = Some(crate::stream::local_helper(remote.path()));
+        let resolve = resolution(&["a.rs".into()], &[], false).unwrap();
+        take_sides(
+            &project,
+            &inventory_footprint(local.path()),
+            &ssh,
+            &resolve,
+            &mut survey,
+            &[],
+            &mut channel,
+        )
+        .unwrap();
+        std::fs::write(remote.path().join("a.rs"), b"newer server work").unwrap();
+        the_one_push(&project, &ssh, &mut survey, &mut channel);
+        survey.finish().unwrap();
+        assert_eq!(
+            std::fs::read(remote.path().join("a.rs")).unwrap(),
+            b"newer server work"
+        );
+        assert_eq!(
+            std::fs::read(local.path().join("a.rs")).unwrap(),
+            b"mine a.rs"
+        );
+        assert_eq!(survey.conflicts.iter().collect::<Vec<_>>(), ["a.rs"]);
+        assert_eq!(reloaded(&project, &ssh, "a.rs"), None);
+        assert!(
+            !ledger::synced_files(&project.state_key(&ssh.dest)).contains(&b"a.rs".to_vec()),
+            "the refused send's claim is retired"
+        );
+    }
+
+    /// A named conflict the sync could not settle fails the command after
+    /// it, naming each file and a retry that carries the flags as typed.
+    #[test]
+    fn an_unsettled_choice_fails_with_a_retry_naming_each_flag() {
+        let local = tempfile::tempdir().unwrap();
+        let (project, _ssh) = helper_project(local.path());
+        let resolve = resolution(&["a.rs".into()], &["b c.rs".into()], false).unwrap();
+        resolve.fail_unresolved(&[], &project).unwrap();
+        let said = ui::flatten(
+            &resolve
+                .fail_unresolved(&["a.rs".into(), "b c.rs".into()], &project)
+                .unwrap_err(),
+        );
+        assert!(
+            said.contains(
+                "the conflict in a.rs, b c.rs was not resolved; both copies are preserved"
+            ),
+            "{said}"
+        );
+        assert!(said.contains("--keep-local a.rs"), "{said}");
+        assert!(said.contains("--keep-remote 'b c.rs'"), "{said}");
+    }
+
+    /// Without a flag the same fixture is held, both copies intact: the
+    /// resolution weakens nothing for the files it does not name.
+    #[test]
+    fn without_a_choice_the_same_conflicts_are_held() {
+        let local = tempfile::tempdir().unwrap();
+        let remote = tempfile::tempdir().unwrap();
+        let (project, mut ssh) = helper_project(local.path());
+        ssh.offline();
+        let _lock = crate::lockfile::WorkspaceLock::acquire(project.workspace_id()).unwrap();
+        two_conflicts(local.path(), remote.path());
+        let mut survey = conflict_survey(&project, &ssh, remote.path(), AGREED, &["a.rs", "b.rs"]);
+        let mut channel = Some(crate::stream::local_helper(remote.path()));
+        take_sides(
+            &project,
+            &inventory_footprint(local.path()),
+            &ssh,
+            &Resolve::default(),
+            &mut survey,
+            &[],
+            &mut channel,
+        )
+        .unwrap();
+        the_one_push(&project, &ssh, &mut survey, &mut channel);
+        assert_eq!(
+            survey.conflicts.iter().collect::<Vec<_>>(),
+            ["a.rs", "b.rs"]
+        );
+        for name in ["a.rs", "b.rs"] {
+            assert_eq!(
+                std::fs::read(local.path().join(name)).unwrap(),
+                format!("mine {name}").as_bytes()
+            );
+            assert_eq!(
+                std::fs::read(remote.path().join(name)).unwrap(),
+                format!("the server's {name}").as_bytes()
+            );
         }
     }
 
@@ -7797,6 +8877,7 @@ mod tests {
                 common: crate::baseline::State::load(&state, local.path()).unwrap(),
                 cache: crate::hashcache::Cache::open(&state, local.path()),
                 conflicts: Default::default(),
+                overwrite: Default::default(),
             };
             let mut channel = Some(crate::stream::local_helper(server.path()));
             let budget = crate::proc::Budget::new(crate::proc::RECONCILE);
@@ -8483,6 +9564,7 @@ mod tests {
                         common,
                         cache: crate::hashcache::Cache::open(&state, local.path()),
                         conflicts: Default::default(),
+                        overwrite: Default::default(),
                     };
                     let failed = push_and_claim(
                         &PathBuf::from("rsync-not-invoked"),

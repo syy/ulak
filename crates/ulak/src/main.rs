@@ -108,8 +108,13 @@ fn run(cli: Cli) -> Result<ExitCode> {
             stack,
             dry_run,
             max_delete,
+            keep_local,
+            keep_remote,
             ..
         } => {
+            // Checked before anything connects: a refusal here costs no
+            // round trip and changes nothing.
+            let resolve = sync::resolution(&keep_local, &keep_remote, dry_run)?;
             let mut command_args = Vec::new();
             if dry_run {
                 command_args.push("--dry-run".to_string());
@@ -117,6 +122,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
             if let Some(value) = &max_delete {
                 command_args.push("--max-delete".to_string());
                 command_args.push(value.clone());
+            }
+            for (flag, paths) in [
+                ("--keep-local", &keep_local),
+                ("--keep-remote", &keep_remote),
+            ] {
+                for path in paths {
+                    command_args.push(flag.to_string());
+                    command_args.push(path.clone());
+                }
             }
             let project = management::project(
                 &globals,
@@ -158,6 +172,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     quiet: false,
                     over_budget: sync::OverBudget::Ask,
                 },
+                &resolve,
             )?;
             Ok(ExitCode::SUCCESS)
         }

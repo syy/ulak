@@ -32,9 +32,42 @@ To resolve a conflict:
    them, and `ulak docker compose` commands repeat the service's note. The
    full warning is in `service/service.log` under Ulak's state directory
    (`$XDG_STATE_HOME/ulak`, by default `~/.local/state/ulak`).
-2. Find the server copy at the path named in the warning, inside the remote
-   workspace shown by `ulak status`.
-3. Make both copies contain the result you want, then run `ulak sync`.
+2. Keep one copy as it is:
+   - `ulak sync --keep-local <path>` sends this machine's copy over the
+     server's.
+   - `ulak sync --keep-remote <path>` brings the server's copy home over the
+     local one.
+
+   Or merge by hand: find the server copy at the path named in the warning,
+   inside the remote workspace shown by `ulak status`, make both copies
+   contain the result you want, then run `ulak sync`.
+
+Both flags are repeatable, and `<path>` is the file as the warning and
+`ulak status` name it, relative to the synchronized root. Every name is
+checked before anything is transferred. Ulak refuses the whole command if a
+name is not in conflict (both copies changed since they last agreed, or they
+differ with no agreed content on record), is under `[sync] protect`, is
+absolute or contains `..`, or appears under both flags. The refusal says what
+a plain `ulak sync` would do with that file. They cannot be combined with
+`--dry-run`. Files you did not name stay held as before.
+
+The chosen copy replaces only the copy the sync compared it with. If either
+copy changes during that sync, Ulak keeps both, names the file and exits with
+an error; run the command again. `--keep-remote` brings home regular files up
+to 1 MiB over the persistent SSH connection and never writes through a
+symlinked directory; copy a larger file by hand. A large `--keep-local` file
+goes through rsync, with the limitation in
+[Transfer and cache limits](#transfer-and-cache-limits).
+
+A deletion is never a conflict, so neither flag applies to one. If you deleted
+a file the server then changed, the server's copy comes back; delete it again
+to delete it on the server. If the server deleted a file you changed, your
+copy is sent back; Ulak never deletes a local file, so delete it yourself to
+keep the deletion.
+
+The background service writes `ulak status`, so a resolved file stays listed
+there until the service compares the files again: when it notices the
+change, and at most about a minute later.
 
 Without agreed content on record for that server, uploads follow
 `[sync] no_history`. This can happen after the state directory was wiped or

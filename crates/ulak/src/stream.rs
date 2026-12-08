@@ -15,7 +15,10 @@
 //! while the file lands. Measured: an rsync spawn is ~6 round trips and a
 //! fresh ssh session ~2, so a new file cost three of each; one exchange
 //! here is one round trip. Large files, new directories and every conflict
-//! still use rsync and the full survey. A file a save moves while it is
+//! still use rsync and the full survey; the one exception is a conflict a
+//! person settles for the server's copy (`sync::take_theirs`), which comes
+//! home only through `land`, because rsync's `--update` would keep a newer
+//! local edit without a word. A file a save moves while it is
 //! read does not: rsync would upload whichever version it read, no record
 //! would name it, and every later sync would hold it as the server's edit.
 //! It waits for a later turn instead (`NotAdded::Moving`). The helper runs on

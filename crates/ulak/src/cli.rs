@@ -124,6 +124,20 @@ pub enum Command {
         /// (overrides [sync] max_delete from the config)
         #[arg(long, value_name = "N")]
         max_delete: Option<String>,
+        /// Resolve a sync conflict by sending this machine's copy of PATH,
+        /// repeatable
+        ///
+        /// PATH is the file as the conflict warning and `ulak status` name
+        /// it. Only a file in conflict is accepted.
+        #[arg(long, value_name = "PATH")]
+        keep_local: Vec<String>,
+        /// Resolve a sync conflict by bringing the server's copy of PATH
+        /// home, repeatable
+        ///
+        /// PATH is the file as the conflict warning and `ulak status` name
+        /// it. Only a file in conflict, up to 1 MiB, is accepted.
+        #[arg(long, value_name = "PATH")]
+        keep_remote: Vec<String>,
         /// Spell suggested commands in full instead of by stack name
         ///
         /// Absolute Compose files, project name and project directory:
@@ -529,6 +543,41 @@ mod tests {
             panic!("expected status");
         };
         assert_eq!(stack, None);
+    }
+
+    /// Each side of a conflict is chosen per file, repeatably, and only on
+    /// `sync`; `sync::resolution` judges the names themselves.
+    #[test]
+    fn sync_takes_repeatable_keep_local_and_keep_remote_paths() {
+        let Command::Sync {
+            keep_local,
+            keep_remote,
+            ..
+        } = parse(&[
+            "sync",
+            "--keep-local",
+            "a.rs",
+            "--keep-remote=b.rs",
+            "--keep-local",
+            "src/c.rs",
+        ])
+        .command
+        else {
+            panic!("expected sync");
+        };
+        assert_eq!(keep_local, ["a.rs", "src/c.rs"]);
+        assert_eq!(keep_remote, ["b.rs"]);
+        let Command::Sync {
+            keep_local,
+            keep_remote,
+            ..
+        } = parse(&["sync"]).command
+        else {
+            panic!("expected sync");
+        };
+        assert!(keep_local.is_empty() && keep_remote.is_empty());
+        assert!(Cli::try_parse_from(["ulak", "sync", "--keep-local"]).is_err());
+        assert!(Cli::try_parse_from(["ulak", "status", "--keep-remote", "a.rs"]).is_err());
     }
 
     /// The full spelling is asked for on the command it changes, and only
