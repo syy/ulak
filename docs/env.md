@@ -164,6 +164,50 @@ Non-interactive runs do not install the background service automatically.
 Run `ulak service run --foreground` when the agent needs continuous sync and
 port forwarding.
 
+### Machine-readable output
+
+These commands print one JSON object on stdout instead of their report, with
+no color codes. Warnings still go to stderr. `status`, `doctor` and
+`service status` also sort every object's keys and keep lists in a fixed
+order.
+
+| Command | What it holds |
+|---|---|
+| `ulak config --json` | Each setting and the layer that supplied it. |
+| `ulak status --json` | `scope`, `service`, and each stack in `stacks`. |
+| `ulak doctor --json` | `ok`, `checks`, `problems`, and `next`. |
+| `ulak service status --json` | The `service` object below, plus `stacks` with `live` and `idle` counts. |
+
+`ulak status --json` chooses its scope as `ulak status` does: `stack` for one
+stack, `directory` when several stacks are declared here, and `machine`
+outside a project. Each stack has these fields:
+
+- `state`: `idle`, `compose_missing`, `unreported`, or the service's last
+  link state: `up`, `down` or `blocked`.
+- `tunnels`: each has `local_port` and `remote_port`, which differ when
+  `[forward] remap` moved the port. It also has `open` (false when something
+  else holds the local port) and `service_running`.
+- `conflicts`, `note` and `pending_deletions`. `pending_deletions` is null when
+  the stack's declaration can no longer be rebuilt.
+
+`tunnels`, `conflicts` and `note` are listed only while the stack is live. In
+the `stack` scope, `detail.remote` costs one SSH round trip, like the report.
+Every other field is read from local files.
+
+The `service` object has `state` (`running`, `stopped`, `wedged`, `vanished`,
+`not_installed`, `off` or `unavailable`), `installed`, `running`, `pid`,
+`log`, `problem` and `next`. `next` is the command that gets a stopped service
+running again: `ulak service install`, `ulak service restart`, or
+`ulak service run --foreground` when `[service] auto = false`.
+`ulak service status` always exits 0, so check `running` and `next` instead of
+the exit code.
+
+`ulak doctor --json` gives each check a `section`, an `id` such as
+`server.rsync` (unique within the document), a `status` of
+`pass`, `warn`, `fail` or `skip`, a `detail` and a `fix`. `ok` is true exactly
+when `problems` is empty, and the exit code follows the same rule. The
+document is printed even when doctor is refused before it starts.
+
 ## Test hooks
 
 `ULAK_TEST_*` belongs to Ulak's own test suite, not to the product:

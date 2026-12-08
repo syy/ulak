@@ -100,6 +100,12 @@ pub enum Command {
         /// longer, but the same from any directory.
         #[arg(long)]
         raw: bool,
+        /// Print one JSON object instead of the report
+        ///
+        /// Every check with its status (pass, warn, fail or skip), the
+        /// problems with their fixes, and `ok`. The exit code is the same.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Synchronize project files with the server once
@@ -180,6 +186,12 @@ pub enum Command {
         /// project name and project directory, the same from any directory.
         #[arg(long)]
         raw: bool,
+        /// Print one JSON object instead of the report
+        ///
+        /// The service, and each stack's state, tunnels, conflicts and
+        /// pending deletions. For one stack it also asks the server.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Open the dashboard (beta): containers, images, volumes, networks and logs
@@ -343,6 +355,16 @@ pub enum ServiceCommand {
     /// Installs nothing: with no service installed, or with
     /// [service] auto = false, it refuses and says what to run instead.
     Restart,
+
+    /// Say whether the service is installed and running, and what it looks after
+    ///
+    /// Its pid, its agent file and log, the stacks declared on this
+    /// machine, and the command to run when it is not doing its job.
+    Status {
+        /// Print one JSON object instead of the report
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Print the installed service's log, or follow it
     ///
@@ -653,5 +675,36 @@ mod tests {
     fn clean_takes_a_stack_or_a_destination_to_forget_but_not_both() {
         let refused = Cli::try_parse_from(["ulak", "clean", "shop", "--forget-destination", "old"]);
         assert!(refused.is_err(), "both were accepted");
+    }
+
+    /// `--json` belongs to the reporting commands, off unless asked.
+    #[test]
+    fn status_doctor_and_service_status_take_json() {
+        let Command::Status { json, stack, .. } = parse(&["status", "--json", "shop"]).command
+        else {
+            panic!("expected status");
+        };
+        assert_eq!((json, stack.as_deref()), (true, Some("shop")));
+        let Command::Doctor { json, .. } = parse(&["doctor", "--json"]).command else {
+            panic!("expected doctor");
+        };
+        assert!(json);
+        let Command::Doctor { json, .. } = parse(&["doctor"]).command else {
+            panic!("expected doctor");
+        };
+        assert!(!json);
+        for (argv, want) in [
+            (["service", "status"].as_slice(), false),
+            (&["service", "status", "--json"], true),
+        ] {
+            let Command::Service {
+                command: ServiceCommand::Status { json },
+            } = parse(argv).command
+            else {
+                panic!("expected service status");
+            };
+            assert_eq!(json, want, "{argv:?}");
+        }
+        assert!(Cli::try_parse_from(["ulak", "sync", "--json"]).is_err());
     }
 }

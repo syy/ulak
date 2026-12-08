@@ -49,6 +49,10 @@
 //! therefore watches for it being cut short or replaced — `install` and
 //! `restart` rotate it aside — and starts the new file from its top.
 //!
+//! **`status` reports and never acts.** Its next step comes from the
+//! same `relaunch` verdict `restart` refuses on, so it never suggests a
+//! restart that would refuse.
+//!
 //! Nothing here is a daemon of ours: `launchctl` and `systemctl` are
 //! ordinary subprocesses with visible argv, recorded like every other
 //! privileged step ulak takes.
@@ -1119,6 +1123,13 @@ pub struct Health {
     /// The login agent is written. A service `running` without one was
     /// started by hand, and `ulak service install` leaves it in charge.
     pub installed: bool,
+    /// One word for scripts: `running`, `stopped`, `wedged`, `vanished`,
+    /// `not_installed`, `off` or `unavailable`. Decided here, beside the
+    /// sentence it summarizes, so the JSON cannot disagree with `line`.
+    pub state: &'static str,
+    /// The beating process and its version, when one is `running`.
+    pub pid: Option<u32>,
+    pub version: Option<String>,
 }
 
 pub fn health() -> Health {
@@ -1129,6 +1140,9 @@ pub fn health() -> Health {
             problem: None,
             running: false,
             installed: false,
+            state: "unavailable",
+            pid: None,
+            version: None,
         };
     };
     let text = unit_path(kind)
@@ -1149,6 +1163,8 @@ pub fn health() -> Health {
         .as_ref()
         .map(|b| liveness(b, crate::intent::now_unix(), is_ulak(b.pid)))
         .unwrap_or(Alive::No);
+    // The pid is named only for a process that is ours and beating.
+    let beating = beat.as_ref().filter(|_| alive == Alive::Yes);
 
     if !auto {
         return Health {
@@ -1163,6 +1179,9 @@ pub fn health() -> Health {
             problem: None,
             running: alive == Alive::Yes,
             installed,
+            state: "off",
+            pid: beating.map(|b| b.pid),
+            version: beating.map(|b| b.version.clone()),
         };
     }
     // "Not installed" is only a PROBLEM where ulak would have
@@ -1181,6 +1200,9 @@ pub fn health() -> Health {
             }),
             running: true,
             installed,
+            state: "running",
+            pid: beating.map(|b| b.pid),
+            version: beating.map(|b| b.version.clone()),
         },
         (false, _) => Health {
             line: if here {
@@ -1193,6 +1215,9 @@ pub fn health() -> Health {
             }),
             running: false,
             installed,
+            state: "not_installed",
+            pid: None,
+            version: None,
         },
         (true, Alive::No) => match vanished {
             Some(gone) => Health {
@@ -1203,6 +1228,9 @@ pub fn health() -> Health {
                 )),
                 running: false,
                 installed,
+                state: "vanished",
+                pid: None,
+                version: None,
             },
             None => Health {
                 line: "installed, NOT running".into(),
@@ -1212,6 +1240,9 @@ pub fn health() -> Health {
                 )),
                 running: false,
                 installed,
+                state: "stopped",
+                pid: None,
+                version: None,
             },
         },
         (true, Alive::Wedged) => Health {
@@ -1227,6 +1258,9 @@ pub fn health() -> Health {
             )),
             running: false,
             installed,
+            state: "wedged",
+            pid: None,
+            version: None,
         },
         (true, Alive::Yes) => {
             let beat = beat.expect("Alive::Yes needs a heartbeat");
@@ -1246,13 +1280,164 @@ pub fn health() -> Health {
                 });
             }
             Health {
+                pid: Some(beat.pid),
+                version: Some(beat.version),
                 line,
                 problem,
                 running: true,
                 installed,
+                state: "running",
             }
         }
     }
+}
+
+// ─── ulak service status ────────────────────────────────────────────
+
+/// Declared stacks on this machine: the ones the service keeps up, and
+/// the ones it remembers but leaves alone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct StackCount {
+    pub live: usize,
+    pub idle: usize,
+}
+
+/// What `ulak service status` reports, and the `service` object of
+/// `ulak status --json`. Built from `health` — never a second liveness
+/// verdict — plus where the agent and its log live and the one command
+/// that moves a stopped service forward.
+#[derive(Debug, Clone, Serialize)]
+pub struct Report {
+    /// `Health::state`.
+    pub state: &'static str,
+    pub installed: bool,
+    pub running: bool,
+    /// `[service] auto` from the global configuration.
+    pub auto: bool,
+    pub pid: Option<u32>,
+    pub version: Option<String>,
+    /// `Health::line`, the words `ulak status` prints.
+    pub summary: String,
+    pub problem: Option<String>,
+    /// The command to run next, when the service is not doing its job.
+    pub next: Option<String>,
+    /// The login agent's file (plist or systemd unit).
+    pub agent: Option<String>,
+    pub log: Option<String>,
+    pub log_exists: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stacks: Option<StackCount>,
+}
+
+/// Read everything `Report` needs. `stacks` is the caller's: `ulak
+/// status` already lists them one by one.
+pub fn report(stacks: Option<StackCount>) -> Report {
+    let health = health();
+    let auto = config::machine_config().service.auto;
+    let kind = kind().ok();
+    let unit = kind.and_then(|k| unit_path(k).ok());
+    let text = unit.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
+    let this = std::env::current_exe().and_then(|p| p.canonicalize()).ok();
+    let verdict = kind.map(|kind| relaunch(auto, text.as_deref(), kind, this.as_deref()));
+    let next = next_step(verdict.as_ref(), health.running, health.problem.is_some());
+    let log = log_file().ok();
+    Report {
+        state: health.state,
+        installed: health.installed,
+        running: health.running,
+        auto,
+        pid: health.pid,
+        version: health.version,
+        summary: health.line,
+        // Its "— now:" half is `next`'s job here, and the two must not
+        // name different commands for one stopped service.
+        problem: health
+            .problem
+            .map(|p| p.split(" — now: ").next().unwrap_or_default().to_string()),
+        next: next.map(str::to_string),
+        agent: unit
+            .filter(|_| health.installed)
+            .map(|p| p.display().to_string()),
+        log_exists: log.as_ref().is_some_and(|p| p.exists()),
+        log: log.map(|p| p.display().to_string()),
+        stacks,
+    }
+}
+
+/// The one command that moves the service forward, decided by the same
+/// `relaunch` verdict `restart` refuses on — so this never names a restart
+/// that would refuse. `None` while it is fine. With `[service] auto =
+/// false`, or no service for this platform (`None`), the agent would not
+/// run, so the step is the hand-run one `restart`'s refusal offers too.
+fn next_step(relaunch: Option<&Relaunch>, running: bool, problem: bool) -> Option<&'static str> {
+    let Some(relaunch) = relaunch else {
+        return (!running).then_some("ulak service run --foreground");
+    };
+    match relaunch {
+        Relaunch::Off => (!running).then_some("ulak service run --foreground"),
+        // Running by hand counts too: nothing outlives that terminal.
+        Relaunch::NotInstalled | Relaunch::Vanished(_) => Some("ulak service install"),
+        // Every problem a beating service has (an older build, an
+        // overgrown log) is fixed by reinstalling, as `health` says.
+        Relaunch::Go { .. } if running => problem.then_some("ulak service install"),
+        Relaunch::Go { .. } => Some("ulak service restart"),
+    }
+}
+
+/// `ulak service status` as lines, apart from the printing.
+fn report_lines(r: &Report, s: &ui::Style) -> Vec<String> {
+    let mut lines = vec![format!("{}service{}   {}", s.bold, s.off, r.summary)];
+    lines.push(match &r.agent {
+        Some(agent) => format!("{}agent{}     {agent}", s.bold, s.off),
+        None => format!("{}agent{}     not installed", s.bold, s.off),
+    });
+    if let Some(log) = &r.log {
+        let note = if r.log_exists {
+            String::new()
+        } else {
+            format!("   {}(not written yet){}", s.dim, s.off)
+        };
+        lines.push(format!("{}log{}       {log}{note}", s.bold, s.off));
+    }
+    if let Some(n) = r.stacks {
+        lines.push(format!(
+            "{}stacks{}    {} live · {} idle",
+            s.bold, s.off, n.live, n.idle
+        ));
+    }
+    if !r.auto {
+        lines.push(format!(
+            "{}switched off by [service] auto = false in the global configuration{}",
+            s.dim, s.off
+        ));
+    }
+    if let Some(next) = &r.next {
+        lines.push(format!("{}now{}       {next}", s.bold, s.off));
+    }
+    lines
+}
+
+/// `ulak service status [--json]`: is the service installed, is it
+/// running, where it writes, and what it looks after. A report, so it
+/// exits 0 whatever it finds — `running` and `next` carry the verdict.
+pub fn status(json: bool) -> Result<ExitCode> {
+    let catalog = crate::intent::catalog();
+    let live = catalog.iter().filter(|(_, d)| d.live).count();
+    let r = report(Some(StackCount {
+        live,
+        idle: catalog.len() - live,
+    }));
+    if json {
+        ui::print_json(&r)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    for line in report_lines(&r, &ui::style_stdout()) {
+        println!("{line}");
+    }
+    if let Some(problem) = &r.problem {
+        ui::warn(problem);
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 // ─── the service's voice, where you already are ─────────────────────
@@ -2065,5 +2250,103 @@ mod tests {
         let back: Beat = serde_json::from_slice(extra).unwrap();
         assert_eq!(back.pid, 7);
         assert_eq!(back.updated_unix, 0);
+    }
+
+    /// `service status` never names a restart that `restart` would refuse,
+    /// and says nothing to run while all is well or switched off.
+    #[test]
+    fn the_next_step_names_only_what_would_work() {
+        let go = Relaunch::Go { elsewhere: None };
+        let gone = Relaunch::Vanished(PathBuf::from("/gone/ulak"));
+        let by_hand = Some("ulak service run --foreground");
+        let install = Some("ulak service install");
+        for (relaunch, running, problem, want) in [
+            (Some(&Relaunch::Off), false, false, by_hand),
+            (Some(&Relaunch::Off), true, false, None),
+            (None, false, false, by_hand),
+            (Some(&Relaunch::NotInstalled), false, true, install),
+            (Some(&Relaunch::NotInstalled), true, true, install),
+            (Some(&gone), false, true, install),
+            (Some(&go), false, true, Some("ulak service restart")),
+            (Some(&go), true, false, None),
+            (Some(&go), true, true, install),
+        ] {
+            assert_eq!(
+                next_step(relaunch, running, problem),
+                want,
+                "{relaunch:?} running={running} problem={problem}"
+            );
+        }
+    }
+
+    fn report_of(state: &'static str, running: bool) -> Report {
+        Report {
+            state,
+            installed: state != "not_installed",
+            running,
+            auto: true,
+            pid: running.then_some(4242),
+            version: running.then(|| "0.4.0".to_string()),
+            summary: if running {
+                "running (pid 4242, v0.4.0)".into()
+            } else {
+                "installed, NOT running".into()
+            },
+            problem: None,
+            next: (!running).then(|| "ulak service restart".to_string()),
+            agent: Some("/Users/x/Library/LaunchAgents/dev.ulak.plist".into()),
+            log: Some("/Users/x/.local/state/ulak/service/service.log".into()),
+            log_exists: running,
+            stacks: Some(StackCount { live: 2, idle: 1 }),
+        }
+    }
+
+    fn plain() -> ui::Style {
+        ui::Style {
+            dim: "",
+            red: "",
+            green: "",
+            yellow: "",
+            blue: "",
+            bold: "",
+            off: "",
+        }
+    }
+
+    #[test]
+    fn service_status_names_the_pid_the_files_and_the_next_step() {
+        assert_eq!(
+            report_lines(&report_of("running", true), &plain()),
+            vec![
+                "service   running (pid 4242, v0.4.0)",
+                "agent     /Users/x/Library/LaunchAgents/dev.ulak.plist",
+                "log       /Users/x/.local/state/ulak/service/service.log",
+                "stacks    2 live · 1 idle",
+            ]
+        );
+        let stopped = report_lines(&report_of("stopped", false), &plain());
+        assert_eq!(
+            stopped.last().map(String::as_str),
+            Some("now       ulak service restart")
+        );
+        assert!(stopped.iter().any(|l| l.ends_with("(not written yet)")));
+
+        let mut none = report_of("not_installed", false);
+        none.agent = None;
+        none.auto = false;
+        none.next = None;
+        let lines = report_lines(&none, &plain());
+        assert!(lines.contains(&"agent     not installed".to_string()));
+        assert!(lines.iter().any(|l| l.contains("[service] auto = false")));
+        assert!(!lines.iter().any(|l| l.starts_with("now")));
+    }
+
+    #[test]
+    fn the_service_status_json_shape_is_pinned() {
+        let json = ui::json_text(&report_of("running", true)).unwrap();
+        insta::assert_snapshot!(json);
+        let value: serde_json::Value = serde_json::to_value(report_of("stopped", false)).unwrap();
+        assert_eq!(value["pid"], serde_json::Value::Null);
+        assert_eq!(value["next"], "ulak service restart");
     }
 }

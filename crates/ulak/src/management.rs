@@ -941,6 +941,13 @@ impl Listed<'_> {
         in_full(self.desired, self.rebuilt, tail)
     }
 
+    /// Where its sync receipts live: its pinned workspace on its server.
+    pub(crate) fn state_key(&self) -> crate::config::WorkspaceStateKey {
+        self.rebuilt
+            .workspace_key
+            .state_key(&self.desired.destination)
+    }
+
     /// The root command that runs `command` on this stack.
     fn spelled(&self, spelling: Spelling, command: &str, command_args: &[String]) -> String {
         match spelling {

@@ -193,10 +193,15 @@ for every key and what it runs on the server.
 | `ulak shim ...` | Let project scripts use the remote Docker daemon. |
 | `ulak clean [stack]` | Remove the selected remote workspace when no stack uses it. |
 | `ulak clean --forget-destination <ssh-host>` | Retire what this checkout declared on a server that no longer exists, without contacting it. |
-| `ulak service ...` | Install, restart, remove, run, or read the log of the local background service. |
+| `ulak service ...` | Install, restart, remove, run, inspect, or read the log of the local background service. |
 | `ulak completions <shell>` | Generate Bash, Zsh, or Fish completions. |
 
 `[stack]` is a Compose project name; see [several stacks in one checkout](https://github.com/syy/ulak/blob/main/docs/stacks.md).
+
+For scripts and agents, `ulak status --json`, `ulak doctor --json` and
+`ulak service status --json` print one JSON object on stdout with sorted keys
+and no color. `doctor --json` keeps doctor's exit code. See
+[machine-readable output](https://github.com/syy/ulak/blob/main/docs/env.md#machine-readable-output).
 
 `ulak sync --dry-run` previews uploads and remote deletions, not downloads.
 It still contacts the server; its upload list can differ from the real sync.
@@ -269,6 +274,7 @@ auto = false
 | `ulak service run --foreground` | Run continuous sync and tunnels manually. |
 | `ulak service install` | Install or refresh the service; run after moving the binary. |
 | `ulak service restart` | Restart the installed service, e.g. after upgrading in place. |
+| `ulak service status [--json]` | Show whether the service is installed and running, its pid, log, stacks, and what to run when it is not. |
 | `ulak service logs [-n N] [-f]` | Print the last N lines (default 50) of the service log; `-f` follows it. |
 | `ulak service uninstall` | Stop and remove the installed service. |
 

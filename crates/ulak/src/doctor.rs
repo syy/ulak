@@ -16,12 +16,19 @@
 //! would say it twice. Compose-scoped next steps repeat the exact selected
 //! invocation: the first doctor may run before any declaration exists, so a
 //! bare retry cannot be assumed to rediscover nonstandard files.
+//!
+//! `--json` runs the same checks through the same `Report`, which then
+//! records instead of printing: stdout carries only the final document,
+//! and what the printed report says only as a stderr warning becomes a
+//! `warn` check. `ok` is the problem list being empty — the exit code's
+//! own test — and a refusal still ends in a document.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::ExitCode;
 
 use anyhow::Result;
+use serde::Serialize;
 
 use crate::compose;
 use crate::config::{Project, Workspace};
@@ -31,25 +38,41 @@ use crate::sync;
 use crate::ui::{self, fail};
 use crate::walk;
 
-pub fn run(globals: &[String], stack: Option<&str>) -> Result<ExitCode> {
+pub fn run(globals: &[String], stack: Option<&str>, json: bool) -> Result<ExitCode> {
+    let mut r = Report::new(json);
+    let ran = route(globals, stack, &mut r);
+    if !json {
+        return ran;
+    }
+    // A refusal still ends in the one document a script is waiting for:
+    // its stdout must never be empty. The error keeps its own voice on
+    // stderr too.
+    ran.or_else(|e| {
+        ui::render_error(&e);
+        r.failure("error", &e);
+        r.problems.push(ui::flatten(&e));
+        r.emit(None)
+    })
+}
+
+fn route(globals: &[String], stack: Option<&str>, r: &mut Report) -> Result<ExitCode> {
     use crate::management::Choose;
     match crate::management::locate(globals, "doctor", &[], stack)? {
-        crate::management::Context::Project(project) => run_compose(*project),
+        crate::management::Context::Project(project) => run_compose(*project, r),
         crate::management::Context::Several(several) => {
-            run_compose(several.choose("doctor", &[], Choose::Ask)?)
+            run_compose(several.choose("doctor", &[], Choose::Ask)?, r)
         }
-        crate::management::Context::Workspace(workspace) => run_workspace(*workspace),
+        crate::management::Context::Workspace(workspace) => run_workspace(*workspace, r),
         crate::management::Context::Outside => {
             // Keep the workspace-specific refusal and next step owned by
             // `Workspace::locate`; outside is not a Compose-free workspace.
-            run_workspace(Workspace::locate()?)
+            run_workspace(Workspace::locate()?, r)
         }
     }
 }
 
-fn run_compose(mut project: Project) -> Result<ExitCode> {
+fn run_compose(mut project: Project, r: &mut Report) -> Result<ExitCode> {
     let s = ui::style_stdout();
-    let mut problems: Vec<String> = Vec::new();
 
     // The Compose project when argv or a declaration names it: two stacks
     // of one checkout share the directory name, and a report headed by it
@@ -58,43 +81,49 @@ fn run_compose(mut project: Project) -> Result<ExitCode> {
         .compose_model_project_name()
         .unwrap_or(&project.name)
         .to_string();
-    println!("{}ulak doctor{} — {checked}", s.bold, s.off);
+    r.say(format!("{}ulak doctor{} — {checked}", s.bold, s.off));
+    r.target = Some(checked);
+    r.kind = Some("compose");
 
     // ─── LOCAL ──────────────────────────────────────────────────────
-    println!("\n{}LOCAL{}", s.bold, s.off);
+    r.section("local", format!("\n{}LOCAL{}", s.bold, s.off));
     match sync::local_rsync() {
         Ok(bin) => {
             let ver = sync::rsync_version(&bin.to_string_lossy())
                 .map(|(a, b)| format!("{a}.{b}"))
                 .unwrap_or_else(|| "?".into());
-            check_ok("rsync", &format!("{ver}  ({})", bin.display()));
+            r.ok("rsync", &format!("{ver}  ({})", bin.display()));
         }
         Err(e) => {
-            check_bad("rsync", "no rsync >= 3.2 on this machine");
-            problems.push(ui::flatten(&e));
+            r.bad_fix(
+                "rsync",
+                "no rsync >= 3.2 on this machine",
+                fix_of(&ui::flatten(&e)),
+            );
+            r.problems.push(ui::flatten(&e));
         }
     }
     // No "is there a compose file in the root" check any more: the
     // invocation could not have been captured without one, and WHICH
     // files were captured is the interesting fact.
-    check_ok("compose files", &project.inv.flags_line());
+    r.ok("compose files", &project.inv.flags_line());
     // The one question no other command can answer: a workspace whose stack
     // is down is deliberately silent, which on paper looks exactly like a
     // service that is not running at all.
     let service = crate::agent::health();
-    if service.problem.is_some() {
-        check_bad("service", &service.line);
+    if let Some(problem) = &service.problem {
+        r.bad_fix("service", &service.line, fix_of(problem));
     } else {
-        check_ok("service", &service.line);
+        r.ok("service", &service.line);
     }
     // Held back rather than pushed: a missing service must not gate the
     // server half below. It is a real problem and it is reported, but it
     // tells you nothing about whether the workspace itself would work, and
     // hiding the server diagnosis behind it would be a worse doctor.
     let service_problem = service.problem;
-    check_ok("config", &project.config_home.display().to_string());
-    ephemeral_state_note(project.workspace_id());
-    check_ok(
+    r.ok("config", &project.config_home.display().to_string());
+    ephemeral_state_note(r, project.workspace_id());
+    r.ok(
         "project dir",
         &format!(
             "{} (compose resolves relative paths here)",
@@ -116,12 +145,17 @@ fn run_compose(mut project: Project) -> Result<ExitCode> {
         Ok(d) => {
             match &d.drift {
                 Some(crate::config::DestinationDrift::Configured(configured)) => {
-                    check_bad(
+                    r.bad_fix(
                         "server",
                         &format!(
                             "{} — declared by a stack here; this checkout now configures {configured}",
                             d.dest
                         ),
+                        Some(format!(
+                            "if {} is gone for good: {}",
+                            d.dest,
+                            crate::management::forget_command(&d.dest)
+                        )),
                     );
                     drift_problem = Some(format!(
                         "this checkout addresses {}, not the configured {configured} — now: if {} is gone for good: {}",
@@ -130,31 +164,42 @@ fn run_compose(mut project: Project) -> Result<ExitCode> {
                         crate::management::forget_command(&d.dest)
                     ));
                 }
-                _ => check_ok("server", &format!("{} (not contacted yet)", d.dest)),
+                _ => r.ok("server", &format!("{} (not contacted yet)", d.dest)),
             }
             d.dest
         }
         Err(e) => {
-            check_bad("server", "not configured");
-            problems.push(ui::flatten(&e));
-            problems.extend(service_problem);
-            return finish(&project, &problems);
+            r.bad_fix("server", "not configured", fix_of(&ui::flatten(&e)));
+            r.problems.push(ui::flatten(&e));
+            r.problems.extend(service_problem);
+            r.section = "server";
+            r.finding(Verdict::Skip, "remote checks", "not run: no server");
+            return finish(&project, r);
         }
     };
-    if !problems.is_empty() {
+    if !r.problems.is_empty() {
         // rsync or compose file missing: remote half would only mislead.
-        problems.extend(service_problem);
-        problems.extend(drift_problem);
-        return finish(&project, &problems);
+        r.section = "server";
+        r.finding(
+            Verdict::Skip,
+            "remote checks",
+            "not run: fix the local problems first",
+        );
+        r.problems.extend(service_problem);
+        r.problems.extend(drift_problem);
+        return finish(&project, r);
     }
-    problems.extend(service_problem);
-    problems.extend(drift_problem);
+    r.problems.extend(service_problem);
+    r.problems.extend(drift_problem);
 
     // ─── SERVER, one batched round ──────────────────────────────────
     let ssh = Ssh::new(&dest)?;
-    println!(
-        "\n{}SERVER{} {}(one ssh round){}",
-        s.bold, s.off, s.dim, s.off
+    r.section(
+        "server",
+        format!(
+            "\n{}SERVER{} {}(one ssh round){}",
+            s.bold, s.off, s.dim, s.off
+        ),
     );
     // Not `?`. A dead destination used to abort the report right here, so
     // every server row AND the `doctor: N problem(s)` summary with its rerun
@@ -164,23 +209,28 @@ fn run_compose(mut project: Project) -> Result<ExitCode> {
     let facts = match fetch_facts(&ssh) {
         Ok(facts) => facts,
         Err(e) => {
-            check_bad("ssh", &format!("{dest} did not answer"));
+            r.bad_fix(
+                "ssh",
+                &format!("{dest} did not answer"),
+                fix_of(&ui::flatten(&e)),
+            );
             ui::render_error(&e);
-            problems.push(format!("{dest} could not be reached (details above)"));
-            return finish(&project, &problems);
+            r.problems
+                .push(format!("{dest} could not be reached (details above)"));
+            return finish(&project, r);
         }
     };
-    check_ok("ssh", &format!("connected as {}", facts.user));
-    link_row(&ssh);
+    r.ok("ssh", &format!("connected as {}", facts.user));
+    link_row(r, &ssh);
 
     // Tool failures gate the model half; resource shortages do not.
     let mut tools_ok = true;
     let mut server_check = |ok: bool, label: &str, good: String, bad: &str, now: &str| -> bool {
         if ok {
-            check_ok(label, &good);
+            r.ok(label, &good);
         } else {
-            check_bad(label, bad);
-            problems.push(format!("{label}: {bad} — now: {now}"));
+            r.bad_fix(label, bad, Some(now.to_string()));
+            r.problems.push(format!("{label}: {bad} — now: {now}"));
         }
         ok
     };
@@ -235,7 +285,7 @@ fn run_compose(mut project: Project) -> Result<ExitCode> {
         resources.push_str(&format!(" · disk {gb}G free"));
         if gb < 10 {
             disk_low = true;
-            problems.push(format!(
+            r.problems.push(format!(
                 "only {gb}G free on the server — images will not fit — now: free space: ssh {dest} 'docker system df && docker system prune'"
             ));
         }
@@ -244,12 +294,24 @@ fn run_compose(mut project: Project) -> Result<ExitCode> {
         resources.push_str(&format!(" · mem {gb:.1}G"));
     }
     if disk_low {
-        check_bad("resources", &resources);
+        r.bad_fix(
+            "resources",
+            &resources,
+            Some(format!(
+                "free space: ssh {dest} 'docker system df && docker system prune'"
+            )),
+        );
     } else {
-        check_ok("resources", &resources);
+        r.ok("resources", &resources);
     }
     if !tools_ok {
-        return finish(&project, &problems);
+        r.section = "compose";
+        r.finding(
+            Verdict::Skip,
+            "compose checks",
+            "not run: fix the server tools first",
+        );
+        return finish(&project, r);
     }
 
     // ─── COMPOSE FOOTPRINT ──────────────────────────────────────────
@@ -258,12 +320,16 @@ fn run_compose(mut project: Project) -> Result<ExitCode> {
     let mut footprint = match footprint::resolve(&project, &ssh) {
         Ok((fp, _)) => fp,
         Err(e) => {
-            println!("\n{}COMPOSE MODEL{}", s.bold, s.off);
+            r.section("compose", format!("\n{}COMPOSE MODEL{}", s.bold, s.off));
             ui::render_error(&e);
-            problems.push("the compose model could not be resolved (details above)".into());
-            return finish(&project, &problems);
+            r.finding(Verdict::Fail, "compose model", &ui::flatten(&e));
+            r.problems
+                .push("the compose model could not be resolved (details above)".into());
+            return finish(&project, r);
         }
     };
+    r.section = "compose";
+    r.finding(Verdict::Pass, "compose model", "resolved on the server");
     // Before the pre-flight push, because the push writes the
     // manifest and the manifest carries the identity.
     project.adopt(&mut footprint);
@@ -275,7 +341,13 @@ fn run_compose(mut project: Project) -> Result<ExitCode> {
         ui::warn(&format!(
             "{recorded} file(s) the project no longer has are still on the server — clear them: {sync}"
         ));
-        problems.push(format!(
+        r.finding_fix(
+            Verdict::Fail,
+            "stale files",
+            &format!("{recorded} file(s) the project no longer has are still on the server"),
+            Some(sync.clone()),
+        );
+        r.problems.push(format!(
             "the workspace carries {recorded} stale file(s) — now: {sync}"
         ));
     } else if deletions_pending {
@@ -283,6 +355,12 @@ fn run_compose(mut project: Project) -> Result<ExitCode> {
         ui::warn(&format!(
             "local deletions are pending on the workspace — apply them with: {sync}"
         ));
+        r.finding_fix(
+            Verdict::Warn,
+            "pending deletions",
+            "local deletions are pending on the workspace",
+            Some(sync),
+        );
     }
 
     let model = compose::parse_model(&footprint.model_json)?;
@@ -298,14 +376,17 @@ fn run_compose(mut project: Project) -> Result<ExitCode> {
     let existing = check_server_side(&ssh, &server_paths, &externals)?;
     let swallowed = ignored_entries(&project, &footprint);
 
-    println!("\n{}COMPOSE REFERENCES{}", s.bold, s.off);
-    println!(
+    r.section(
+        "compose",
+        format!("\n{}COMPOSE REFERENCES{}", s.bold, s.off),
+    );
+    r.say(format!(
         "  {}anchor: {} → {}{}",
         s.dim,
         footprint.anchor.display(),
         project.remote_dir_shown(),
         s.off
-    );
+    ));
     let outcome = classify(
         &footprint,
         &project.inv.project_dir,
@@ -314,14 +395,14 @@ fn run_compose(mut project: Project) -> Result<ExitCode> {
         &existing,
     );
     for line in &outcome.rows {
-        println!("{line}");
+        r.say(line);
     }
     // The table speaks from the anchor; every sentence that sends somebody
     // to ulak.toml names paths the way it reads them, from the project.
     let as_written = |p: &str| walk::as_written(&project.inv.project_dir, &footprint.anchor, p);
 
     if !outcome.writable_shared.is_empty() {
-        println!();
+        r.say("");
         ui::warn(&format!(
             "the container can write into path(s) that also hold YOUR files: {} — anything it creates there is removed by the next sync with deletions",
             outcome
@@ -337,14 +418,37 @@ fn run_compose(mut project: Project) -> Result<ExitCode> {
         ui::dim(
             "if the container owns all of it (a database's data directory), protect it whole; otherwise protect only the sub-path the container owns (e.g. a data/ inside it) — protecting your own files would stop your edits reaching the server",
         );
+        r.finding_fix(
+            Verdict::Warn,
+            "shared writable mounts",
+            &format!(
+                "the container can write into path(s) that also hold your files: {}",
+                outcome
+                    .writable_shared
+                    .iter()
+                    .map(|p| as_written(p))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Some("protect only the sub-path the container owns, in [sync] protect".into()),
+        );
     }
     if !outcome.unprotected_writable.is_empty() {
-        println!();
+        r.say("");
         let (whole, protectable): (Vec<_>, Vec<_>) =
             outcome.unprotected_writable.iter().partition(|p| *p == ".");
         if !whole.is_empty() {
             ui::warn(
                 "the compose file mounts the WHOLE project directory writable (`.`) — ulak cannot protect `.`; protect the specific paths your containers write into, or they die on the next sync with deletions",
+            );
+            r.finding_fix(
+                Verdict::Warn,
+                "writable project",
+                "the compose file mounts the whole project directory writable (`.`)",
+                Some(
+                    "protect the specific paths your containers write into, in [sync] protect"
+                        .into(),
+                ),
             );
         }
         if !protectable.is_empty() {
@@ -367,21 +471,35 @@ fn run_compose(mut project: Project) -> Result<ExitCode> {
                     .collect::<Vec<_>>()
                     .join(", ")
             ));
-            ui::dim("add to ulak.toml:");
-            ui::dim("    [sync]");
-            ui::dim(&format!(
-                "    protect = [{}]",
+            let protect = format!(
+                "protect = [{}]",
                 merged
                     .iter()
                     .map(|p| format!("\"{p}\""))
                     .collect::<Vec<_>>()
                     .join(", ")
-            ));
+            );
+            ui::dim("add to ulak.toml:");
+            ui::dim("    [sync]");
+            ui::dim(&format!("    {protect}"));
+            r.finding_fix(
+                Verdict::Warn,
+                "unprotected writable mounts",
+                &format!(
+                    "writable bind mount(s) without protect: {}",
+                    protectable
+                        .iter()
+                        .map(|p| as_written(p))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                Some(format!("add to ulak.toml under [sync]: {protect}")),
+            );
         }
     }
 
     if !outcome.ignored.is_empty() {
-        println!();
+        r.say("");
         // Spelled the way the protect/include it suggests has to be.
         let written: Vec<String> = outcome.ignored.iter().map(|p| as_written(p)).collect();
         let err = fail!(
@@ -393,14 +511,15 @@ fn run_compose(mut project: Project) -> Result<ExitCode> {
         .now("if the app needs the files, drop the [sync] exclude that matches them, or force them through: include = [\"<path>/**\"]")
         .into_err();
         ui::render_error(&err);
-        problems.push(format!(
+        r.failure("excluded references", &err);
+        r.problems.push(format!(
             "{} referenced path(s) would arrive empty on the server",
             outcome.ignored.len()
         ));
     }
 
     if !outcome.hollow.is_empty() {
-        println!();
+        r.say("");
         let err = fail!(
             "{} referenced path(s) would reach the container EMPTY, and something there has to read them: {}",
             outcome.hollow.len(),
@@ -410,7 +529,8 @@ fn run_compose(mut project: Project) -> Result<ExitCode> {
         .now("if the files live on the SERVER, reference them with an absolute path instead")
         .into_err();
         ui::render_error(&err);
-        problems.push(format!(
+        r.failure("empty references", &err);
+        r.problems.push(format!(
             "{} referenced path(s) would arrive empty",
             outcome.hollow.len()
         ));
@@ -425,19 +545,28 @@ fn run_compose(mut project: Project) -> Result<ExitCode> {
         .filter(|e| !existing.get(&external_key(e)).copied().unwrap_or(false))
         .collect();
     if !externals.is_empty() {
-        println!();
+        r.say("");
         for e in &externals {
             let there = existing.get(&external_key(e)).copied().unwrap_or(false);
+            r.finding(
+                if there { Verdict::Pass } else { Verdict::Fail },
+                &format!("{} {}", e.kind, e.name),
+                if there {
+                    "external, already on the server"
+                } else {
+                    "external, and NOT on the server"
+                },
+            );
             if there {
-                println!(
+                r.say(format!(
                     "  {}SERVER {}  {:<10} {:<8} {:<26} {}already on the server{}",
                     s.blue, s.off, "", e.kind, e.name, s.dim, s.off
-                );
+                ));
             } else {
-                println!(
+                r.say(format!(
                     "  {}MISSING{}  {:<10} {:<8} {:<26} {}external, and NOT on the server{}",
                     s.red, s.off, "", e.kind, e.name, s.red, s.off
-                );
+                ));
             }
         }
     }
@@ -463,7 +592,8 @@ fn run_compose(mut project: Project) -> Result<ExitCode> {
         .now("or drop `external: true` and let compose own them")
         .into_err();
         ui::render_error(&err);
-        problems.push(format!(
+        r.failure("external resources", &err);
+        r.problems.push(format!(
             "{} missing external resource(s)",
             missing_external.len()
         ));
@@ -474,7 +604,7 @@ fn run_compose(mut project: Project) -> Result<ExitCode> {
     // server's PUBLIC interface — on a VPS, to the internet.
     let public = compose::public_ports(&model);
     if !public.is_empty() {
-        println!();
+        r.say("");
         ui::warn(&format!(
             "{} port(s) are published on EVERY interface of {dest}, not just its loopback: {}",
             public.len(),
@@ -484,15 +614,27 @@ fn run_compose(mut project: Project) -> Result<ExitCode> {
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
+        let loopback = format!("ports: [\"127.0.0.1:{p}:{p}\"]", p = public[0].1);
         ui::dim("bind them to loopback in compose — the tunnel brings them home either way:");
-        ui::dim(&format!(
-            "    ports: [\"127.0.0.1:{p}:{p}\"]",
-            p = public[0].1
-        ));
+        ui::dim(&format!("    {loopback}"));
+        r.finding_fix(
+            Verdict::Warn,
+            "public ports",
+            &format!(
+                "{} port(s) are published on every interface of {dest}: {}",
+                public.len(),
+                public
+                    .iter()
+                    .map(|(svc, p)| format!("{p} ({svc})"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Some(format!("bind them to loopback in compose: {loopback}")),
+        );
     }
 
     if outcome.missing_server > 0 {
-        println!();
+        r.say("");
         let err = fail!(
             "{} server-side reference(s) have no counterpart on the server",
             outcome.missing_server
@@ -503,107 +645,131 @@ fn run_compose(mut project: Project) -> Result<ExitCode> {
         .now("or move it into the project and reference it with a relative path")
         .into_err();
         ui::render_error(&err);
-        problems.push(format!(
+        r.failure("server references", &err);
+        r.problems.push(format!(
             "{} missing server-side path(s) — see the MISSING rows and the steps above",
             outcome.missing_server
         ));
     }
-    finish(&project, &problems)
+    finish(&project, r)
 }
 
 /// General workspace/server preflight when Compose is not part of the
 /// project yet. Compose-specific model, mounts and external resources
 /// are deliberately skipped rather than treated as missing.
-fn run_workspace(workspace: Workspace) -> Result<ExitCode> {
+fn run_workspace(workspace: Workspace, r: &mut Report) -> Result<ExitCode> {
     let s = ui::style_stdout();
-    let mut problems = Vec::new();
-    println!("{}ulak doctor{} — {}", s.bold, s.off, workspace.name);
+    r.say(format!(
+        "{}ulak doctor{} — {}",
+        s.bold, s.off, workspace.name
+    ));
+    r.target = Some(workspace.name.clone());
+    r.kind = Some("workspace");
 
-    println!("\n{}LOCAL{}", s.bold, s.off);
+    r.section("local", format!("\n{}LOCAL{}", s.bold, s.off));
     match sync::local_rsync() {
         Ok(bin) => {
             let ver = sync::rsync_version(&bin.to_string_lossy())
                 .map(|(a, b)| format!("{a}.{b}"))
                 .unwrap_or_else(|| "?".into());
-            check_ok("rsync", &format!("{ver}  ({})", bin.display()));
+            r.ok("rsync", &format!("{ver}  ({})", bin.display()));
         }
         Err(e) => {
-            check_bad("rsync", "no rsync >= 3.2 on this machine");
-            problems.push(ui::flatten(&e));
+            r.bad_fix(
+                "rsync",
+                "no rsync >= 3.2 on this machine",
+                fix_of(&ui::flatten(&e)),
+            );
+            r.problems.push(ui::flatten(&e));
         }
     }
-    check_ok("workspace", &workspace.root.display().to_string());
-    ephemeral_state_note(workspace.workspace_key.id());
-    check_ok("compose", "not configured — skipped");
+    r.ok("workspace", &workspace.root.display().to_string());
+    ephemeral_state_note(r, workspace.workspace_key.id());
+    r.skip("compose", "not configured — skipped");
 
     let dest = match workspace.ssh_dest() {
         Ok(dest) => {
-            check_ok("server", &format!("{dest} (not contacted yet)"));
+            r.ok("server", &format!("{dest} (not contacted yet)"));
             dest
         }
         Err(e) => {
-            check_bad("server", "not configured");
-            problems.push(ui::flatten(&e));
-            return finish_workspace(&problems);
+            r.bad("server", "not configured");
+            r.problems.push(ui::flatten(&e));
+            return finish_workspace(r);
         }
     };
-    if !problems.is_empty() {
-        return finish_workspace(&problems);
+    if !r.problems.is_empty() {
+        return finish_workspace(r);
     }
 
     let ssh = Ssh::new(&dest)?;
-    println!(
-        "\n{}SERVER{} {}(one ssh round){}",
-        s.bold, s.off, s.dim, s.off
+    r.section(
+        "server",
+        format!(
+            "\n{}SERVER{} {}(one ssh round){}",
+            s.bold, s.off, s.dim, s.off
+        ),
     );
     // The same shape as `run_compose`: a server that does not answer is a
     // row and a problem, never the end of the report.
     let facts = match fetch_facts(&ssh) {
         Ok(facts) => facts,
         Err(e) => {
-            check_bad("ssh", &format!("{dest} did not answer"));
+            r.bad_fix(
+                "ssh",
+                &format!("{dest} did not answer"),
+                fix_of(&ui::flatten(&e)),
+            );
             ui::render_error(&e);
-            problems.push(format!("{dest} could not be reached (details above)"));
-            return finish_workspace(&problems);
+            r.problems
+                .push(format!("{dest} could not be reached (details above)"));
+            return finish_workspace(r);
         }
     };
-    check_ok("ssh", &format!("connected as {}", facts.user));
-    link_row(&ssh);
+    r.ok("ssh", &format!("connected as {}", facts.user));
+    link_row(r, &ssh);
     if facts.daemon_ok {
-        check_ok("docker", &format!("{} (daemon reachable)", facts.docker));
+        r.ok("docker", &format!("{} (daemon reachable)", facts.docker));
     } else {
-        check_bad("docker", "daemon is not reachable without sudo");
-        problems.push("docker daemon is not reachable without sudo".into());
+        r.bad("docker", "daemon is not reachable without sudo");
+        r.problems
+            .push("docker daemon is not reachable without sudo".into());
     }
     let remote_rsync = sync::parse_rsync_version(&facts.rsync);
     if remote_rsync.is_some_and(|v| v >= (3, 2)) {
         let (a, b) = remote_rsync.unwrap();
-        check_ok("rsync", &format!("{a}.{b}"));
+        r.ok("rsync", &format!("{a}.{b}"));
     } else {
-        check_bad("rsync", "missing or older than 3.2");
-        problems.push("remote rsync is missing or older than 3.2".into());
+        r.bad("rsync", "missing or older than 3.2");
+        r.problems
+            .push("remote rsync is missing or older than 3.2".into());
     }
     // A build syncs its context through the same survey as a Compose stack.
     match python_check(&facts.python_path, &facts.python, &dest) {
-        Ok(detail) => check_ok("python3", &detail),
+        Ok(detail) => r.ok("python3", &detail),
         Err((bad, now)) => {
-            check_bad("python3", &bad);
-            problems.push(format!("python3: {bad} — now: {now}"));
+            r.bad_fix("python3", &bad, Some(now.clone()));
+            r.problems.push(format!("python3: {bad} — now: {now}"));
         }
     }
     if facts.compose.contains("version") {
-        check_ok("compose v2", &facts.compose);
+        r.ok("compose v2", &facts.compose);
     } else {
-        check_ok(
+        r.skip(
             "compose v2",
             "not installed — direct Docker commands remain available",
         );
     }
-    finish_workspace(&problems)
+    finish_workspace(r)
 }
 
-fn finish_workspace(problems: &[String]) -> Result<ExitCode> {
+fn finish_workspace(r: &mut Report) -> Result<ExitCode> {
+    if r.json {
+        let next = (!r.problems.is_empty()).then(|| "ulak doctor".to_string());
+        return r.emit(next);
+    }
     let s = ui::style_stdout();
+    let problems = &r.problems;
     println!();
     if problems.is_empty() {
         println!(
@@ -620,15 +786,21 @@ fn finish_workspace(problems: &[String]) -> Result<ExitCode> {
     Ok(ExitCode::FAILURE)
 }
 
-fn finish(project: &Project, problems: &[String]) -> Result<ExitCode> {
+fn finish(project: &Project, r: &mut Report) -> Result<ExitCode> {
+    let doctor = crate::management::root_command(project, &["doctor"]);
+    let up = crate::management::compose_command_here_as(
+        project,
+        &project.compose_identity(),
+        &["up", "-d"],
+    );
+    if r.json {
+        let next = if r.problems.is_empty() { up } else { doctor };
+        return r.emit(Some(next));
+    }
     let s = ui::style_stdout();
+    let problems = &r.problems;
     println!();
     if problems.is_empty() {
-        let up = crate::management::compose_command_here_as(
-            project,
-            &project.compose_identity(),
-            &["up", "-d"],
-        );
         println!("{}doctor: ready{} — next: {up}", s.green, s.off,);
         return Ok(ExitCode::SUCCESS);
     }
@@ -636,7 +808,6 @@ fn finish(project: &Project, problems: &[String]) -> Result<ExitCode> {
     for p in problems {
         println!("  {}·{} {p}", s.red, s.off);
     }
-    let doctor = crate::management::root_command(project, &["doctor"]);
     println!("fix the items above, then rerun: {doctor}");
     Ok(ExitCode::FAILURE)
 }
@@ -661,13 +832,17 @@ fn state_looks_ephemeral(declared: bool, recorded: bool) -> bool {
 /// That is the safe direction, and it is deliberate, but silent is not
 /// the same as safe. It self-clears: once a claim survives locally the
 /// state is durable and the note stops.
-fn ephemeral_state_note(workspace_id: &str) {
+fn ephemeral_state_note(r: &mut Report, workspace_id: &str) {
     let declared = matches!(crate::config::declared_workspace_uuid(), Ok(Some(_)));
     let recorded = crate::invocation::recorded_uuid(workspace_id).is_some();
     let Some((detail, rest)) = ephemeral_state_note_lines(declared, recorded).split_first() else {
         return;
     };
-    check_ok("state", detail);
+    r.caveat(
+        "state",
+        detail,
+        "persist XDG_STATE_HOME between runs so deletions reconcile",
+    );
     for line in rest {
         ui::dim(line);
     }
@@ -693,25 +868,222 @@ fn ephemeral_state_note_lines(declared: bool, recorded: bool) -> &'static [&'sta
 
 /// Not a problem either way: a command the link does not carry still
 /// runs, as an ssh session of its own.
-fn link_row(ssh: &Ssh) {
+fn link_row(r: &mut Report, ssh: &Ssh) {
     match crate::link::state(&ssh.control_path()) {
-        Some(Ok(())) => check_ok("link", "one connection, each command a channel in it"),
-        Some(Err(why)) => check_ok(
+        Some(Ok(())) => r.ok("link", "one connection, each command a channel in it"),
+        Some(Err(why)) => r.ok(
             "link",
             &format!("not in use for now, commands run as ssh sessions: {why}"),
         ),
-        None => check_ok("link", "not up yet, commands run as ssh sessions"),
+        None => r.ok("link", "not up yet, commands run as ssh sessions"),
     }
 }
 
-fn check_ok(label: &str, detail: &str) {
-    let s = ui::style_stdout();
-    println!("  {}ok{}   {label:<14} {detail}", s.green, s.off);
+// ─── the report, printed or recorded ────────────────────────────────
+
+/// Where doctor's findings go. Printed, the report is what it always
+/// was: its rows on stdout as they are found. With `--json` nothing
+/// reaches stdout until `emit` writes the one document — every row, and
+/// every finding the printed report only warns about on stderr, is
+/// recorded as a check instead. stderr keeps its warnings either way.
+struct Report {
+    json: bool,
+    /// The heading the next check falls under: `local`, `server` or
+    /// `compose`.
+    section: &'static str,
+    /// What was checked: the Compose project or the workspace. Both stay
+    /// `None` when doctor was refused before it found either.
+    target: Option<String>,
+    /// `compose` or `workspace`.
+    kind: Option<&'static str>,
+    checks: Vec<Check>,
+    /// The summary list: `ok` is its emptiness, and so is the exit code.
+    problems: Vec<String>,
 }
 
-fn check_bad(label: &str, detail: &str) {
-    let s = ui::style_stdout();
-    println!("  {}BAD{}  {label:<14} {detail}", s.red, s.off);
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Verdict {
+    Pass,
+    Warn,
+    Fail,
+    Skip,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+struct Check {
+    section: &'static str,
+    /// The section and the row's label as one key: `compose v2` under
+    /// SERVER is `server.compose_v2`. Both halves, because rsync is
+    /// checked on this machine and on the server.
+    id: String,
+    name: String,
+    status: Verdict,
+    detail: String,
+    fix: Option<String>,
+}
+
+/// `ulak doctor --json`.
+#[derive(Debug, Serialize)]
+struct Document<'a> {
+    target: Option<&'a str>,
+    kind: Option<&'a str>,
+    ok: bool,
+    checks: &'a [Check],
+    problems: Vec<Problem>,
+    /// What to run next: the stack's `up` when ready, doctor again when not.
+    next: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+struct Problem {
+    summary: String,
+    fix: Option<String>,
+}
+
+impl Report {
+    fn new(json: bool) -> Report {
+        Report {
+            json,
+            section: "local",
+            target: None,
+            kind: None,
+            checks: Vec::new(),
+            problems: Vec::new(),
+        }
+    }
+
+    /// A report line, on stdout, only when printing.
+    fn say(&self, line: impl std::fmt::Display) {
+        if !self.json {
+            println!("{line}");
+        }
+    }
+
+    fn section(&mut self, id: &'static str, heading: String) {
+        self.section = id;
+        self.say(heading);
+    }
+
+    fn ok(&mut self, label: &str, detail: &str) {
+        self.row(Verdict::Pass, label, detail, None);
+    }
+
+    /// A passing row whose caveat the dim lines under it explain.
+    fn caveat(&mut self, label: &str, detail: &str, fix: &str) {
+        self.row(Verdict::Warn, label, detail, Some(fix.to_string()));
+    }
+
+    /// Printed as an `ok` row: nothing is wrong, it was not checked.
+    fn skip(&mut self, label: &str, detail: &str) {
+        self.row(Verdict::Skip, label, detail, None);
+    }
+
+    fn bad(&mut self, label: &str, detail: &str) {
+        self.row(Verdict::Fail, label, detail, None);
+    }
+
+    fn bad_fix(&mut self, label: &str, detail: &str, fix: Option<String>) {
+        self.row(Verdict::Fail, label, detail, fix);
+    }
+
+    /// A row of the printed table, recorded as a check. Only `Fail`
+    /// prints as BAD: the printed report has two words, and a warned or
+    /// skipped row has always read `ok`.
+    fn row(&mut self, status: Verdict, label: &str, detail: &str, fix: Option<String>) {
+        let s = ui::style_stdout();
+        if status == Verdict::Fail {
+            self.say(format!("  {}BAD{}  {label:<14} {detail}", s.red, s.off));
+        } else {
+            self.say(format!("  {}ok{}   {label:<14} {detail}", s.green, s.off));
+        }
+        self.record(status, label, detail, fix);
+    }
+
+    /// A check with no row: what the printed report says on stderr, or
+    /// does not say at all.
+    fn finding(&mut self, status: Verdict, label: &str, detail: &str) {
+        self.record(status, label, detail, None);
+    }
+
+    fn finding_fix(&mut self, status: Verdict, label: &str, detail: &str, fix: Option<String>) {
+        self.record(status, label, detail, fix);
+    }
+
+    /// A finding the printed report renders as an error, split into its
+    /// message and its steps.
+    fn failure(&mut self, label: &str, err: &anyhow::Error) {
+        let (summary, fix) = split_now(&ui::flatten(err));
+        self.record(Verdict::Fail, label, &summary, fix);
+    }
+
+    fn record(&mut self, status: Verdict, label: &str, detail: &str, fix: Option<String>) {
+        self.checks.push(Check {
+            section: self.section,
+            id: format!("{}.{}", self.section, check_id(label)),
+            name: label.to_string(),
+            status,
+            detail: detail.to_string(),
+            fix,
+        });
+    }
+
+    /// Write the document and return the exit code the printed report
+    /// would have: failure exactly when there are problems.
+    fn emit(&self, next: Option<String>) -> Result<ExitCode> {
+        ui::print_json(&self.document(next))?;
+        Ok(if self.problems.is_empty() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        })
+    }
+
+    fn document(&self, next: Option<String>) -> Document<'_> {
+        Document {
+            target: self.target.as_deref(),
+            kind: self.kind,
+            ok: self.problems.is_empty(),
+            checks: &self.checks,
+            problems: self
+                .problems
+                .iter()
+                .map(|p| {
+                    let (summary, fix) = split_now(p);
+                    Problem { summary, fix }
+                })
+                .collect(),
+            next,
+        }
+    }
+}
+
+/// `compose v2` → `compose_v2`, `network shared` → `network_shared`.
+fn check_id(label: &str) -> String {
+    label
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// A problem line is `<what> — now: <step>`, the shape `ui::flatten`
+/// writes; its halves become `summary` and `fix`.
+fn split_now(line: &str) -> (String, Option<String>) {
+    match line.split_once(" — now: ") {
+        Some((summary, fix)) => (summary.to_string(), Some(fix.to_string())),
+        None => (line.to_string(), None),
+    }
+}
+
+/// Just the step of a problem line, for the row it belongs to.
+fn fix_of(line: &str) -> Option<String> {
+    split_now(line).1
 }
 
 // ─── remote facts, one ssh round ────────────────────────────────────
@@ -1561,5 +1933,83 @@ mod tests {
                 "scripts/check-server.sh must carry `{line}`"
             );
         }
+    }
+
+    /// Rows, warnings the printed report keeps on stderr, and refusals all
+    /// land in one document with a verdict each; `ok` is the problem list
+    /// being empty, the same test the exit code takes.
+    #[test]
+    fn the_doctor_json_shape_is_pinned() {
+        let mut r = Report::new(true);
+        r.target = Some("shop".into());
+        r.kind = Some("compose");
+        r.ok("rsync", "3.4  (/opt/homebrew/bin/rsync)");
+        r.skip(
+            "compose v2",
+            "not installed — direct Docker commands remain available",
+        );
+        r.caveat(
+            "state",
+            "declared identity, no local record yet",
+            "persist XDG_STATE_HOME",
+        );
+        r.bad_fix(
+            "service",
+            "installed, NOT running",
+            fix_of("nothing is running — now: ulak service install"),
+        );
+        r.problems
+            .push("nothing is running — now: ulak service install".into());
+        r.section = "compose";
+        r.finding_fix(
+            Verdict::Warn,
+            "public ports",
+            "1 port(s) are published on every interface of devbox: 8080 (web)",
+            Some("bind them to loopback".into()),
+        );
+        let err = fail!("1 referenced path(s) would reach the container EMPTY")
+            .now("check the path")
+            .now("or reference it absolutely")
+            .into_err();
+        r.failure("empty references", &err);
+        r.problems
+            .push("1 referenced path(s) would arrive empty".into());
+
+        let doc = r.document(Some("ulak doctor shop".into()));
+        assert!(!doc.ok);
+        let json = ui::json_text(&doc).unwrap();
+        assert!(!json.contains('\x1b'));
+        insta::assert_snapshot!(json);
+
+        let mut fine = Report::new(true);
+        fine.ok("rsync", "3.4");
+        assert!(fine.document(None).ok, "no problems is ready");
+    }
+
+    #[test]
+    fn a_problem_line_splits_into_its_summary_and_its_fix() {
+        assert_eq!(
+            split_now("python3: missing — now: install it"),
+            (
+                "python3: missing".to_string(),
+                Some("install it".to_string())
+            )
+        );
+        assert_eq!(split_now("plain"), ("plain".to_string(), None));
+        assert_eq!(check_id("compose v2"), "compose_v2");
+        assert_eq!(check_id("network shared-net"), "network_shared_net");
+    }
+
+    /// `--json` reserves stdout for the document: a row recorded in JSON
+    /// mode must not print, so the only way to see it is the document.
+    #[test]
+    fn json_mode_records_rows_instead_of_printing_them() {
+        let mut r = Report::new(true);
+        r.section("server", "\nSERVER".into());
+        r.bad("docker", "not installed");
+        assert_eq!(r.checks.len(), 1);
+        assert_eq!(r.checks[0].section, "server");
+        assert_eq!(r.checks[0].id, "server.docker");
+        assert_eq!(r.checks[0].status, Verdict::Fail);
     }
 }

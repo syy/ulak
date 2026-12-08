@@ -176,16 +176,17 @@ fn run(cli: Cli) -> Result<ExitCode> {
             )?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Doctor { stack, .. } => doctor::run(&globals, stack.as_deref()),
+        Command::Doctor { stack, json, .. } => doctor::run(&globals, stack.as_deref(), json),
         Command::Service { command } => match command {
             ServiceCommand::Run { foreground } => service::run(foreground),
             ServiceCommand::Install { no_start } => agent::install(!no_start),
             ServiceCommand::Uninstall => agent::uninstall(),
             ServiceCommand::Restart => agent::restart(),
             ServiceCommand::Logs { lines, follow } => agent::logs(lines, follow),
+            ServiceCommand::Status { json } => agent::status(json),
         },
         Command::Config { json } => configcmd::run(&globals, json),
-        Command::Status { stack, .. } => commands::status(&globals, stack.as_deref()),
+        Command::Status { stack, json, .. } => commands::status(&globals, stack.as_deref(), json),
         Command::Ui => tui::run(&globals),
         Command::Clean {
             stack,

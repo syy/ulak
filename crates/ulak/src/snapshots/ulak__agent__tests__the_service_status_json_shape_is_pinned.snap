@@ -1,0 +1,22 @@
+---
+source: crates/ulak/src/agent.rs
+expression: json
+---
+{
+  "agent": "/Users/x/Library/LaunchAgents/dev.ulak.plist",
+  "auto": true,
+  "installed": true,
+  "log": "/Users/x/.local/state/ulak/service/service.log",
+  "log_exists": true,
+  "next": null,
+  "pid": 4242,
+  "problem": null,
+  "running": true,
+  "stacks": {
+    "idle": 1,
+    "live": 2
+  },
+  "state": "running",
+  "summary": "running (pid 4242, v0.4.0)",
+  "version": "0.4.0"
+}
