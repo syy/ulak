@@ -575,7 +575,11 @@ impl Fleet {
                 touched.extend(self.watched.keys().map(|id| (id.clone(), None)));
             }
             Ok(events) => {
-                for path in events.iter().flat_map(|e| e.paths.iter()) {
+                for path in events
+                    .iter()
+                    .filter(|e| !is_read_only_event(&e.kind))
+                    .flat_map(|e| e.paths.iter())
+                {
                     for (stack, watch) in &self.watched {
                         if watch.covers(path) {
                             touched
@@ -1816,6 +1820,20 @@ fn ssh_trouble(dest: &str, stderr: &str) -> Option<String> {
     None
 }
 
+/// inotify (notify's Linux backend) also reports `IN_OPEN` and
+/// `IN_CLOSE_NOWRITE` as `EventKind::Access`. Ulak's own reconcile
+/// reads the project, so counting reads as changes makes every
+/// reconcile schedule the next one (a busy loop). `Close(Write)`
+/// (`IN_CLOSE_WRITE`) is kept because it signals a finished write.
+fn is_read_only_event(kind: &notify_debouncer_full::notify::EventKind) -> bool {
+    use notify_debouncer_full::notify::EventKind;
+    use notify_debouncer_full::notify::event::{AccessKind, AccessMode};
+    matches!(
+        kind,
+        EventKind::Access(kind) if !matches!(kind, AccessKind::Close(AccessMode::Write))
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2286,5 +2304,37 @@ mod tests {
                 && both.contains("; also 2 file(s) the project no longer has"),
             "neither fact hides the other: {both}"
         );
+    }
+
+    #[test]
+    fn read_only_access_events_are_ignored_while_writes_and_mutations_pass() {
+        use notify_debouncer_full::notify::EventKind;
+        use notify_debouncer_full::notify::event::{
+            AccessKind, AccessMode, CreateKind, ModifyKind, RemoveKind,
+        };
+
+        // inotify emits these when Ulak itself reads or hashes the tree.
+        assert!(is_read_only_event(&EventKind::Access(AccessKind::Any)));
+        assert!(is_read_only_event(&EventKind::Access(AccessKind::Read)));
+        assert!(is_read_only_event(&EventKind::Access(AccessKind::Open(
+            AccessMode::Any
+        ))));
+        assert!(is_read_only_event(&EventKind::Access(AccessKind::Open(
+            AccessMode::Read
+        ))));
+        assert!(is_read_only_event(&EventKind::Access(AccessKind::Close(
+            AccessMode::Read
+        ))));
+        assert!(is_read_only_event(&EventKind::Access(AccessKind::Close(
+            AccessMode::Any
+        ))));
+
+        // Finished writes and real filesystem mutations must still trigger a sync.
+        assert!(!is_read_only_event(&EventKind::Access(AccessKind::Close(
+            AccessMode::Write
+        ))));
+        assert!(!is_read_only_event(&EventKind::Modify(ModifyKind::Any)));
+        assert!(!is_read_only_event(&EventKind::Create(CreateKind::File)));
+        assert!(!is_read_only_event(&EventKind::Remove(RemoveKind::File)));
     }
 }
