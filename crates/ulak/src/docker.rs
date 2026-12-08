@@ -438,8 +438,19 @@ impl Remote {
         tty: Tty,
         secret_flags: &[&str],
     ) -> (std::process::Command, String) {
+        self.spell_on(self.ssh.command(), args, workdir, tty, secret_flags)
+    }
+
+    /// `spell`, on a connection the caller has already started building.
+    fn spell_on(
+        &self,
+        mut cmd: std::process::Command,
+        args: &[String],
+        workdir: Option<&str>,
+        tty: Tty,
+        secret_flags: &[&str],
+    ) -> (std::process::Command, String) {
         let (remote, redacted) = remote_line(args, workdir, secret_flags);
-        let mut cmd = self.ssh.command();
         let want_tty = match tty {
             Tty::Force => true,
             Tty::Never => false,
@@ -450,6 +461,23 @@ impl Remote {
         }
         cmd.arg("--").arg(&self.ssh.dest).arg(&remote);
         (cmd, redacted)
+    }
+
+    /// `docker_forwarding`'s invocation, unspawned.
+    fn spell_forwarding(
+        &self,
+        args: &[String],
+        workdir: Option<&str>,
+        tty: Tty,
+        secret_flags: &[&str],
+        forwards: &[String],
+    ) -> (std::process::Command, String) {
+        let mut base = self.ssh.direct_command();
+        base.args(["-o", "ExitOnForwardFailure=yes"]);
+        for spec in forwards {
+            base.arg("-L").arg(spec);
+        }
+        self.spell_on(base, args, workdir, tty, secret_flags)
     }
 
     /// An ssh invocation running an arbitrary remote shell line.
@@ -511,6 +539,32 @@ impl Remote {
         stdin: std::process::Stdio,
     ) -> Result<std::process::ExitStatus> {
         let (mut cmd, redacted) = self.spell(args, workdir, tty, secret_flags);
+        cmd.stdin(stdin);
+        let status = cmd.status().context("cannot spawn ssh for docker")?;
+        crate::passthrough::record_ssh_audit(&cmd, &redacted, status.code());
+        Ok(status)
+    }
+
+    /// `docker_with_stdin` on a connection of its own that carries local
+    /// forwards (`-L` specs) for exactly as long as the command runs.
+    ///
+    /// `direct_command`, never the shared master: a forward handed to the
+    /// master outlives this process (`forward.rs` says how long). The
+    /// pty decision is `spell`'s, not `trace.rs`'s `-tt` — a forced pty
+    /// would fold a piped run's stderr into its stdout.
+    /// `ExitOnForwardFailure` makes a port lost after the caller checked
+    /// it fail before the remote command starts, rather than run with
+    /// `localhost` quietly answering from something else.
+    pub fn docker_forwarding(
+        &self,
+        args: &[String],
+        workdir: Option<&str>,
+        tty: Tty,
+        secret_flags: &[&str],
+        stdin: std::process::Stdio,
+        forwards: &[String],
+    ) -> Result<std::process::ExitStatus> {
+        let (mut cmd, redacted) = self.spell_forwarding(args, workdir, tty, secret_flags, forwards);
         cmd.stdin(stdin);
         let status = cmd.status().context("cannot spawn ssh for docker")?;
         crate::passthrough::record_ssh_audit(&cmd, &redacted, status.code());
@@ -1375,6 +1429,39 @@ fn decode_args(argv: Vec<OsString>) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_forwarding_run_owns_its_connection_and_names_every_tunnel_before_the_host() {
+        let ids = tempfile::tempdir().unwrap();
+        let ssh = Ssh::new_in("box", &Default::default(), false, ids.path()).unwrap();
+        let remote = super::Remote { ssh };
+        let args: Vec<String> = ["run", "-p", "8080:80", "nginx"].map(String::from).to_vec();
+        let forwards = [
+            "127.0.0.1:8080:127.0.0.1:8080".to_string(),
+            "127.0.0.1:15432:127.0.0.1:5432".to_string(),
+        ];
+        for (tty, pty) in [(Tty::Never, false), (Tty::Force, true)] {
+            let (cmd, _) = remote.spell_forwarding(&args, None, tty, &[], &forwards);
+            let argv: Vec<String> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let host = argv.iter().position(|a| a == "--").unwrap();
+            assert_eq!(argv[host + 1], "box");
+            let before = &argv[..host];
+            for pair in [
+                ["-o", "ControlMaster=no"],
+                ["-S", "none"],
+                ["-o", "ExitOnForwardFailure=yes"],
+                ["-L", "127.0.0.1:8080:127.0.0.1:8080"],
+                ["-L", "127.0.0.1:15432:127.0.0.1:5432"],
+            ] {
+                assert!(before.windows(2).any(|w| w == pair), "{pair:?} in {argv:?}");
+            }
+            assert_eq!(before.contains(&"-t".to_string()), pty, "{argv:?}");
+            assert!(!argv.contains(&"-tt".to_string()), "{argv:?}");
+        }
+    }
 
     fn resolved(args: &[&str]) -> Resolved {
         let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();

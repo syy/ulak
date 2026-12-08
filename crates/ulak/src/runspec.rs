@@ -34,8 +34,59 @@
 //!
 //! The one asymmetry: `--cidfile` is an OUTPUT. Docker writes it on the
 //! server, so it is cleared there before the run and fetched back after.
+//!
+//! ## Published ports
+//!
+//! `-p 8080:80` publishes on the SERVER, so `localhost:8080` here answers
+//! nothing — or, worse, answers from whatever else this machine runs. A
+//! foreground `run` therefore goes out on its own ssh connection
+//! (`Remote::docker_forwarding`, never the shared master) carrying one
+//! `-L 127.0.0.1:L:IP:P` per published TCP port: `P` is the server's
+//! published port, `IP` its host IP with `0.0.0.0`, `::` and none read as
+//! `127.0.0.1` (`forward.rs`'s rule), and `L` is `P` unless `[forward]
+//! remap` moves it. The tunnels live exactly as long as the container
+//! holds the terminal, and `[forward] auto = false` turns them off
+//! without a word.
+//!
+//! What is not tunnelled is said, on stderr, and the run goes ahead:
+//!
+//! ```text
+//!   -p 80   -p 127.0.0.1::80   -P   the server picks the port; ask docker port
+//!   -p 8000-8010:80                 docker picks one port of the range
+//!   -p 53:53/udp   /sctp            ssh -L is TCP only
+//!   a local port already in use     skipped by name, like forward.rs
+//!   a value this does not read      named; docker has the last word
+//! ```
+//!
+//! A busy local port is skipped rather than refused because the run is
+//! what was asked for: refusing would turn `-p 80:80` — unbindable for an
+//! unprivileged user on Linux — from a working command into a failing
+//! one. The skip is checked with a bind just before ssh starts, and
+//! `ExitOnForwardFailure=yes` makes a port lost in between fail out loud
+//! before the container starts, never run with `localhost` answering from
+//! something else. That ssh behaviour is OpenSSH's documented one and is
+//! what `forward.rs` and `trace.rs` rely on; it has not been measured end
+//! to end against a server from this path. OpenSSH 10.3p1's `ssh -G`
+//! accepts both `-L` shapes written here, `127.0.0.1:L:127.0.0.1:P` and
+//! the bracketed `127.0.0.1:L:[::1]:P`.
+//!
+//! The `-p` grammar (`read_publish`) follows Docker's documented
+//! `[ip:][hostPort:]containerPort[/proto]`; the edge spellings (`0:80`,
+//! `/TCP`, a host range against one container port, unbracketed IPv6)
+//! are not measured — the 29.8.2 client contacts the daemon before it
+//! parses `-p`, so a refused value cannot be told from a refused image
+//! without one. Every misread here costs a tunnel, never a wrong one:
+//! the value still reaches docker untouched, and an unread one is named.
+//!
+//! A detached `run -d -p` prints its id and returns, so nothing here can
+//! hold a tunnel open afterwards. It is left on the shared connection,
+//! stdout untouched for `id=$(ulak docker run -d …)`, and stderr says that
+//! the port stayed on the server. `create` starts nothing and says
+//! nothing.
 
+use std::collections::BTreeMap;
 use std::io::IsTerminal;
+use std::net::TcpListener;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
@@ -223,6 +274,8 @@ pub fn run(resolved: &Resolved) -> Result<ExitCode> {
     // Only `run` starts the container; `create` writes it down and stops,
     // so nothing has run and nothing can have been written back.
     let runs_container = resolved.entry.path.last() == Some(&"run");
+    let forward_auto = workspace.config.forward.auto;
+    let remap = workspace.config.forward.remap.clone();
 
     let spec = RunSpec::parse(&workspace.root, &workspace.cwd, &args, resolved.tail_start)?;
     for source in &spec.server_refs {
@@ -235,13 +288,15 @@ pub fn run(resolved: &Resolved) -> Result<ExitCode> {
     // Nothing local was named. This is `docker run --rm alpine ls`, and
     // it should cost exactly one ssh.
     if spec.is_empty() {
-        return status_code(remote.docker_with_stdin(
-            &args,
-            None,
-            tty_for(resolved),
-            resolved.entry.secret_flags,
-            stdin_for(&spec, runs_container),
-        )?);
+        let launch = Launch {
+            remote: &remote,
+            resolved,
+            spec: &spec,
+            runs_container,
+            forward_auto,
+            remap: &remap,
+        };
+        return status_code(launch.docker(&args, None)?);
     }
 
     let anchor =
@@ -310,13 +365,15 @@ pub fn run(resolved: &Resolved) -> Result<ExitCode> {
         lock = None;
     }
 
-    let status = remote.docker_with_stdin(
-        &args,
-        Some(&workdir),
-        tty_for(resolved),
-        resolved.entry.secret_flags,
-        stdin_for(&spec, runs_container),
-    )?;
+    let launch = Launch {
+        remote: &remote,
+        resolved,
+        spec: &spec,
+        runs_container,
+        forward_auto,
+        remap: &remap,
+    };
+    let status = launch.docker(&args, Some(&workdir))?;
 
     // What the container wrote into a bind mount comes home, and a pull
     // problem must never replace docker's own exit code.
@@ -418,6 +475,10 @@ struct RunSpec {
     /// Whether the client will stream this terminal's stdin into the
     /// container: `-i`, `--interactive`, or an attached `stdin`.
     interactive: bool,
+    /// Every `-p` / `--publish` value, in order, with the flag as typed.
+    publishes: Vec<(&'static str, String)>,
+    /// `-P` / `--publish-all`: ports the server chooses.
+    publish_all: bool,
 }
 
 /// What a source names, before anything has been decided about it.
@@ -467,6 +528,7 @@ impl RunSpec {
                 if LONG_WITHOUT_VALUE.contains(&long) {
                     spec.detach |= long == "detach";
                     spec.interactive |= long == "interactive";
+                    spec.publish_all |= long == "publish-all";
                     i += 1;
                     continue;
                 }
@@ -523,9 +585,11 @@ impl RunSpec {
                 };
                 // `-v` is the only short flag that names a local path,
                 // and `-a` the only other one whose value is read at all.
+                // `-p` is read for the ports it publishes, not for a path.
                 match c {
                     'v' => self.claim("volume", slot, root, cwd, args)?,
                     'a' => self.claim("attach", slot, root, cwd, args)?,
+                    'p' => self.claim("p", slot, root, cwd, args)?,
                     _ => {}
                 }
                 return Ok(consumed);
@@ -547,10 +611,12 @@ impl RunSpec {
             if let Some(value) = rest.strip_prefix('=') {
                 self.detach |= c == 'd' && flag_bool(value);
                 self.interactive |= c == 'i' && flag_bool(value);
+                self.publish_all |= c == 'P' && flag_bool(value);
                 return Ok(1);
             }
             self.detach |= c == 'd';
             self.interactive |= c == 'i';
+            self.publish_all |= c == 'P';
         }
         Ok(1)
     }
@@ -601,6 +667,16 @@ impl RunSpec {
             }
             "detach" => {
                 self.detach |= flag_bool(value);
+                Ok(())
+            }
+            // Read for the tunnels a foreground run opens; never a path.
+            "p" | "publish" => {
+                let typed = if flag == "p" { "-p" } else { "--publish" };
+                self.publishes.push((typed, value.to_string()));
+                Ok(())
+            }
+            "publish-all" => {
+                self.publish_all |= flag_bool(value);
                 Ok(())
             }
             _ => Ok(()),
@@ -1114,6 +1190,269 @@ fn wants_this_terminals_stdin(
     stdin_is_a_terminal: bool,
 ) -> bool {
     stdin_is_a_terminal || (runs_container && spec.interactive && !spec.detach)
+}
+
+/// Everything one `run` needs to start the remote docker, with or
+/// without the tunnels its `-p` flags ask for.
+struct Launch<'a> {
+    remote: &'a Remote,
+    resolved: &'a Resolved,
+    spec: &'a RunSpec,
+    runs_container: bool,
+    forward_auto: bool,
+    remap: &'a BTreeMap<u16, u16>,
+}
+
+impl Launch<'_> {
+    /// Planned here, just before ssh starts, so a port checked free is
+    /// as close as it can be to the moment ssh binds it.
+    fn docker(&self, args: &[String], workdir: Option<&str>) -> Result<std::process::ExitStatus> {
+        let tty = tty_for(self.resolved);
+        let stdin = stdin_for(self.spec, self.runs_container);
+        let secrets = self.resolved.entry.secret_flags;
+        let plan = plan_ports(
+            self.spec,
+            self.runs_container,
+            self.forward_auto,
+            self.remap,
+            local_port_free,
+        );
+        for note in &plan.notes {
+            ui::warn(note);
+        }
+        if plan.tunnels.is_empty() {
+            return self
+                .remote
+                .docker_with_stdin(args, workdir, tty, secrets, stdin);
+        }
+        ui::info(&forwarding_line(&plan.tunnels, &self.remote.ssh.dest));
+        let forwards: Vec<String> = plan.tunnels.iter().map(PortTunnel::spec).collect();
+        self.remote
+            .docker_forwarding(args, workdir, tty, secrets, stdin, &forwards)
+    }
+}
+
+/// One `-L`: this machine's loopback `local` → `connect_ip:remote` as
+/// the server sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PortTunnel {
+    local: u16,
+    connect_ip: String,
+    remote: u16,
+}
+
+impl PortTunnel {
+    fn spec(&self) -> String {
+        format!(
+            "{LOOPBACK}:{}:{}:{}",
+            self.local,
+            bracketed(&self.connect_ip),
+            self.remote
+        )
+    }
+
+    fn target(&self) -> String {
+        format!("{}:{}", bracketed(&self.connect_ip), self.remote)
+    }
+}
+
+const LOOPBACK: &str = "127.0.0.1";
+
+/// An IPv6 literal goes inside brackets in both ssh's `-L` and a URL.
+fn bracketed(ip: &str) -> String {
+    if ip.contains(':') {
+        format!("[{ip}]")
+    } else {
+        ip.to_string()
+    }
+}
+
+/// The tunnels a run gets, and what is said about the ports it does not.
+#[derive(Debug, Default)]
+struct PortPlan {
+    tunnels: Vec<PortTunnel>,
+    notes: Vec<String>,
+}
+
+/// One `-p` value, read the way docker reads it.
+#[derive(Debug, PartialEq, Eq)]
+enum Publish {
+    /// Host ports pinned to container ports one for one.
+    Pinned { host_ip: String, ports: Vec<u16> },
+    /// The server's daemon chooses the host port.
+    Chosen,
+    /// Not TCP.
+    Protocol(String),
+    /// Not a spelling this reads; docker has the last word on it.
+    Unread,
+}
+
+/// The `-L` tunnels for one invocation. Pure: `free` is the port probe.
+///
+/// Only a foreground `run` can hold a tunnel. `create` starts nothing, and
+/// `[forward] auto = false` means no tunnels and no notes about them.
+fn plan_ports(
+    spec: &RunSpec,
+    runs_container: bool,
+    auto: bool,
+    remap: &BTreeMap<u16, u16>,
+    free: impl Fn(u16) -> bool,
+) -> PortPlan {
+    let mut plan = PortPlan::default();
+    let asked = !spec.publishes.is_empty() || spec.publish_all;
+    if !runs_container || !asked || !auto {
+        return plan;
+    }
+    if spec.detach {
+        plan.notes.push(
+            "a detached run returns at once, so its published ports stay on the server — \
+             run it in the foreground to have them tunnelled while it lives, use \
+             `ulak docker compose` for tunnels the background service keeps, or `ssh -L`"
+                .into(),
+        );
+        return plan;
+    }
+    if spec.publish_all {
+        plan.notes.push(
+            "-P publishes on ports the server picks, so they are not tunnelled — \
+             find them with `ulak docker port <container>`"
+                .into(),
+        );
+    }
+    for (typed, value) in &spec.publishes {
+        let ports = match read_publish(value) {
+            Publish::Pinned { host_ip, ports } => (host_ip, ports),
+            Publish::Chosen => {
+                plan.notes.push(format!(
+                    "{typed} {value} lets the server pick the port, so it is not tunnelled — \
+                     pin one (-p 8080:80), or find it with `ulak docker port <container>`"
+                ));
+                continue;
+            }
+            Publish::Protocol(proto) => {
+                plan.notes.push(format!(
+                    "{typed} {value} is {proto}; only TCP is tunnelled (ssh -L carries TCP alone)"
+                ));
+                continue;
+            }
+            Publish::Unread => {
+                plan.notes.push(format!(
+                    "{typed} {value} is not a port mapping Ulak reads, so it is not tunnelled"
+                ));
+                continue;
+            }
+        };
+        let (host_ip, ports) = ports;
+        let connect_ip = if host_ip.is_empty() || host_ip == "0.0.0.0" || host_ip == "::" {
+            LOOPBACK.to_string()
+        } else {
+            host_ip
+        };
+        for remote in ports {
+            let tunnel = PortTunnel {
+                local: remap.get(&remote).copied().unwrap_or(remote),
+                connect_ip: connect_ip.clone(),
+                remote,
+            };
+            if let Some(held) = plan.tunnels.iter().find(|t| t.local == tunnel.local) {
+                if *held != tunnel {
+                    plan.notes.push(format!(
+                        "localhost:{} already carries {}, so {} is not tunnelled — \
+                         give it another local port with [forward] remap = {{ \"{}\" = <port> }}",
+                        held.local,
+                        held.target(),
+                        tunnel.target(),
+                        tunnel.remote
+                    ));
+                }
+                continue;
+            }
+            if !free(tunnel.local) {
+                plan.notes.push(format!(
+                    "localhost:{} cannot be bound here (in use, or a privileged port), so the \
+                     server's {} is not tunnelled — free it, or move it with [forward] remap = \
+                     {{ \"{}\" = <port> }}",
+                    tunnel.local,
+                    tunnel.target(),
+                    tunnel.remote
+                ));
+                continue;
+            }
+            plan.tunnels.push(tunnel);
+        }
+    }
+    plan
+}
+
+/// `[ip:][hostPort:]containerPort[/proto]`, docker's `-p` grammar, with
+/// either port a `lo-hi` range and an IPv6 host IP in brackets.
+fn read_publish(value: &str) -> Publish {
+    let (addr, proto) = match value.rsplit_once('/') {
+        Some((addr, proto)) => (addr, proto),
+        None => (value, "tcp"),
+    };
+    if !proto.eq_ignore_ascii_case("tcp") {
+        return Publish::Protocol(proto.to_string());
+    }
+    let (host_ip, rest) = match addr.strip_prefix('[') {
+        Some(bracketed) => match bracketed.split_once("]:") {
+            Some((ip, rest)) => (ip, rest),
+            None => return Publish::Unread,
+        },
+        None => match addr.matches(':').count() {
+            0 | 1 => ("", addr),
+            2 => addr.split_once(':').unwrap_or(("", addr)),
+            _ => return Publish::Unread,
+        },
+    };
+    let (host, container) = rest.split_once(':').unwrap_or(("", rest));
+    let Some(container) = port_range(container) else {
+        return Publish::Unread;
+    };
+    // Host port 0 is docker's other spelling of "any".
+    if host.is_empty() || host == "0" {
+        return Publish::Chosen;
+    }
+    let Some(host) = port_range(host) else {
+        return Publish::Unread;
+    };
+    // A host range against one container port is a pool docker picks a
+    // single port from; only equal lengths pin one host port per port.
+    if host.len() != container.len() {
+        return Publish::Chosen;
+    }
+    Publish::Pinned {
+        host_ip: host_ip.to_string(),
+        ports: host,
+    }
+}
+
+/// `80` or `8080-8082`. Bounded like `forward.rs`'s ranges: one `-L` per
+/// port, so a range is a connection's worth of listeners, not a sweep.
+fn port_range(text: &str) -> Option<Vec<u16>> {
+    let (lo, hi) = text.split_once('-').unwrap_or((text, text));
+    let (lo, hi) = (lo.parse::<u16>().ok()?, hi.parse::<u16>().ok()?);
+    if lo == 0 || lo > hi || hi - lo > 512 {
+        return None;
+    }
+    Some((lo..=hi).collect())
+}
+
+/// What the user is told is open while the container runs.
+fn forwarding_line(tunnels: &[PortTunnel], dest: &str) -> String {
+    let pairs: Vec<String> = tunnels
+        .iter()
+        .map(|t| format!("localhost:{} → {}", t.local, t.target()))
+        .collect();
+    format!(
+        "forwarding {} on {dest} until the container exits",
+        pairs.join(", ")
+    )
+}
+
+/// Whether ssh will be able to listen on this local port right now.
+fn local_port_free(port: u16) -> bool {
+    TcpListener::bind((LOOPBACK, port)).is_ok()
 }
 
 /// Which filesystem a source belongs to.
@@ -2377,5 +2716,278 @@ mod tests {
         // `starts_with(root)` says yes to a path outside root.
         let escaped = absolutize(&root, "sub/../../gone");
         assert!(!escaped.starts_with(&root), "{}", escaped.display());
+    }
+
+    fn ports(parts: &[&str]) -> PortPlan {
+        ports_with(parts, true, &BTreeMap::new(), |_| true)
+    }
+
+    fn ports_with(
+        parts: &[&str],
+        auto: bool,
+        remap: &BTreeMap<u16, u16>,
+        free: impl Fn(u16) -> bool,
+    ) -> PortPlan {
+        let (_temp, root) = workspace();
+        plan_ports(&parse(&root, &root, parts), true, auto, remap, free)
+    }
+
+    fn tunnel(local: u16, ip: &str, remote: u16) -> PortTunnel {
+        PortTunnel {
+            local,
+            connect_ip: ip.into(),
+            remote,
+        }
+    }
+
+    #[test]
+    fn a_pinned_publish_is_tunnelled_from_the_same_local_port_in_every_spelling() {
+        for parts in [
+            vec!["run", "-p", "8080:80", "nginx"],
+            vec!["run", "-p8080:80", "nginx"],
+            vec!["run", "-p=8080:80", "nginx"],
+            vec!["run", "-itp", "8080:80", "nginx"],
+            vec!["run", "--publish", "8080:80", "nginx"],
+            vec!["run", "--publish=8080:80", "nginx"],
+            vec!["run", "-p", "8080:80/tcp", "nginx"],
+            vec!["run", "-p", "8080:80/TCP", "nginx"],
+            vec!["run", "-p", "0.0.0.0:8080:80", "nginx"],
+            vec!["run", "-p", "127.0.0.1:8080:80", "nginx"],
+            vec!["run", "-p", "[::]:8080:80", "nginx"],
+        ] {
+            let plan = ports(&parts);
+            assert_eq!(
+                plan.tunnels,
+                vec![tunnel(8080, "127.0.0.1", 8080)],
+                "{parts:?}"
+            );
+            assert!(plan.notes.is_empty(), "{parts:?}: {:?}", plan.notes);
+            assert_eq!(plan.tunnels[0].spec(), "127.0.0.1:8080:127.0.0.1:8080");
+        }
+    }
+
+    #[test]
+    fn a_specific_host_ip_is_where_the_server_end_connects() {
+        let plan = ports(&["run", "-p", "10.0.0.5:8080:80", "nginx"]);
+        assert_eq!(plan.tunnels, vec![tunnel(8080, "10.0.0.5", 8080)]);
+        let plan = ports(&["run", "-p", "[::1]:8080:80", "nginx"]);
+        assert_eq!(plan.tunnels[0].spec(), "127.0.0.1:8080:[::1]:8080");
+    }
+
+    #[test]
+    fn a_publish_after_the_image_belongs_to_the_container() {
+        let plan = ports(&["run", "nginx", "-p", "8080:80"]);
+        assert!(plan.tunnels.is_empty() && plan.notes.is_empty());
+    }
+
+    #[test]
+    fn only_tcp_is_tunnelled_and_the_rest_is_named() {
+        for proto in ["udp", "sctp"] {
+            let value = format!("5353:53/{proto}");
+            let plan = ports(&["run", "-p", &value, "-p", "8080:80", "img"]);
+            assert_eq!(plan.tunnels, vec![tunnel(8080, "127.0.0.1", 8080)]);
+            assert_eq!(plan.notes.len(), 1);
+            assert!(
+                plan.notes[0].contains(&format!("-p {value} is {proto}")),
+                "{:?}",
+                plan.notes
+            );
+        }
+    }
+
+    #[test]
+    fn a_port_the_server_picks_is_named_rather_than_guessed() {
+        for value in ["80", "127.0.0.1::80", "0:80", "8000-8010:80", "80-82"] {
+            let plan = ports(&["run", "--publish", value, "img"]);
+            assert!(plan.tunnels.is_empty(), "{value}");
+            assert_eq!(plan.notes.len(), 1, "{value}");
+            assert!(
+                plan.notes[0].starts_with(&format!("--publish {value} lets the server pick")),
+                "{:?}",
+                plan.notes
+            );
+        }
+        for parts in [
+            vec!["run", "-P", "img"],
+            vec!["run", "-itP", "img"],
+            vec!["run", "--publish-all", "img"],
+            vec!["run", "--publish-all=true", "img"],
+            vec!["run", "-P=1", "img"],
+        ] {
+            let plan = ports(&parts);
+            assert!(plan.tunnels.is_empty(), "{parts:?}");
+            assert!(plan.notes[0].starts_with("-P publishes"), "{parts:?}");
+        }
+        assert!(
+            ports(&["run", "--publish-all=false", "img"])
+                .notes
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn an_equal_length_range_is_tunnelled_port_for_port() {
+        let plan = ports(&["run", "-p", "8080-8082:80-82", "img"]);
+        assert_eq!(
+            plan.tunnels,
+            vec![
+                tunnel(8080, "127.0.0.1", 8080),
+                tunnel(8081, "127.0.0.1", 8081),
+                tunnel(8082, "127.0.0.1", 8082),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_value_docker_will_judge_is_named_and_never_refused_here() {
+        for value in [
+            "web",
+            "8080:http",
+            "1:2:3:4",
+            "[::1:8080:80",
+            "8082-8080:80-82",
+            "99999:80",
+        ] {
+            let plan = ports(&["run", "-p", value, "img"]);
+            assert!(plan.tunnels.is_empty(), "{value}");
+            assert!(
+                plan.notes[0].contains("not a port mapping Ulak reads"),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_detached_run_says_its_ports_stay_on_the_server_and_opens_nothing() {
+        for detached in [
+            vec!["run", "-d", "-p", "8080:80", "img"],
+            vec!["run", "-itd", "-p", "8080:80", "img"],
+            vec!["run", "-dit", "-p", "8080:80", "img"],
+            vec!["run", "-dp", "8080:80", "img"],
+            vec!["run", "--detach", "--publish=8080:80", "img"],
+            vec!["run", "-P", "--detach=true", "img"],
+        ] {
+            let plan = ports(&detached);
+            assert!(plan.tunnels.is_empty(), "{detached:?}");
+            assert_eq!(plan.notes.len(), 1, "{detached:?}");
+            assert!(plan.notes[0].contains("stay on the server"), "{detached:?}");
+        }
+        // Detaching is what the note is about, not publishing alone.
+        assert!(ports(&["run", "-d", "img"]).notes.is_empty());
+        assert_eq!(
+            ports(&["run", "-d=false", "-p", "8080:80", "img"])
+                .tunnels
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn forwarding_turned_off_opens_nothing_and_says_nothing() {
+        for parts in [
+            vec!["run", "-p", "8080:80", "img"],
+            vec!["run", "-d", "-p", "8080:80", "img"],
+            vec!["run", "-P", "-p", "53:53/udp", "img"],
+        ] {
+            let plan = ports_with(&parts, false, &BTreeMap::new(), |_| true);
+            assert!(
+                plan.tunnels.is_empty() && plan.notes.is_empty(),
+                "{parts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn create_starts_nothing_and_so_tunnels_nothing() {
+        let (_temp, root) = workspace();
+        let spec = parse(&root, &root, &["create", "-p", "8080:80", "img"]);
+        let plan = plan_ports(&spec, false, true, &BTreeMap::new(), |_| true);
+        assert!(plan.tunnels.is_empty() && plan.notes.is_empty());
+    }
+
+    #[test]
+    fn a_remap_moves_only_the_local_end() {
+        let remap = BTreeMap::from([(5432, 15432)]);
+        let plan = ports_with(
+            &["run", "-p", "5432:5432", "-p", "8080:80", "img"],
+            true,
+            &remap,
+            |_| true,
+        );
+        assert_eq!(
+            plan.tunnels,
+            vec![
+                tunnel(15432, "127.0.0.1", 5432),
+                tunnel(8080, "127.0.0.1", 8080)
+            ]
+        );
+        assert_eq!(plan.tunnels[0].spec(), "127.0.0.1:15432:127.0.0.1:5432");
+        assert_eq!(
+            forwarding_line(&plan.tunnels, "box"),
+            "forwarding localhost:15432 → 127.0.0.1:5432, localhost:8080 → 127.0.0.1:8080 on box until the container exits"
+        );
+    }
+
+    #[test]
+    fn a_busy_local_port_is_skipped_by_name_and_the_rest_still_open() {
+        let plan = ports_with(
+            &["run", "-p", "5432:5432", "-p", "8080:80", "img"],
+            true,
+            &BTreeMap::new(),
+            |port| port != 5432,
+        );
+        assert_eq!(plan.tunnels, vec![tunnel(8080, "127.0.0.1", 8080)]);
+        assert_eq!(plan.notes.len(), 1);
+        assert!(
+            plan.notes[0].starts_with("localhost:5432 cannot be bound"),
+            "{:?}",
+            plan.notes
+        );
+        assert!(
+            plan.notes[0].contains(r#"remap = { "5432" = <port> }"#),
+            "{:?}",
+            plan.notes
+        );
+    }
+
+    #[test]
+    fn the_real_probe_sees_a_port_this_process_holds() {
+        let holder = TcpListener::bind((LOOPBACK, 0)).unwrap();
+        let port = holder.local_addr().unwrap().port();
+        assert!(!local_port_free(port));
+        drop(holder);
+    }
+
+    #[test]
+    fn one_local_port_is_one_tunnel_and_a_second_claim_is_named() {
+        let plan = ports(&["run", "-p", "8080:80", "-p", "8080:80", "img"]);
+        assert_eq!(plan.tunnels.len(), 1);
+        assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+
+        let remap = BTreeMap::from([(9090, 8080)]);
+        let plan = ports_with(
+            &["run", "-p", "8080:80", "-p", "9090:90", "img"],
+            true,
+            &remap,
+            |_| true,
+        );
+        assert_eq!(plan.tunnels, vec![tunnel(8080, "127.0.0.1", 8080)]);
+        assert!(
+            plan.notes[0]
+                .starts_with("localhost:8080 already carries 127.0.0.1:8080, so 127.0.0.1:9090"),
+            "{:?}",
+            plan.notes
+        );
+    }
+
+    #[test]
+    fn publishing_names_no_local_path_and_so_syncs_nothing() {
+        let (_temp, root) = workspace();
+        let mut args = argv(&["run", "-p", "./app:80", "-v", "./app:/app", "img"]);
+        let spec = RunSpec::parse(&root, &root, &args, 1).unwrap();
+        assert_eq!(spec.inputs.len(), 1);
+        spec.rewrite(&root, &mut args);
+        assert_eq!(args[2], "./app:80");
+        assert!(parse(&root, &root, &["run", "-p", "8080:80", "img"]).is_empty());
     }
 }

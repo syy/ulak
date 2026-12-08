@@ -337,6 +337,19 @@ shows `localhost:15432 → db:5432`. A remap never takes a local port from a
 service that publishes that number itself: that service keeps it, and the
 conflict is reported.
 
+A foreground `ulak docker run -p 8080:80 nginx` opens the same kind of tunnel
+for as long as the container holds the terminal: Ulak prints
+`forwarding localhost:8080 → 127.0.0.1:8080 …` on stderr and closes it when
+the container exits. `-p`/`--publish` forms with a fixed host port are
+tunnelled, including `127.0.0.1:8080:80`, `8080:80/tcp` and equal-length
+ranges such as `8080-8082:80-82`; `[forward] remap` moves the local end and
+`[forward] auto = false` turns these tunnels off. Ulak names, and does not
+tunnel, UDP/SCTP ports, ports the server picks (`-p 80`, `-p 127.0.0.1::80`,
+`-P`) and a local port it cannot bind; the container still runs. A detached
+`ulak docker run -d -p …` keeps stdout to the container id and leaves its
+ports on the server: use `ulak docker compose` for tunnels the background
+service maintains, or `ssh -L`.
+
 **`"8080:80"` publishes on all server interfaces.** A localhost tunnel does not
 make that server port private, and Docker's port rules can bypass UFW.
 `ulak doctor` warns about public bindings.
