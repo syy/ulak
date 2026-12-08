@@ -725,8 +725,11 @@ impl Desired {
         &self,
         rebuilt: Rebuilt,
     ) -> anyhow::Result<crate::config::Project> {
-        let mut project =
-            crate::config::Project::locate_from_pinned(rebuilt.inv, rebuilt.workspace_key)?;
+        let mut project = crate::config::Project::locate_from_pinned(
+            rebuilt.inv,
+            rebuilt.workspace_key,
+            &self.destination,
+        )?;
         project.pin_existing_stack(&self.destination, &self.identity);
         Ok(project)
     }

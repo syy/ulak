@@ -219,7 +219,8 @@ fn write_global_layer(path: &Path) -> Result<bool> {
 # visible home. Nothing here is active until you uncomment a line.
 #
 # Layers, later wins: this file, then <project>/ulak.toml, then
-# <project>/ulak.local.toml, then ULAK_* variables.
+# <project>/ulak.local.toml, then the selected [profiles.<name>], then
+# ULAK_* variables.
 # What is in effect, and which layer won it:  ulak config
 #
 # Never write this file again:  ULAK_GLOBAL_CONFIG_AUTO=false
@@ -259,6 +260,12 @@ fn write_global_layer(path: &Path) -> Result<bool> {
 # that publishes it — this machine's own Postgres keeps 5432. A
 # project's ulak.toml or ulak.local.toml remap replaces this map.
 #remap = { \"5432\" = 15432 }
+
+# Named servers, chosen per command: ulak --server-profile gpu <command>,
+# or ULAK_PROFILE=gpu. Only host, sync.no_history, sync.max_delete and
+# forward.auto belong in a profile.
+#[profiles.gpu]
+#host = \"me@gpu-box\"
 ";
     // 0600 for `invocation::write_private`'s reason: ulak wrote it into
     // someone's home, and a host line names an account.

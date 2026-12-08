@@ -139,6 +139,48 @@ fn host_flag(cli: &Cli) -> Result<Option<String>> {
     Ok(Some(host.to_string()))
 }
 
+/// Record `--server-profile`, or refuse it where it would select nothing:
+/// the commands `--host` is refused on, and `init`, which writes a host
+/// rather than choosing one. Whether the name is defined is the merged
+/// layers' question, answered by the first command that reads them.
+fn profile_flag(cli: &Cli) -> Result<()> {
+    let Some(name) = cli.server_profile.as_deref() else {
+        return Ok(());
+    };
+    let flag = config::PROFILE_FLAG_NAME;
+    let elsewhere = match &cli.command {
+        Command::Service { .. } => Some("service"),
+        Command::Shim { .. } => Some("shim"),
+        Command::Completions { .. } => Some("completions"),
+        Command::Init { .. } => Some("init"),
+        // Its two servers are --from and --to; a profile would select nothing.
+        Command::Volume { .. } => Some("volume"),
+        _ => None,
+    };
+    if let Some(command) = elsewhere {
+        let mut err = ui::fail!("{flag} does not apply to `ulak {command}`");
+        err = match command {
+            "volume" => err.now(
+                "name both servers on the command: ulak volume copy <volume> --from <ssh-host> --to <ssh-host>",
+            ),
+            "shim" => err.now(format!(
+                "aim a script's docker with the environment instead: env {}={} ulak shim run -- <command>",
+                config::PROFILE_ENV,
+                ssh::sh_quote(name)
+            )),
+            "init" => err.now(
+                "init writes a host; a profile is chosen per command: ulak init <ssh-host>",
+            ),
+            _ => err,
+        };
+        return Err(err
+            .now(format!("run it without {flag}: ulak {command} …"))
+            .into_err());
+    }
+    config::set_profile_flag(name);
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<ExitCode> {
     // Compose globals typed before the command feed EVERY command,
     // including ulak's own — otherwise a repo whose files are named
@@ -147,7 +189,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
     // Before anything reads a config layer — `ensure_global` and the agent
     // below included — so every layer read in this process sees it, and a
     // refused value costs no round trip.
-    let typed_host = match host_flag(&cli) {
+    let typed_host = match host_flag(&cli).and_then(|host| profile_flag(&cli).map(|()| host)) {
         Ok(host) => host,
         // doctor --json owes its document even for this refusal.
         Err(e) if matches!(cli.command, Command::Doctor { json: true, .. }) => {
@@ -349,5 +391,38 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
             Err(err.into_err())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_profile_is_refused_on_volume_copy_with_the_two_servers_named() {
+        let cli = Cli::try_parse_from([
+            "ulak",
+            "--server-profile",
+            "gpu",
+            "volume",
+            "copy",
+            "shop_db",
+            "--from",
+            "old",
+            "--to",
+            "new",
+        ])
+        .unwrap();
+        let err = profile_flag(&cli).unwrap_err();
+        let text = ui::flatten(&err);
+        assert!(
+            text.contains("--server-profile does not apply to `ulak volume`"),
+            "{text}"
+        );
+        assert!(
+            text.contains("ulak volume copy <volume> --from <ssh-host> --to <ssh-host>"),
+            "{text}"
+        );
+        assert!(text.contains("run it without --server-profile"), "{text}");
     }
 }

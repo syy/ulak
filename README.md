@@ -213,6 +213,13 @@ over `ULAK_HOST` and every config file: `ulak --host staging docker ps`.
 on another server keeps its server, and the command is refused rather than
 sent to either one.
 
+`--server-profile <name>` (or `ULAK_PROFILE`) selects a named
+`[profiles.<name>]` server from any config file:
+`ulak --server-profile gpu docker compose up -d`. `--host` and each `ULAK_*`
+variable still win over the profile's matching settings. It is not Compose's
+`--profile`, which keeps its meaning. See
+[server profiles](https://github.com/syy/ulak/blob/main/docs/env.md#server-profiles).
+
 For scripts and agents, `ulak status --json`, `ulak doctor --json` and
 `ulak service status --json` print one JSON object on stdout with sorted keys
 and no color. `doctor --json` keeps doctor's exit code. See
@@ -236,11 +243,13 @@ Settings apply in this order; later layers override earlier ones:
 1. Global: `~/.config/ulak/config.toml`
 2. Project: `ulak.toml`
 3. Checkout: `ulak.local.toml`
-4. Environment variables (`ULAK_HOST` for `host`)
-5. CLI flags (`--host` for `host`)
+4. The selected [server profile](https://github.com/syy/ulak/blob/main/docs/env.md#server-profiles), if any
+5. Environment variables (`ULAK_HOST` for `host`)
+6. CLI flags (`--host` for `host`)
 
-So `host` comes from `--host`, else `ULAK_HOST`, else `ulak.local.toml`,
-else `ulak.toml`, else the global config; `ulak config` names the winner.
+So `host` comes from `--host`, else `ULAK_HOST`, else the selected profile,
+else `ulak.local.toml`, else `ulak.toml`, else the global config;
+`ulak config` names the winner.
 
 Project and checkout files sit next to the Compose file. Lists and the
 `[forward] remap` table replace earlier ones rather than merging. Run
@@ -437,7 +446,11 @@ deletion tracking and common-content history. Without history, the default
 `sync.no_history = "send"` can replace a differing server copy.
 
 Follow the [agent setup](https://github.com/syy/ulak/blob/main/docs/env.md#using-ulak-from-an-agent)
-for identities, credentials and host-key verification.
+for identities, credentials and host-key verification. For Claude Code, Codex
+and other sandboxed runners, see
+[AI coding agents](https://github.com/syy/ulak/blob/main/docs/env.md#ai-coding-agents-claude-code-codex-sandboxed-runners):
+it covers headless SSH, JSON reports, conflicts without a terminal, and
+`ulak shim run` for scripts that call `docker`.
 
 ## Demo
 

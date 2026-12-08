@@ -42,6 +42,15 @@ pub struct Cli {
     #[arg(long, value_name = "HOST")]
     pub host: Option<String>,
 
+    /// Named server profile for this command, over ULAK_PROFILE
+    ///
+    /// Selects a `[profiles.NAME]` table from ulak.toml, ulak.local.toml
+    /// or the global config: its host and server settings apply over the
+    /// files, under every ULAK_* variable and `--host`. Not Compose's
+    /// `--profile`, which stays a Compose global.
+    #[arg(long = "server-profile", value_name = "NAME")]
+    pub server_profile: Option<String>,
+
     #[command(subcommand)]
     pub command: Command,
 }
@@ -843,6 +852,49 @@ mod tests {
         assert!(Cli::try_parse_from(["ulak", "status", "--host", "box"]).is_err());
         assert!(Cli::try_parse_from(["ulak", "--host"]).is_err());
         Cli::command().debug_assert();
+    }
+
+    /// `--server-profile` is Ulak's, before the command, and never a
+    /// Compose global; Compose's own root `--profile` keeps its meaning and
+    /// still travels as a global, beside it or alone.
+    #[test]
+    fn a_server_profile_is_a_root_flag_and_compose_keeps_its_profile() {
+        let cli = parse(&["--server-profile", "gpu", "status"]);
+        assert_eq!(cli.server_profile.as_deref(), Some("gpu"));
+        assert!(
+            cli.globals().is_empty(),
+            "a server profile is not a Compose global"
+        );
+
+        let cli = parse(&[
+            "--profile",
+            "dev",
+            "--server-profile=gpu",
+            "--host",
+            "box",
+            "docker",
+            "compose",
+            "ps",
+        ]);
+        assert_eq!(cli.server_profile.as_deref(), Some("gpu"));
+        assert_eq!(cli.host(), Ok(Some("box")));
+        assert_eq!(cli.globals(), vec!["--profile", "dev"]);
+
+        let cli = parse(&["--profile", "dev", "sync"]);
+        assert_eq!(
+            cli.server_profile, None,
+            "Compose's --profile selects no server"
+        );
+        assert_eq!(cli.globals(), vec!["--profile", "dev"]);
+
+        // After a command it is that command's business, not ours, and
+        // after `ulak docker` Docker's argv is never read for it.
+        assert!(Cli::try_parse_from(["ulak", "status", "--server-profile", "gpu"]).is_err());
+        assert!(Cli::try_parse_from(["ulak", "--server-profile"]).is_err());
+        assert_eq!(
+            docker_argv(&["docker", "run", "--server-profile", "x", "img"]),
+            vec!["run", "--server-profile", "x", "img"]
+        );
     }
 
     /// Docker has a `--host` of its own; after `ulak docker` it arrives at

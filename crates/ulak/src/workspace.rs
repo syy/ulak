@@ -245,13 +245,11 @@ fn adopt_or_refuse(
     use std::io::IsTerminal;
     let sync = crate::management::root_command(project, &["sync"]);
     if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
-        return Err(fail!(
-            "the workspace for this project already exists on {dest}, created by an Ulak installation that left no record on this machine"
-        )
-        .now(format!(
-            "run this in a terminal, where it can ask you once: {sync}"
-        ))
-        .into_err());
+        return Err(unowned_without_a_terminal(
+            dest,
+            &sync,
+            &project.remote_manifest_path(),
+        ));
     }
     ui::warn(&format!(
         "this project already has a workspace on {dest}, and this machine has no record of creating it"
@@ -273,6 +271,27 @@ fn adopt_or_refuse(
         }
         Ok(mine.to_string())
     }
+}
+
+/// `adopt_or_refuse` with nobody to ask. A CI job or an agent has no
+/// terminal to rerun in, so the refusal also names the answer it can give
+/// in advance: the identity the workspace was declared with, which a
+/// person reads off the server and decides to claim. It is never printed
+/// here — copying it from a refusal would be adopting without deciding.
+fn unowned_without_a_terminal(dest: &str, sync: &str, manifest: &str) -> anyhow::Error {
+    let var = "ULAK_WORKSPACE_UUID";
+    fail!(
+        "the workspace for this project already exists on {dest}, created by an Ulak installation that left no record on this machine"
+    )
+    .now(format!(
+        "run this in a terminal, where it can ask you once: {sync}"
+    ))
+    .now(format!(
+        "or, without a terminal, if that workspace is yours: read its uuid with ssh {} {} and run with {var}=<that uuid>",
+        sh_quote(dest),
+        sh_quote(&format!("cat ~/{manifest}"))
+    ))
+    .into_err()
 }
 
 /// The footprint reached outside its old base, so the anchor moved and
@@ -390,6 +409,25 @@ fn relayout_script(remote_dir: &str, manifest_path: &str, candidate_json: &str) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With no terminal the refusal still has a way forward that needs
+    /// none — declaring the workspace's identity — and never prints the
+    /// identity itself.
+    #[test]
+    fn an_unowned_workspace_without_a_terminal_names_the_declared_identity_way_out() {
+        let said = ui::flatten(&unowned_without_a_terminal(
+            "me@box",
+            "ulak sync",
+            ".ulak/workspaces/ns/abc/manifest.json",
+        ));
+        assert!(said.contains("run this in a terminal, where it can ask you once: ulak sync"));
+        assert!(
+            said.contains(
+                "read its uuid with ssh me@box 'cat ~/.ulak/workspaces/ns/abc/manifest.json' and run with ULAK_WORKSPACE_UUID=<that uuid>"
+            ),
+            "{said}"
+        );
+    }
 
     #[test]
     fn a_server_anchor_that_contains_ours_is_a_stale_read_not_a_relayout() {

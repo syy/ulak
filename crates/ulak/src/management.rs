@@ -71,6 +71,16 @@
 //! refuses the pair when they differ (`typed_host_disagrees`). When it
 //! stands, `aim_for` and the spawn twin put `--host <HOST>` right after
 //! `ulak`, never beside the `ULAK_HOST` aim, which the flag would outrank.
+//!
+//! A typed `--server-profile <NAME>` is a per-command choice too. Its host
+//! is refused against a declaration exactly like `--host` (unless `--host`
+//! itself was typed and is the one judged), and the flag travels with every
+//! rendered line — named ones included, since the name carries only the
+//! server and the profile also carries that server's sync and forward
+//! settings. Unlike `--host` it may sit beside the `ULAK_HOST` aim: the
+//! variable outranks the profile's host, so the aim still wins.
+//! `ULAK_PROFILE` is a standing answer like `ULAK_HOST`; a paste into the
+//! same shell reads it again, so it is never spelled out.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -234,7 +244,10 @@ fn root_command_in(spelling: Spelling, project: &Project, tail: &[&str]) -> Stri
         return render_project(&["ulak"], project, &tail);
     }
     match (declared_selector(project), tail.split_first()) {
-        (Some(selector), Some((command, args))) => named_command(command, args, &selector),
+        (Some(selector), Some((command, args))) => with_profile(
+            named_command(command, args, &selector),
+            config::profile_flag(),
+        ),
         _ if project.stack_pin.is_some() => render_project(&["ulak"], project, &tail),
         _ => render_here(
             &["ulak"],
@@ -419,43 +432,88 @@ pub(crate) fn aimed_at(destination: &str, command: &str) -> String {
 /// server it names is part of what this command addressed, and no file the
 /// paste would read records it.
 fn aim_for(project: &Project, line: String) -> String {
-    aim_in(project, line, config::host_flag())
+    aim_in(project, line, typed_flags())
 }
 
-/// `aim_for` with the typed `--host` as an argument, so tests never set the
-/// process-wide one. Never both: `--host` outranks `ULAK_HOST`, so a flag
-/// beside the aim would undo it.
-fn aim_in(project: &Project, line: String, typed_host: Option<&str>) -> String {
-    match (project.destination(), typed_host) {
-        (Ok(destination), _) if destination.drift.is_some() => aimed_at(&destination.dest, &line),
+/// The root flags typed for this process that a rendered line repeats.
+fn typed_flags() -> config::Typed<'static> {
+    config::Typed {
+        host: config::host_flag(),
+        profile: config::profile_flag(),
+    }
+}
+
+/// `ulak --server-profile <NAME> …` for a typed profile; the line as it was
+/// otherwise. Right after `ulak`, the same slot `--host` takes.
+fn with_profile(line: String, typed_profile: Option<&str>) -> String {
+    match (typed_profile, line.strip_prefix("ulak ")) {
+        (Some(name), Some(rest)) => format!(
+            "ulak {} {} {rest}",
+            config::PROFILE_FLAG_NAME,
+            sh_quote(name)
+        ),
+        _ => line,
+    }
+}
+
+/// `aim_for` with the typed flags as an argument, so tests never set the
+/// process-wide ones. Never `--host` beside the aim: it outranks
+/// `ULAK_HOST`, so the flag would undo it. A profile may: the variable
+/// outranks the profile's host, and the profile keeps its other settings.
+fn aim_in(project: &Project, line: String, typed: config::Typed<'_>) -> String {
+    let line = match (project.destination(), typed.host) {
+        (Ok(destination), _) if destination.drift.is_some() => {
+            return aimed_at(&destination.dest, &with_profile(line, typed.profile));
+        }
         (_, Some(host)) => match line.strip_prefix("ulak ") {
             Some(rest) => format!("ulak --host {} {rest}", sh_quote(host)),
             None => line,
         },
         _ => line,
-    }
+    };
+    with_profile(line, typed.profile)
 }
 
 /// A typed `--host` that names another server than the declaration chosen
 /// for this command. A declaration outranks the config cascade, and the
 /// flag is its top layer; addressing the pin anyway would quietly ignore
 /// what was typed, and addressing the flag would move a declared stack.
-fn typed_host_disagrees(project: &Project, typed_host: Option<&str>) -> Option<anyhow::Error> {
-    let typed = typed_host?;
+///
+/// A typed `--server-profile` that names a server is judged the same way,
+/// unless `--host` was typed too and is the one judged. Read from the
+/// profile's definition, not the merged host: a profile naming another
+/// server is set aside for a declared stack (`config::load_layers_for_stack`),
+/// and that must not let a typed choice pass unremarked. `ULAK_PROFILE` is
+/// a standing answer like `ULAK_HOST`, so it is set aside, never refused.
+fn typed_host_disagrees(project: &Project, typed: config::Typed<'_>) -> Option<anyhow::Error> {
     let pin = project.stack_pin.as_ref()?;
-    if pin.destination == typed {
+    let pinned = &pin.destination;
+    let (typed, named_by, drop) = match (typed.host, typed.profile) {
+        (Some(host), _) => (
+            host,
+            "--host".to_string(),
+            format!("drop --host or give --host {}", sh_quote(pinned)),
+        ),
+        (None, Some(name)) => (
+            project.config.profiles.get(name)?.host()?,
+            format!("{} {name}", config::PROFILE_FLAG_NAME),
+            format!(
+                "drop {} or override its host: --host {}",
+                config::PROFILE_FLAG_NAME,
+                sh_quote(pinned)
+            ),
+        ),
+        (None, None) => return None,
+    };
+    if pinned == typed {
         return None;
     }
-    let pinned = &pin.destination;
     Some(
         fail!(
-            "{} is declared on {pinned}, and --host names {typed}",
+            "{} is declared on {pinned}, and {named_by} names {typed}",
             pin.identity
         )
-        .now(format!(
-            "to address the declared stack, drop --host or give --host {}",
-            sh_quote(pinned)
-        ))
+        .now(format!("to address the declared stack, {drop}"))
         .now(format!(
             "to check {typed} on its own, run from outside the project: ulak doctor --host {}",
             sh_quote(typed)
@@ -653,7 +711,7 @@ fn scope_of(cwd: &Path, boundary: Option<&Path>, declared_from: &Path) -> Option
 /// Every way of choosing one ends here, so the drift warning speaks once.
 fn adopt(desired: &Desired, rebuilt: Rebuilt) -> Result<Project> {
     let project = desired.project_from_rebuilt(rebuilt)?;
-    if let Some(refused) = typed_host_disagrees(&project, config::host_flag()) {
+    if let Some(refused) = typed_host_disagrees(&project, typed_flags()) {
         return Err(refused);
     }
     warn_on_destination_drift(&project);
@@ -1376,12 +1434,12 @@ fn spawn_for(prefix: &[&str], project: &Project, tail: &[&str]) -> Spawn {
     }
     words.extend(exact.globals_argv());
     words.extend(tail.iter().map(|word| (*word).to_string()));
-    spawn_aimed(project, words, config::host_flag())
+    spawn_aimed(project, words, typed_flags())
 }
 
 /// The spawnable twin of `aim_in`: the same choice, as an environment
 /// variable or as `--host` words after `ulak`.
-fn spawn_aimed(project: &Project, mut words: Vec<String>, typed_host: Option<&str>) -> Spawn {
+fn spawn_aimed(project: &Project, mut words: Vec<String>, typed: config::Typed<'_>) -> Spawn {
     let env = match project.destination() {
         Ok(destination) if destination.drift.is_some() => {
             config::env_var_for("host").map(|var| (var, destination.dest))
@@ -1389,9 +1447,15 @@ fn spawn_aimed(project: &Project, mut words: Vec<String>, typed_host: Option<&st
         _ => None,
     };
     if env.is_none()
-        && let Some(host) = typed_host
+        && let Some(host) = typed.host
     {
         words.splice(1..1, ["--host".to_string(), host.to_string()]);
+    }
+    if let Some(name) = typed.profile {
+        words.splice(
+            1..1,
+            [config::PROFILE_FLAG_NAME.to_string(), name.to_string()],
+        );
     }
     Spawn { env, words }
 }
@@ -1417,6 +1481,22 @@ fn shell_join(words: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The typed flags with only `--host`.
+    fn host(h: &str) -> config::Typed<'_> {
+        config::Typed {
+            host: Some(h),
+            profile: None,
+        }
+    }
+
+    /// The typed flags with only `--server-profile`.
+    fn profile(name: &str) -> config::Typed<'_> {
+        config::Typed {
+            host: None,
+            profile: Some(name),
+        }
+    }
 
     fn inv(cwd: &str, project: &str) -> Invocation {
         Invocation::workspace(PathBuf::from(cwd), PathBuf::from(project))
@@ -1587,18 +1667,22 @@ mod tests {
         let mut project = Project::locate_from(inv).unwrap();
 
         assert_eq!(
-            aim_in(&project, "ulak -p api doctor".into(), Some("me@typed box")),
+            aim_in(&project, "ulak -p api doctor".into(), host("me@typed box")),
             "ulak --host 'me@typed box' -p api doctor"
         );
         assert_eq!(
-            aim_in(&project, "ulak docker compose up -d".into(), Some("typed")),
+            aim_in(&project, "ulak docker compose up -d".into(), host("typed")),
             "ulak --host typed docker compose up -d"
         );
         assert_eq!(
-            aim_in(&project, "ulak -p api doctor".into(), None),
+            aim_in(
+                &project,
+                "ulak -p api doctor".into(),
+                config::Typed::default()
+            ),
             "ulak -p api doctor"
         );
-        let spawned = spawn_aimed(&project, vec!["ulak".into(), "sync".into()], Some("typed"));
+        let spawned = spawn_aimed(&project, vec!["ulak".into(), "sync".into()], host("typed"));
         assert_eq!(
             (spawned.env, spawned.words),
             (
@@ -1614,12 +1698,125 @@ mod tests {
 
         project.pin_existing_stack("dead-server", "api");
         assert_eq!(
-            aim_in(&project, "ulak clean".into(), Some("typed")),
+            aim_in(&project, "ulak clean".into(), host("typed")),
             "env ULAK_HOST=dead-server ulak clean"
         );
-        let spawned = spawn_aimed(&project, vec!["ulak".into(), "sync".into()], Some("typed"));
+        let spawned = spawn_aimed(&project, vec!["ulak".into(), "sync".into()], host("typed"));
         assert_eq!(spawned.words, vec!["ulak".to_string(), "sync".to_string()]);
         assert!(spawned.env.is_some());
+    }
+
+    /// A typed `--server-profile` rides along on every rendered line, right
+    /// after `ulak`, the same way `--host` does — beside `--host` when both
+    /// were typed, and beside a drift aim too, because `ULAK_HOST` outranks
+    /// a profile's host while the profile still carries its other settings.
+    /// The spawn twin makes the same choice.
+    #[test]
+    fn a_typed_server_profile_travels_with_rendered_lines_even_beside_an_aim() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        std::fs::write(dir.join("ulak.toml"), "host = \"file-server\"\n").unwrap();
+        std::fs::write(dir.join("compose.yaml"), "services: {}\n").unwrap();
+        let inv = Invocation::capture_in(&dir, &[], std::collections::BTreeMap::new()).unwrap();
+        let mut project = Project::locate_from(inv).unwrap();
+
+        assert_eq!(
+            aim_in(&project, "ulak -p api doctor".into(), profile("gpu")),
+            "ulak --server-profile gpu -p api doctor"
+        );
+        let both = config::Typed {
+            host: Some("me@box"),
+            profile: Some("gpu"),
+        };
+        assert_eq!(
+            aim_in(&project, "ulak sync".into(), both),
+            "ulak --server-profile gpu --host me@box sync"
+        );
+        let spawned = spawn_aimed(&project, vec!["ulak".into(), "sync".into()], both);
+        assert_eq!(
+            (spawned.env, spawned.words.join(" ")),
+            (
+                None,
+                "ulak --server-profile gpu --host me@box sync".to_string()
+            )
+        );
+        // Compose's own `--profile` is a global already inside the line and
+        // is left exactly where it was.
+        assert_eq!(
+            aim_in(
+                &project,
+                "ulak --profile dev docker compose up -d".into(),
+                profile("gpu")
+            ),
+            "ulak --server-profile gpu --profile dev docker compose up -d"
+        );
+
+        project.pin_existing_stack("dead-server", "api");
+        assert_eq!(
+            aim_in(&project, "ulak clean".into(), both),
+            "env ULAK_HOST=dead-server ulak --server-profile gpu clean"
+        );
+        let spawned = spawn_aimed(&project, vec!["ulak".into(), "sync".into()], both);
+        assert_eq!(
+            spawned.words.join(" "),
+            "ulak --server-profile gpu sync",
+            "never --host beside the aim; the profile still travels"
+        );
+        assert_eq!(spawned.env, Some(("ULAK_HOST", "dead-server".to_string())));
+
+        // A named line carries the server in its name; the profile still
+        // travels, since it carries that server's other settings.
+        assert_eq!(
+            with_profile(named_command("sync", &[], "shop"), Some("gpu")),
+            "ulak --server-profile gpu sync shop"
+        );
+        assert_eq!(
+            with_profile(named_command("sync", &[], "shop"), None),
+            "ulak sync shop"
+        );
+    }
+
+    /// A typed profile that names another server than a declaration is
+    /// refused in the profile's own words — read from its definition, since
+    /// the load set it aside for that stack. A typed `--host` is the one
+    /// judged when both were typed; a profile naming no server, or the
+    /// declared one, passes.
+    #[test]
+    fn a_typed_profile_that_disagrees_with_a_declaration_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        std::fs::write(
+            dir.join("ulak.toml"),
+            "[profiles.gpu]\nhost = \"gpu-box\"\n[profiles.same]\nhost = \"declared\"\n[profiles.bare.forward]\nauto = false\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("compose.yaml"), "services: {}\n").unwrap();
+        let inv = Invocation::capture_in(&dir, &[], std::collections::BTreeMap::new()).unwrap();
+        let mut project = Project::locate_from(inv).unwrap();
+        project.pin_existing_stack("declared", "shop");
+
+        let refused = ui::flatten(&typed_host_disagrees(&project, profile("gpu")).unwrap());
+        assert!(
+            refused.starts_with(
+                "shop is declared on declared, and --server-profile gpu names gpu-box — now: "
+            ),
+            "{refused}"
+        );
+        assert!(
+            refused.contains("drop --server-profile or override its host: --host declared"),
+            "{refused}"
+        );
+        let both = config::Typed {
+            host: Some("declared"),
+            profile: Some("gpu"),
+        };
+        assert!(
+            typed_host_disagrees(&project, both).is_none(),
+            "a typed --host is the host addressed, and it agrees"
+        );
+        assert!(typed_host_disagrees(&project, profile("same")).is_none());
+        assert!(typed_host_disagrees(&project, profile("bare")).is_none());
+        assert!(typed_host_disagrees(&project, config::Typed::default()).is_none());
     }
 
     /// A declaration outranks the cascade, `--host` included; when the two
@@ -1634,13 +1831,16 @@ mod tests {
         let mut project = Project::locate_from(inv).unwrap();
 
         assert!(
-            typed_host_disagrees(&project, Some("typed")).is_none(),
+            typed_host_disagrees(&project, host("typed")).is_none(),
             "no pin"
         );
         project.pin_existing_stack("declared", "shop");
-        assert!(typed_host_disagrees(&project, None).is_none(), "no flag");
-        assert!(typed_host_disagrees(&project, Some("declared")).is_none());
-        let refused = ui::flatten(&typed_host_disagrees(&project, Some("typed")).unwrap());
+        assert!(
+            typed_host_disagrees(&project, config::Typed::default()).is_none(),
+            "no flag"
+        );
+        assert!(typed_host_disagrees(&project, host("declared")).is_none());
+        let refused = ui::flatten(&typed_host_disagrees(&project, host("typed")).unwrap());
         assert!(
             refused.starts_with("shop is declared on declared, and --host names typed — now: "),
             "{refused}"
