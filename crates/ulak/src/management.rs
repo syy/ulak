@@ -57,7 +57,12 @@
 //! out for a server that no longer exists is `clean --forget-destination`,
 //! selected by DESTINATION through `declared_on`: today's config no longer
 //! names that server, so nothing that starts from the config could reach the
-//! declaration. A named root command needs no aiming, because the name
+//! declaration. Its `--all` form drops the directory scope
+//! (`declared_anywhere_on`), and `clean --prune` selects by a checkout that
+//! is gone (`declared_but_gone`). Both select without rebuilding:
+//! a declaration whose checkout is gone can never rebuild, and asking
+//! `Desired::gone` whether a recorded path exists only checks a path. It is
+//! not a second way to trust one. A named root command needs no aiming, because the name
 //! carries the declared server. Every other pasteable command rendered from
 //! a project passes through `render_project` or `render_here`, and both
 //! put `env ULAK_HOST=<declared>` in front when a pinned project's config no
@@ -565,13 +570,18 @@ fn declarations_in_scope(cwd: &Path, boundary: Option<&Path>) -> Vec<intent::Des
     intent::catalog()
         .into_iter()
         .map(|(_, desired)| desired)
-        .filter(|desired| {
-            !desired.workspace_id.is_empty()
-                && desired.workspace_id.chars().all(|c| c.is_ascii_hexdigit())
-                && config::validate_ssh_dest(&desired.destination).is_ok()
-                && in_scope(cwd, boundary, Path::new(&desired.cwd))
-        })
+        .filter(|desired| retirable(desired) && in_scope(cwd, boundary, Path::new(&desired.cwd)))
         .collect()
+}
+
+/// The two fields an offline retirement acts on, checked before anything
+/// is done with them: the workspace id names a lock file, so it must be the
+/// hex token `WorkspaceKey` mints and nothing that could be a path; the
+/// destination must be one `config` would have accepted.
+fn retirable(desired: &intent::Desired) -> bool {
+    !desired.workspace_id.is_empty()
+        && desired.workspace_id.chars().all(|c| c.is_ascii_hexdigit())
+        && config::validate_ssh_dest(&desired.destination).is_ok()
 }
 
 /// Whether a declaration made from `declared_from` belongs to a command
@@ -660,6 +670,7 @@ fn nothing_declared_on(
         .collect();
     elsewhere.sort();
     elsewhere.dedup();
+    let several = elsewhere.len() > 1;
     for declared_from in elsewhere {
         error = error.now(format!(
             "or from the checkout that declared on it: (cd {} && {})",
@@ -667,7 +678,129 @@ fn nothing_declared_on(
             forget_command(destination)
         ));
     }
+    if several {
+        error = error.now(format!(
+            "or from every checkout at once: {}",
+            forget_all_command(destination)
+        ));
+    }
     error.into_err()
+}
+
+/// The command that retires one server's declarations machine-wide.
+pub(crate) fn forget_all_command(destination: &str) -> String {
+    format!("{} --all", forget_command(destination))
+}
+
+/// Every declaration on `destination` this machine holds, whichever
+/// checkout made it and whether or not that checkout still exists —
+/// `clean --forget-destination <HOST> --all`. Keyed by stack id, sorted by
+/// identity and then the declaring directory, which is the order it is
+/// listed in.
+///
+/// Selection by destination for the reasons `declared_on` gives, minus its
+/// directory scope: the user destroyed a box that several projects and
+/// worktrees used, and walking to each of them — some already deleted —
+/// is the chore this exists to end.
+pub(crate) fn declared_anywhere_on(destination: &str) -> Result<Vec<(String, intent::Desired)>> {
+    let catalog = intent::catalog();
+    let found = on_destination(&catalog, destination);
+    if found.is_empty() {
+        return Err(nothing_declared_anywhere(destination, &catalog));
+    }
+    Ok(found)
+}
+
+/// `declared_anywhere_on`'s selection, apart from the catalog read.
+fn on_destination(
+    catalog: &[(String, intent::Desired)],
+    destination: &str,
+) -> Vec<(String, intent::Desired)> {
+    let mut found: Vec<(String, intent::Desired)> = catalog
+        .iter()
+        .filter(|(_, desired)| retirable(desired) && desired.destination == destination)
+        .cloned()
+        .collect();
+    found.sort_by(|(_, a), (_, b)| (&a.identity, &a.cwd).cmp(&(&b.identity, &b.cwd)));
+    found
+}
+
+/// Nothing on this machine was declared on that server: a typo, or a
+/// teardown that already ran. Say which servers ARE declared.
+fn nothing_declared_anywhere(
+    destination: &str,
+    catalog: &[(String, intent::Desired)],
+) -> anyhow::Error {
+    let mut known: Vec<&str> = catalog
+        .iter()
+        .filter(|(_, desired)| retirable(desired))
+        .map(|(_, desired)| desired.destination.as_str())
+        .collect();
+    known.sort_unstable();
+    known.dedup();
+    let error = fail!("no stack on this machine is declared on {destination}");
+    if known.is_empty() {
+        return error
+            .now("this machine has declared no stack at all, so there is nothing to retire")
+            .into_err();
+    }
+    // One line with the server left to fill in, never one runnable line
+    // per server: most of those are alive and in use, and a teardown script
+    // that mistyped a name would otherwise be handed the command that
+    // retires a healthy server's stacks machine-wide.
+    error
+        .now(format!("declared on: {}", known.join(", ")))
+        .now("retire one of those instead: ulak clean --forget-destination <server> --all")
+        .into_err()
+}
+
+/// How many declarations still name `destination`, counted from the
+/// catalog as it is now — what `--forget-destination <HOST> --all` checks
+/// before it says the server is declared nowhere. Every one counts, even
+/// one `retirable` would refuse to act on: it is still declared.
+pub(crate) fn still_declared_on(destination: &str) -> usize {
+    declared_on_count(&intent::catalog(), destination)
+}
+
+fn declared_on_count(catalog: &[(String, intent::Desired)], destination: &str) -> usize {
+    catalog
+        .iter()
+        .filter(|(_, desired)| desired.destination == destination)
+        .count()
+}
+
+/// A declaration whose checkout is gone from this machine, and the first
+/// path that went (`Desired::gone`).
+pub(crate) struct Gone {
+    pub stack_id: String,
+    pub desired: intent::Desired,
+    pub missing: PathBuf,
+}
+
+/// Every declaration on this machine whose checkout or Compose file no
+/// longer exists — `clean --prune`. Sorted by identity, then server.
+pub(crate) fn declared_but_gone() -> Vec<Gone> {
+    gone_from(intent::catalog())
+}
+
+fn gone_from(catalog: Vec<(String, intent::Desired)>) -> Vec<Gone> {
+    let mut found: Vec<Gone> = catalog
+        .into_iter()
+        .filter(|(_, desired)| retirable(desired))
+        .filter_map(|(stack_id, desired)| {
+            let missing = desired.gone()?;
+            Some(Gone {
+                stack_id,
+                desired,
+                missing,
+            })
+        })
+        .collect();
+    found.sort_by(|a, b| {
+        (&a.desired.identity, &a.desired.destination)
+            .cmp(&(&b.desired.identity, &b.desired.destination))
+    });
+    found
 }
 
 fn declared_candidates(cwd: &Path, boundary: Option<&Path>) -> Vec<Candidate> {
@@ -1506,6 +1639,107 @@ mod tests {
 
     fn inv(cwd: &str, project: &str) -> Invocation {
         Invocation::workspace(PathBuf::from(cwd), PathBuf::from(project))
+    }
+
+    fn declared_in_workspace(
+        workspace: &str,
+        destination: &str,
+        identity: &str,
+        cwd: &str,
+    ) -> (String, Desired) {
+        let desired = Desired {
+            schema: intent::SCHEMA,
+            live: true,
+            workspace_id: workspace.into(),
+            workspace_namespace: "client-a".into(),
+            destination: destination.into(),
+            identity: identity.into(),
+            cwd: cwd.into(),
+            argv_globals: Vec::new(),
+            compose_env: std::collections::BTreeMap::new(),
+            updated_unix: 1,
+        };
+        (desired.stack_id(), desired)
+    }
+
+    /// `--all` takes one server's declarations from every directory —
+    /// including one that is gone — and never another server's, nor a
+    /// declaration whose workspace id could not name a lock file.
+    #[test]
+    fn the_machine_wide_selection_is_one_server_from_every_checkout() {
+        let catalog = vec![
+            declared_in_workspace("bb", "dead-box", "web", "/src/two"),
+            declared_in_workspace("aa", "dead-box", "api", "/src/one"),
+            declared_in_workspace("cc", "dead-box", "api", "/gone/worktree"),
+            declared_in_workspace("aa", "live-box", "api", "/src/one"),
+            declared_in_workspace("../x", "dead-box", "evil", "/src/one"),
+        ];
+        let selected = on_destination(&catalog, "dead-box");
+        let found: Vec<(&str, &str)> = selected
+            .iter()
+            .map(|(_, d)| (d.identity.as_str(), d.cwd.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("api", "/gone/worktree"),
+                ("api", "/src/one"),
+                ("web", "/src/two")
+            ]
+        );
+        assert!(on_destination(&catalog, "dead-box ").is_empty());
+
+        let text = ui::flatten(&nothing_declared_anywhere("typo-box", &catalog));
+        assert!(
+            text.contains("no stack on this machine is declared on typo-box"),
+            "{text}"
+        );
+        assert!(text.contains("declared on: dead-box, live-box"), "{text}");
+        assert!(
+            text.contains("ulak clean --forget-destination <server> --all"),
+            "{text}"
+        );
+        for healthy in ["dead-box", "live-box"] {
+            assert!(
+                !text.contains(&format!("--forget-destination {healthy}")),
+                "a mistyped name must not be answered with a runnable machine-wide retirement of {healthy}: {text}"
+            );
+        }
+        // What the receipt checks before it says "declared nowhere": every
+        // declaration naming the server, the unretirable one included.
+        assert_eq!(declared_on_count(&catalog, "dead-box"), 4);
+        assert_eq!(declared_on_count(&catalog, "typo-box"), 0);
+        let text = ui::flatten(&nothing_declared_anywhere("typo-box", &[]));
+        assert!(text.contains("declared no stack at all"), "{text}");
+    }
+
+    /// `--prune` selects the declarations whose directory or Compose file
+    /// the filesystem reports missing, and leaves every one it can find.
+    #[test]
+    fn the_prune_selection_is_exactly_the_declarations_whose_checkout_is_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let here = tmp.path().join("here");
+        std::fs::create_dir_all(&here).unwrap();
+        std::fs::write(here.join("compose.yaml"), "services: {}\n").unwrap();
+        let gone = tmp.path().join("deleted-worktree");
+        let mut alive = declared_in_workspace("aa", "box", "alive", &here.display().to_string());
+        alive.1.argv_globals = vec!["-f".into(), here.join("compose.yaml").display().to_string()];
+        let mut renamed =
+            declared_in_workspace("aa", "box", "renamed", &here.display().to_string());
+        renamed.1.argv_globals = vec!["-f".into(), here.join("old.yaml").display().to_string()];
+        let deleted = declared_in_workspace("bb", "box", "wt", &gone.display().to_string());
+
+        let found: Vec<(String, PathBuf)> = gone_from(vec![alive, renamed, deleted])
+            .into_iter()
+            .map(|g| (g.desired.identity, g.missing))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("renamed".to_string(), here.join("old.yaml")),
+                ("wt".to_string(), gone),
+            ]
+        );
     }
 
     /// A declaration made at the project root remains the answer below it,

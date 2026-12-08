@@ -479,6 +479,13 @@ fn discover(cwd: &Path) -> Result<Vec<PathBuf>> {
 
 // ─── global-flag split ──────────────────────────────────────────────
 
+/// The `-f` values a globals argv lists, exactly as written. For asking
+/// whether a declaration's files still exist (`intent::Desired::gone`),
+/// never for building an invocation: that goes through `build`.
+pub(crate) fn listed_compose_files(argv: &[String]) -> Result<Vec<String>> {
+    Ok(split_globals(argv)?.files)
+}
+
 #[derive(Debug, Default)]
 struct Split {
     files: Vec<String>,
