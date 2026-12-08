@@ -64,6 +64,8 @@
 //! What counts as a gone checkout is `Desired::gone`: deliberately narrower
 //! than a declaration that no longer rebuilds, because a config mid-edit or
 //! an unreadable directory also fails to rebuild and is nobody's to prune.
+//! Nor is a path recorded with U+FFFD: `Desired::of` writes paths lossily, so
+//! that one may be a non-UTF-8 name that still exists under its real bytes.
 //!
 //! One window is accepted rather than locked away: a retirement reads a
 //! declaration and then removes the file, and a DIFFERENT checkout — its
@@ -792,7 +794,15 @@ impl Desired {
     /// relative `cwd` are all "cannot tell", and the answer to "cannot tell"
     /// is that the declaration stays: `--prune` acts without the server, so
     /// nothing else would ever catch a wrong guess.
+    ///
+    /// So is a recorded path holding U+FFFD (`recorded_lossily`): the name
+    /// on disk may not be UTF-8, the recorded one is then a different name,
+    /// and `NotFound` for it says nothing about the checkout. A lossy `cwd`
+    /// decides nothing at all, since every listed file is joined to it.
     pub fn gone(&self) -> Option<PathBuf> {
+        if recorded_lossily(&self.cwd) {
+            return None;
+        }
         let cwd = Path::new(&self.cwd);
         if !cwd.is_absolute() {
             return None;
@@ -803,10 +813,18 @@ impl Desired {
         crate::invocation::listed_compose_files(&self.argv_globals)
             .ok()?
             .into_iter()
-            .filter(|file| file != "-")
+            .filter(|file| file != "-" && !recorded_lossily(file))
             .map(|file| cwd.join(file))
             .find(|path| not_found(path))
     }
+}
+
+/// Whether a recorded path may not be the path that was declared. Paths
+/// reach a declaration through `to_string_lossy`, which writes U+FFFD for
+/// every byte that is not UTF-8. A name that really contains U+FFFD reads
+/// the same and is kept too: the cost is one declaration `--prune` leaves.
+fn recorded_lossily(path: &str) -> bool {
+    path.contains(char::REPLACEMENT_CHARACTER)
 }
 
 fn not_found(path: &Path) -> bool {
@@ -1255,6 +1273,45 @@ mod tests {
             through_a_file.gone(),
             None,
             "a parent that is a file is not NotFound"
+        );
+    }
+
+    /// A path written with U+FFFD stands for bytes that were not UTF-8, so
+    /// the recorded name is not the one on disk and its absence proves
+    /// nothing: `--prune` keeps the declaration. A path that IS readable and
+    /// missing still decides, lossy neighbours or not.
+    #[test]
+    fn a_path_recorded_with_a_replacement_character_is_never_called_gone() {
+        let (tmp, root) = stacks_root();
+        let here = tmp.path().join("here");
+        std::fs::create_dir_all(&here).unwrap();
+        let compose = here.join("compose.yaml");
+        std::fs::write(&compose, "services: {}\n").unwrap();
+        let (_, alive) = declare_from(&root, "aaaa", "box", "alive", &here, &[&compose]);
+
+        let mut lossy_cwd = alive.clone();
+        lossy_cwd.cwd = tmp.path().join("caf\u{FFFD}").display().to_string();
+        assert!(
+            not_found(Path::new(&lossy_cwd.cwd)),
+            "the fixture is absent"
+        );
+        assert_eq!(lossy_cwd.gone(), None, "a cwd that was not UTF-8");
+
+        let mut lossy_file = alive.clone();
+        lossy_file.argv_globals = vec!["-f".into(), "compose.caf\u{FFFD}.yaml".into()];
+        assert_eq!(lossy_file.gone(), None, "a -f file that was not UTF-8");
+
+        let mut beside_a_missing_one = alive.clone();
+        beside_a_missing_one.argv_globals = vec![
+            "-f".into(),
+            "compose.caf\u{FFFD}.yaml".into(),
+            "-f".into(),
+            "missing.yaml".into(),
+        ];
+        assert_eq!(
+            beside_a_missing_one.gone(),
+            Some(here.join("missing.yaml")),
+            "a readable name that is missing still counts"
         );
     }
 

@@ -738,20 +738,35 @@ fn nothing_declared_anywhere(
         .collect();
     known.sort_unstable();
     known.dedup();
-    let mut error = fail!("no stack on this machine is declared on {destination}");
+    let error = fail!("no stack on this machine is declared on {destination}");
     if known.is_empty() {
         return error
             .now("this machine has declared no stack at all, so there is nothing to retire")
             .into_err();
     }
-    error = error.now(format!("declared on: {}", known.join(", ")));
-    for dest in known {
-        error = error.now(format!(
-            "retire one of those instead: {}",
-            forget_all_command(dest)
-        ));
-    }
-    error.into_err()
+    // One line with the server left to fill in, never one runnable line
+    // per server: most of those are alive and in use, and a teardown script
+    // that mistyped a name would otherwise be handed the command that
+    // retires a healthy server's stacks machine-wide.
+    error
+        .now(format!("declared on: {}", known.join(", ")))
+        .now("retire one of those instead: ulak clean --forget-destination <server> --all")
+        .into_err()
+}
+
+/// How many declarations still name `destination`, counted from the
+/// catalog as it is now — what `--forget-destination <HOST> --all` checks
+/// before it says the server is declared nowhere. Every one counts, even
+/// one `retirable` would refuse to act on: it is still declared.
+pub(crate) fn still_declared_on(destination: &str) -> usize {
+    declared_on_count(&intent::catalog(), destination)
+}
+
+fn declared_on_count(catalog: &[(String, intent::Desired)], destination: &str) -> usize {
+    catalog
+        .iter()
+        .filter(|(_, desired)| desired.destination == destination)
+        .count()
 }
 
 /// A declaration whose checkout is gone from this machine, and the first
@@ -1681,9 +1696,19 @@ mod tests {
         );
         assert!(text.contains("declared on: dead-box, live-box"), "{text}");
         assert!(
-            text.contains("ulak clean --forget-destination dead-box --all"),
+            text.contains("ulak clean --forget-destination <server> --all"),
             "{text}"
         );
+        for healthy in ["dead-box", "live-box"] {
+            assert!(
+                !text.contains(&format!("--forget-destination {healthy}")),
+                "a mistyped name must not be answered with a runnable machine-wide retirement of {healthy}: {text}"
+            );
+        }
+        // What the receipt checks before it says "declared nowhere": every
+        // declaration naming the server, the unretirable one included.
+        assert_eq!(declared_on_count(&catalog, "dead-box"), 4);
+        assert_eq!(declared_on_count(&catalog, "typo-box"), 0);
         let text = ui::flatten(&nothing_declared_anywhere("typo-box", &[]));
         assert!(text.contains("declared no stack at all"), "{text}");
     }

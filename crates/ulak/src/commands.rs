@@ -1176,7 +1176,9 @@ fn forget_receipt(destination: &str, report: &crate::intent::Retired) -> Vec<Str
 // them to that as it holds `forget_destination` — and they retire through
 // `intent::retire_where`, which leaves every receipt under `workspaces/`.
 // Locks are taken after the answer, never across a prompt, and the
-// retirement re-reads each declaration under them.
+// retirement re-reads each declaration under them: only one that is still
+// exactly what was listed goes (`as_listed`), because the answer may have
+// taken minutes and `up` declares before it takes the workspace lock.
 
 /// Retire one dead server's declarations from every checkout on this
 /// machine, deleted worktrees included.
@@ -1209,18 +1211,32 @@ fn forget_everywhere(globals: &[String], destination: &str, yes: bool) -> Result
         .iter()
         .map(|id| WorkspaceLock::acquire(id))
         .collect::<Result<Vec<_>>>()?;
-    // Only workspaces whose lock is held: a declaration on this server that
-    // appeared under another one after the listing is an `up` in progress,
-    // not something the user was shown.
-    let report = crate::intent::retire_where(|_, desired| {
-        desired.destination == destination
-            && workspaces.binary_search(&desired.workspace_id).is_ok()
-    });
-    no_failures(&report, &format!("declaration(s) for {destination}"))?;
+    // Exactly what was listed, unchanged: a stack declared on this server
+    // while the question waited — even from a listed checkout, whose lock
+    // is held here — is an `up` in progress, not something the user was
+    // shown.
+    let listed: Listed<'_> = found
+        .iter()
+        .map(|(stack_id, desired)| (stack_id.as_str(), desired))
+        .collect();
+    let report = crate::intent::retire_where(|id, desired| as_listed(&listed, id, desired));
+    settled(
+        &report,
+        &format!("declaration(s) for {destination}"),
+        forget_all_line,
+    )?;
+    if report.stacks.is_empty() {
+        ui::warn("nothing was retired — every listed declaration changed after it was listed");
+        return Ok(ExitCode::SUCCESS);
+    }
     for workspace_id in &workspaces {
         crate::footprint::forget_cache_destination(workspace_id, destination);
     }
-    print_receipt(forget_all_receipt(destination, &report));
+    print_receipt(forget_all_receipt(
+        destination,
+        &report,
+        crate::management::still_declared_on(destination),
+    ));
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1257,14 +1273,14 @@ fn prune(globals: &[String], yes: bool) -> Result<ExitCode> {
     // Exactly what was listed, unchanged, and still gone: a worktree
     // recreated at that path, or a stack declared again, after the answer
     // is not what the user agreed to retire.
-    let listed: std::collections::BTreeMap<&str, &crate::intent::Desired> = found
+    let listed: Listed<'_> = found
         .iter()
         .map(|gone| (gone.stack_id.as_str(), &gone.desired))
         .collect();
     let report = crate::intent::retire_where(|id, desired| {
-        listed.get(id).is_some_and(|was| *was == desired) && desired.gone().is_some()
+        as_listed(&listed, id, desired) && desired.gone().is_some()
     });
-    no_failures(&report, "stale declaration(s)")?;
+    settled(&report, "stale declaration(s)", prune_line)?;
     if report.stacks.is_empty() {
         ui::warn(
             "nothing was retired — every listed declaration changed or its checkout came back",
@@ -1310,6 +1326,55 @@ fn agreed_with(yes: bool, ask: impl FnOnce() -> Result<bool>, retry: &str) -> Re
             ))
             .into_err(),
     )
+}
+
+/// What a sweep listed before it asked, by stack id.
+type Listed<'a> = std::collections::BTreeMap<&'a str, &'a crate::intent::Desired>;
+
+/// Whether a declaration read under the locks is one the user was shown,
+/// field for field. Both sweeps select through this, so neither retires a
+/// stack declared, or declared again, while the question waited.
+fn as_listed(listed: &Listed<'_>, stack_id: &str, desired: &crate::intent::Desired) -> bool {
+    listed.get(stack_id).is_some_and(|was| *was == desired)
+}
+
+/// `no_failures`, after saying what DID go. A sweep that fails on its
+/// third declaration has still retired two, and the service has already
+/// stopped keeping them: the error alone would leave that unreported, and
+/// for a live stack would drop the only line that says how to stop it.
+fn settled(
+    report: &crate::intent::Retired,
+    what: &str,
+    line: fn(&crate::intent::RetiredStack) -> String,
+) -> Result<()> {
+    let Err(failure) = no_failures(report, what) else {
+        return Ok(());
+    };
+    let mut lines = partial_receipt(report, line).into_iter();
+    if let Some(headline) = lines.next() {
+        ui::warn(&headline);
+    }
+    for line in lines {
+        ui::dim(&line);
+    }
+    Err(failure)
+}
+
+/// What a sweep had already retired when it failed; empty when nothing
+/// was. Never the success headline: the claim it makes is not true yet.
+fn partial_receipt(
+    report: &crate::intent::Retired,
+    line: fn(&crate::intent::RetiredStack) -> String,
+) -> Vec<String> {
+    if report.stacks.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![format!(
+        "{} declaration(s) were retired before the failure below — no server was contacted, and nothing on any server was deleted",
+        report.stacks.len()
+    )];
+    lines.extend(report.stacks.iter().map(line));
+    lines
 }
 
 /// Declarations are the whole wedge; one that could not be removed is
@@ -1366,22 +1431,44 @@ fn forget_all_plan(destination: &str, found: &[(String, crate::intent::Desired)]
     lines
 }
 
-fn forget_all_receipt(destination: &str, report: &crate::intent::Retired) -> Vec<String> {
-    let mut lines = vec![format!(
-        "{destination} is no longer declared anywhere on this machine — it was not contacted, and nothing on it was deleted"
-    )];
-    for stack in &report.stacks {
-        lines.push(if stack.live {
-            format!(
-                "retired {} from {} — it was still declared live, so the service stops keeping it and closes its tunnels",
-                stack.identity, stack.cwd
-            )
-        } else {
-            format!(
-                "retired {} from {} — it was already idle",
-                stack.identity, stack.cwd
-            )
-        });
+fn forget_all_line(stack: &crate::intent::RetiredStack) -> String {
+    if stack.live {
+        format!(
+            "retired {} from {} — it was still declared live, so the service stops keeping it and closes its tunnels",
+            stack.identity, stack.cwd
+        )
+    } else {
+        format!(
+            "retired {} from {} — it was already idle",
+            stack.identity, stack.cwd
+        )
+    }
+}
+
+/// `remaining` is what is still declared on that server once the listed
+/// declarations went: one made while the question waited. "Declared
+/// nowhere" is said only when that is what the catalog now shows.
+fn forget_all_receipt(
+    destination: &str,
+    report: &crate::intent::Retired,
+    remaining: usize,
+) -> Vec<String> {
+    let mut lines = vec![if remaining == 0 {
+        format!(
+            "{destination} is no longer declared anywhere on this machine — it was not contacted, and nothing on it was deleted"
+        )
+    } else {
+        format!(
+            "retired {} declaration(s) on {destination} — it was not contacted, and nothing on it was deleted",
+            report.stacks.len()
+        )
+    }];
+    lines.extend(report.stacks.iter().map(forget_all_line));
+    if remaining > 0 {
+        lines.push(format!(
+            "{remaining} declaration(s) on {destination} were made or changed after the list was shown, and stay; list and retire them with: {}",
+            crate::management::forget_all_command(destination)
+        ));
     }
     // Aimed for the reason `forget_receipt` gives: nothing pins that server
     // any more, and a bare `ulak clean` would clean the replacement.
@@ -1423,23 +1510,25 @@ fn prune_receipt(report: &crate::intent::Retired) -> Vec<String> {
         "retired {} stale declaration(s) — no server was contacted, and nothing on any server was deleted",
         report.stacks.len()
     )];
-    for stack in &report.stacks {
-        lines.push(if stack.live {
-            format!(
-                "retired {} on {} — it was still declared live: the service stops keeping it and closes its tunnels, and its containers keep running; stop them with: ssh {} docker compose -p {} down",
-                stack.identity,
-                stack.destination,
-                sh_quote(&stack.destination),
-                sh_quote(&stack.identity)
-            )
-        } else {
-            format!(
-                "retired {} on {} — it was already idle",
-                stack.identity, stack.destination
-            )
-        });
-    }
+    lines.extend(report.stacks.iter().map(prune_line));
     lines
+}
+
+fn prune_line(stack: &crate::intent::RetiredStack) -> String {
+    if stack.live {
+        format!(
+            "retired {} on {} — it was still declared live: the service stops keeping it and closes its tunnels, and its containers keep running; stop them with: ssh {} docker compose -p {} down",
+            stack.identity,
+            stack.destination,
+            sh_quote(&stack.destination),
+            sh_quote(&stack.identity)
+        )
+    } else {
+        format!(
+            "retired {} on {} — it was already idle",
+            stack.identity, stack.destination
+        )
+    }
 }
 
 fn clean_remote(globals: &[String], stack: Option<&str>) -> Result<ExitCode> {
@@ -1849,7 +1938,7 @@ mod tests {
             ],
             failures: Vec::new(),
         };
-        let said = forget_all_receipt("dead-box", &report).join("\n");
+        let said = forget_all_receipt("dead-box", &report, 0).join("\n");
         assert!(
             said.contains("no longer declared anywhere on this machine")
                 && said.contains("not contacted")
@@ -1865,6 +1954,121 @@ mod tests {
             "{said}"
         );
         assert!(said.contains("env ULAK_HOST=dead-box ulak clean"), "{said}");
+
+        // A stack declared while the question waited was not retired, so
+        // the server is still declared: the receipt counts what went and
+        // hands back the command that lists the rest.
+        let said = forget_all_receipt("dead-box", &report, 1).join("\n");
+        assert!(
+            said.starts_with("retired 2 declaration(s) on dead-box")
+                && !said.contains("no longer declared anywhere"),
+            "{said}"
+        );
+        assert!(
+            said.contains("1 declaration(s) on dead-box were made or changed after the list was shown, and stay")
+                && said.contains("ulak clean --forget-destination dead-box --all"),
+            "{said}"
+        );
+    }
+
+    /// Under the locks a sweep retires only what it listed, field for
+    /// field. `up` declares before it takes the workspace lock, so a stack
+    /// declared from a LISTED checkout while the question waited shares
+    /// that checkout's workspace and server and must still be refused.
+    #[test]
+    fn a_sweep_retires_only_the_declarations_it_listed_unchanged() {
+        let shown = declared("api", "dead-box", "/src/one", true);
+        let listed: Listed<'_> = [("stack-a", &shown)].into_iter().collect();
+        assert!(as_listed(&listed, "stack-a", &shown.clone()));
+
+        let appeared = declared("newstack", "dead-box", "/src/one", true);
+        assert_eq!(appeared.workspace_id, shown.workspace_id);
+        assert!(
+            !as_listed(&listed, "stack-b", &appeared),
+            "declared on the same server from a listed checkout, but never shown"
+        );
+
+        let mut declared_again = shown.clone();
+        declared_again.updated_unix += 1;
+        assert!(
+            !as_listed(&listed, "stack-a", &declared_again),
+            "the listed id, declared again after the list was shown"
+        );
+        assert!(!as_listed(&Listed::new(), "stack-a", &shown));
+    }
+
+    /// The source half of the same rule: both sweeps hand `retire_where` a
+    /// selector that goes through `as_listed`, and the machine-wide forget
+    /// no longer selects by server and workspace alone.
+    #[test]
+    fn both_sweeps_select_through_the_listed_check() {
+        let src = include_str!("commands.rs");
+        for (name, next) in [
+            (
+                "fn forget_everywhere(",
+                "\n/// Retire the declarations whose",
+            ),
+            ("fn prune(", "\nconst NOTHING_TO_PRUNE"),
+        ] {
+            let start = src
+                .find(name)
+                .expect("the sweep to still be a named function");
+            let end = src[start..]
+                .find(next)
+                .expect("its neighbour to still follow")
+                + start;
+            let body = &src[start..end];
+            let retire = body
+                .find("retire_where(")
+                .unwrap_or_else(|| panic!("{name} no longer retires through intent"));
+            assert!(
+                body[retire..].contains("as_listed(&listed, id, desired)"),
+                "{name} retires more than it listed"
+            );
+        }
+    }
+
+    /// A sweep that fails part-way says what it had already retired — with
+    /// a live stack's way to stop it — and never as a success.
+    #[test]
+    fn a_partial_failure_still_reports_what_was_retired() {
+        let report = crate::intent::Retired {
+            stacks: vec![
+                retired("api", "box-1", "/src/gone", true),
+                retired("web", "box-2", "/src/here", false),
+            ],
+            failures: vec![crate::intent::Trouble {
+                path: "/state/stacks/x/desired.json".into(),
+                why: "permission denied".into(),
+            }],
+        };
+        let said = partial_receipt(&report, prune_line).join("\n");
+        assert!(
+            said.starts_with("2 declaration(s) were retired before the failure below"),
+            "{said}"
+        );
+        assert!(
+            said.contains("ssh box-1 docker compose -p api down"),
+            "{said}"
+        );
+        assert!(
+            said.contains("retired web on box-2 — it was already idle"),
+            "{said}"
+        );
+        let said = partial_receipt(&report, forget_all_line).join("\n");
+        assert!(said.contains("retired api from /src/gone"), "{said}");
+        assert!(
+            !said.contains("no longer declared anywhere"),
+            "the success headline is not true after a failure: {said}"
+        );
+
+        let nothing_went = crate::intent::Retired {
+            stacks: Vec::new(),
+            failures: report.failures,
+        };
+        assert!(partial_receipt(&nothing_went, prune_line).is_empty());
+        assert!(settled(&nothing_went, "stale declaration(s)", prune_line).is_err());
+        assert!(settled(&crate::intent::Retired::default(), "x", prune_line).is_ok());
     }
 
     /// Prune says which path went for each declaration, flags the live

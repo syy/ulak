@@ -54,12 +54,16 @@ server as `ulak status` lists it; for a stack started with
 `--server-profile`, that is the profile's host. Stacks on other servers stay.
 If nothing is declared on that server, the command fails and lists the servers
 that are, so a teardown script that runs it twice exits non-zero the second
-time.
+time. Only the listed stacks are retired: one declared while the question
+waits stays, and the output says so.
 
 `ulak clean --prune` retires the stacks whose directory or listed Compose file
 no longer exists on this machine, on any server. A checkout that exists but
-cannot be read, or whose configuration does not parse, is kept. A checkout on
-a disk that is not mounted looks deleted, so check the list before you agree.
+cannot be read, or whose configuration does not parse, is kept. Two checkouts
+that still exist look deleted: one on a disk that is not mounted, and one
+switched to a branch that lacks a Compose file the stack was started with,
+such as `-f compose.dev.yaml`. Check the list before you agree, and before
+passing `--yes` from a script or hook.
 A stack that was still up keeps running on its server. The output gives the
 command that stops it.
 
