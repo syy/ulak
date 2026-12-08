@@ -6,7 +6,7 @@
 
 Measured against Docker CLI 29.4.0, Compose 5.1.2 and Buildx 0.33.0.
 
-300 command paths. 262 are carried to your server, of which 68 are Docker's own shorthands for another spelling on this list. 23 are deliberately left on this machine and 15 are mapped but not built yet — each says which, in its own row.
+300 command paths. 268 are carried to your server, of which 68 are Docker's own shorthands for another spelling on this list. 23 are deliberately left on this machine and 9 are mapped but not built yet — each says which, in its own row.
 
 ## How a command travels
 
@@ -20,6 +20,8 @@ Measured against Docker CLI 29.4.0, Compose 5.1.2 and Buildx 0.33.0.
 | `BAKE_SYNC` | The server's Buildx resolves the bootstrapped bake definition; every local path in the resulting plan travels. |
 | `FILE_BRIDGE` | An argument names a file on THIS machine. The bytes are streamed; the path is never forwarded. |
 | `FOOTPRINT_SYNC` | Bind sources, env and label files are yours. The smallest safe set travels; the argv is rewritten. |
+| `POLICY_SYNC` | The working directory is the policy's filesystem: it travels whole, with the policy file `eval` names. |
+| `TRACE_TUNNEL` | The viewer runs on the server; its port comes home on the same number over a tunnel this process owns. |
 | `NAMESPACE` | Not a command at all: a group whose children are. Its own row carries nothing. |
 | `LOCAL_ONLY` | Deliberately not carried. The row says what to do instead. |
 | `NOT_YET` | Mapped, transport not built. The row says what is missing. |
@@ -195,7 +197,7 @@ These commands run in the daemon and forward cleanly, all but a flag or two each
 | `history ls` | DAEMON | List build records |
 | `history open` | LOCAL_ONLY | this reaches into Docker Desktop, which runs on THIS machine and not on the server; run it with plain `docker` here |
 | `history rm` | DAEMON | Remove build records |
-| `history trace` | NOT_YET | trace serves the trace viewer on 127.0.0.1 of whichever machine runs it, so forwarded it binds a port on the server and prints a URL no browser here can open — it wants the tunnel Ulak already builds for Compose, which is not wired to it yet |
+| `history trace` | TRACE_TUNNEL | Show the OpenTelemetry trace of a build record |
 | `imagetools` | NAMESPACE | namespace only |
 | `imagetools create` | DAEMON | Create a new image based on source images |
 | `imagetools inspect` | DAEMON | Show details of an image in the registry |
@@ -203,8 +205,8 @@ These commands run in the daemon and forward cleanly, all but a flag or two each
 | `install` | LOCAL_ONLY | install and uninstall rewrite the `docker builder` alias in ~/.docker/config.json on whichever machine runs them, so forwarded they would edit the SERVER's client config and leave this one alone — which is nobody's intent. Buildx 0.33.0 calls both deprecated in any case: type `docker buildx` directly |
 | `ls` | DAEMON | List builder instances |
 | `policy` | NAMESPACE | namespace only |
-| `policy eval` | NOT_YET | `policy eval` takes a local source and reads the `.rego` policy file beside its Dockerfile, and `policy test` takes a local test path — the same footprint `build` already syncs, not yet wired to these two |
-| `policy test` | NOT_YET | `policy eval` takes a local source and reads the `.rego` policy file beside its Dockerfile, and `policy test` takes a local test path — the same footprint `build` already syncs, not yet wired to these two |
+| `policy eval` | POLICY_SYNC | Evaluate a policy |
+| `policy test` | POLICY_SYNC | Test a policy |
 | `prune` | DAEMON | Remove build cache |
 | `rm` | DAEMON | Remove one or more builder instances |
 | `stop` | DAEMON | Stop builder instance |
@@ -238,7 +240,7 @@ These commands run in the daemon and forward cleanly, all but a flag or two each
 | `history ls` | DAEMON | List build records |
 | `history open` | LOCAL_ONLY | this reaches into Docker Desktop, which runs on THIS machine and not on the server; run it with plain `docker` here |
 | `history rm` | DAEMON | Remove build records |
-| `history trace` | NOT_YET | trace serves the trace viewer on 127.0.0.1 of whichever machine runs it, so forwarded it binds a port on the server and prints a URL no browser here can open — it wants the tunnel Ulak already builds for Compose, which is not wired to it yet |
+| `history trace` | TRACE_TUNNEL | Show the OpenTelemetry trace of a build record |
 | `imagetools` | NAMESPACE | namespace only |
 | `imagetools create` | DAEMON | Create a new image based on source images |
 | `imagetools inspect` | DAEMON | Show details of an image in the registry |
@@ -246,8 +248,8 @@ These commands run in the daemon and forward cleanly, all but a flag or two each
 | `install` | LOCAL_ONLY | install and uninstall rewrite the `docker builder` alias in ~/.docker/config.json on whichever machine runs them, so forwarded they would edit the SERVER's client config and leave this one alone — which is nobody's intent. Buildx 0.33.0 calls both deprecated in any case: type `docker buildx` directly |
 | `ls` | DAEMON | List builder instances |
 | `policy` | NAMESPACE | namespace only |
-| `policy eval` | NOT_YET | `policy eval` takes a local source and reads the `.rego` policy file beside its Dockerfile, and `policy test` takes a local test path — the same footprint `build` already syncs, not yet wired to these two |
-| `policy test` | NOT_YET | `policy eval` takes a local source and reads the `.rego` policy file beside its Dockerfile, and `policy test` takes a local test path — the same footprint `build` already syncs, not yet wired to these two |
+| `policy eval` | POLICY_SYNC | Evaluate a policy |
+| `policy test` | POLICY_SYNC | Test a policy |
 | `prune` | DAEMON | Remove build cache |
 | `rm` | DAEMON | Remove one or more builder instances |
 | `stop` | DAEMON | Stop builder instance |

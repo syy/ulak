@@ -1,0 +1,78 @@
+---
+source: crates/ulak/src/commands.rs
+expression: json
+---
+{
+  "scope": "machine",
+  "service": {
+    "agent": "/Users/x/Library/LaunchAgents/dev.ulak.plist",
+    "auto": true,
+    "installed": true,
+    "log": "/Users/x/.local/state/ulak/service/service.log",
+    "log_exists": true,
+    "next": null,
+    "pid": 4242,
+    "problem": null,
+    "running": true,
+    "state": "running",
+    "summary": "running (pid 4242, v0.4.0)",
+    "version": "0.4.0"
+  },
+  "stacks": [
+    {
+      "conflicts": [],
+      "declared_unix": 1700000000,
+      "destination": "devbox",
+      "identity": "blog",
+      "last_sync_unix": null,
+      "live": false,
+      "name": "blog",
+      "note": null,
+      "pending_deletions": 1,
+      "pulled_total": 0,
+      "reported_unix": null,
+      "state": "idle",
+      "tunnels": []
+    },
+    {
+      "conflicts": [
+        "src/a.rs",
+        "src/b.rs"
+      ],
+      "declared_unix": 1700000000,
+      "destination": "devbox",
+      "identity": "shop",
+      "last_sync_unix": 1700000050,
+      "live": true,
+      "name": "shop",
+      "note": "2 file(s) are held as sync conflicts",
+      "pending_deletions": 0,
+      "pulled_total": 3,
+      "reported_unix": 1700000100,
+      "state": "up",
+      "tunnels": [
+        {
+          "local_port": 5432,
+          "open": false,
+          "remote_port": 5432,
+          "service": "db",
+          "service_running": null
+        },
+        {
+          "local_port": 6379,
+          "open": true,
+          "remote_port": 6379,
+          "service": "cache",
+          "service_running": false
+        },
+        {
+          "local_port": 18080,
+          "open": true,
+          "remote_port": 8080,
+          "service": "web",
+          "service_running": true
+        }
+      ]
+    }
+  ]
+}

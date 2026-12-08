@@ -1,6 +1,7 @@
 //! The dashboard's long-lived work: the snapshot poller, the remote
 //! streams (`docker events`, `docker stats`, `docker logs -f`), one-shot
-//! fetches, the tasks a keypress starts, and the local state reader.
+//! fetches (an inspect, or the tail of the service's own log), the tasks
+//! a keypress starts, and the local state reader.
 //!
 //! **The UI thread never waits.** Every byte that crosses the network or
 //! a pipe crosses it here, in a worker, and comes back as a `Msg` — the
@@ -626,6 +627,24 @@ pub fn fetch(req: u64, ssh: Ssh, argv: Vec<String>, out: Sender<Msg>) {
             }
             Err(e) => Err(crate::ui::flatten(&e)),
         };
+        let _ = out.send(Msg::Fetched { req, result });
+    });
+}
+
+/// Read the tail of the background service's log on this machine, off
+/// the UI thread like every other read, and hand it back as a fetch.
+/// Each line loses its escape sequences: the text lands in cells as is.
+pub fn service_log(req: u64, lines: usize, out: Sender<Msg>) {
+    std::thread::spawn(move || {
+        let result = crate::agent::log_tail(lines)
+            .map(|bytes| {
+                String::from_utf8_lossy(&bytes)
+                    .lines()
+                    .map(crate::ansi::strip)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .map_err(|e| crate::ui::flatten(&e));
         let _ = out.send(Msg::Fetched { req, result });
     });
 }

@@ -575,7 +575,11 @@ impl Fleet {
                 touched.extend(self.watched.keys().map(|id| (id.clone(), None)));
             }
             Ok(events) => {
-                for path in events.iter().flat_map(|e| e.paths.iter()) {
+                for path in events
+                    .iter()
+                    .filter(|e| !is_read_only_event(&e.kind))
+                    .flat_map(|e| e.paths.iter())
+                {
                     for (stack, watch) in &self.watched {
                         if watch.covers(path) {
                             touched
@@ -742,6 +746,10 @@ struct Live {
     last_sync: u64,
     pulled_total: u64,
     trouble: Option<String>,
+    /// The files the last successful reconcile held as conflicts. A
+    /// failed reconcile leaves it as it was: an error proves nothing
+    /// was resolved.
+    conflicts: Vec<String>,
     /// Warnings already spoken. The service runs for weeks; saying the
     /// same thing every fifteen seconds is how a log becomes unreadable.
     said: BTreeSet<String>,
@@ -769,6 +777,8 @@ impl Live {
             last_sync: previous.as_ref().map(|s| s.last_sync_unix).unwrap_or(0),
             pulled_total: previous.as_ref().map(|s| s.pulled_total).unwrap_or(0),
             trouble: None,
+            // Until the reconcile a fresh service owes says otherwise.
+            conflicts: previous.map(|s| s.conflicts).unwrap_or_default(),
             said: BTreeSet::new(),
             watched: Vec::new(),
         }
@@ -1281,7 +1291,10 @@ impl Dest {
         }
         let Some(fp) = &m.fp else { return false };
         let doctor = crate::management::root_command(&m.project, &["doctor"]);
-        let plan = match forward::plan(fp, &doctor) {
+        // The remap rides on the job's project, so an edited layer reaches
+        // this call through `reload` → `take` like every other setting,
+        // and `covers` below compares both ends of each tunnel.
+        let plan = match forward::plan(fp, &doctor, &m.project.config.forward.remap) {
             Ok(plan) => plan,
             Err(e) => {
                 m.say(&ui::flatten(&e));
@@ -1298,19 +1311,29 @@ impl Dest {
         // blocked set matched and this returned before any probe: the
         // user quit whatever held 5432 and ulak went on reporting it as
         // NOT tunneled until the stack cycled or the service restarted.
+        //
+        // A live set that does NOT cover the plan is a change, not a death
+        // — a published port or a `[forward] remap` edit — and is said as
+        // one, so the log does not report a failure nobody had.
         let mut freed = false;
+        let mut changed = false;
         if let Some(open) = &mut m.tunnels
             && !open.died()
-            && open.covers(&plan.wanted)
         {
-            freed = open.a_blocked_port_came_free();
-            if !freed {
-                return false;
+            if open.covers(&plan.wanted) {
+                freed = open.a_blocked_port_came_free();
+                if !freed {
+                    return false;
+                }
+            } else {
+                changed = true;
             }
         }
         let stopped = m.tunnels.take().is_some_and(|t| t.was_running());
         if freed {
             m.say("a port that was busy is free again — opening the tunnels for it");
+        } else if changed {
+            m.say("the ports to forward changed — reopening the tunnels");
         } else if stopped {
             m.say("the port tunnels stopped — opening them again");
         }
@@ -1324,8 +1347,11 @@ impl Dest {
                     // announced but did not make is the failure class
                     // this product exists to remove.
                     m.say(&format!(
-                        "{} NOT tunneled ({}) — something on this machine already listens there; who: lsof -i :{}",
-                        t.local_port, t.service, t.local_port
+                        "{} NOT tunneled ({}) — something on this machine already listens there; who: lsof -i :{}{}",
+                        t.local_port,
+                        t.service,
+                        t.local_port,
+                        blocked_hint(t)
                     ));
                 }
                 m.tunnels = Some(tunnels);
@@ -1418,14 +1444,11 @@ impl Dest {
                         report.pushed, report.deleted, report.pulled
                     ));
                 }
-                if report.pending_deletions > 0 {
-                    let budget = format!("--max-delete={}", report.pending_deletions);
-                    let sync = crate::management::root_command(&m.project, &["sync", &budget]);
-                    m.trouble = Some(format!(
-                        "{} file(s) the project no longer has are still on the server (over the deletion budget) — clear them when ready: {sync}",
-                        report.pending_deletions,
-                    ));
-                }
+                m.trouble =
+                    reconcile_trouble(&report.conflicts, report.pending_deletions, |tail| {
+                        crate::management::root_command(&m.project, tail)
+                    });
+                m.conflicts = report.conflicts;
             }
             Err(e) => {
                 let msg = ui::flatten(&e);
@@ -1482,10 +1505,61 @@ impl Dest {
                     last_sync_unix: m.last_sync,
                     pulled_total: m.pulled_total,
                     note,
+                    conflicts: m.conflicts.clone(),
                 },
             );
         }
     }
+}
+
+/// The stack's own trouble after a successful reconcile, in one note.
+///
+/// A conflict leads: it is a file whose edits reach neither end, and
+/// unlike a pending deletion nothing a later sync does on its own will
+/// settle it. `ulak sync` alone does not either — it holds the file again
+/// — so the next step names what settles it first. Both facts are kept
+/// when both hold; `note` is the one sentence `stack_complaint` repeats.
+fn reconcile_trouble(
+    conflicts: &[String],
+    pending_deletions: usize,
+    root_command: impl Fn(&[&str]) -> String,
+) -> Option<String> {
+    let held = conflict_note(conflicts, &root_command(&["sync"]));
+    let pending = (pending_deletions > 0).then(|| {
+        let budget = format!("--max-delete={pending_deletions}");
+        let sync = root_command(&["sync", &budget]);
+        format!(
+            "{pending_deletions} file(s) the project no longer has are still on the server (over the deletion budget) — clear them when ready: {sync}"
+        )
+    });
+    match (held, pending) {
+        (Some(held), Some(pending)) => Some(format!("{held}; also {pending}")),
+        (held, pending) => held.or(pending),
+    }
+}
+
+/// How many conflicted files the one-sentence note names before it
+/// counts the rest; `ulak status` lists them all.
+const NAMED_CONFLICTS: usize = 3;
+
+/// One sentence for a non-empty conflict list, naming the first few.
+fn conflict_note(conflicts: &[String], sync: &str) -> Option<String> {
+    if conflicts.is_empty() {
+        return None;
+    }
+    let mut names = conflicts
+        .iter()
+        .take(NAMED_CONFLICTS)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if conflicts.len() > NAMED_CONFLICTS {
+        names.push_str(&format!(" and {} more", conflicts.len() - NAMED_CONFLICTS));
+    }
+    Some(format!(
+        "sync conflict in {} file(s): {names} — both copies are kept and neither is synced; make the local and server copies agree, then: {sync}",
+        conflicts.len()
+    ))
 }
 
 /// The probe's liveness answer, stamped onto the tunnel report the CLI
@@ -1522,6 +1596,27 @@ fn excluded_subtrees(project: &Project, fp: &Footprint) -> Vec<PathBuf> {
         })
         .chain(protected_subtrees(&fp.anchor, &rules.protect))
         .collect()
+}
+
+/// The way out of a busy local port that a plain "who holds it" misses:
+/// another local number, through `[forward] remap` — or, when a remap
+/// already chose this one, a different one.
+fn blocked_hint(t: &forward::Tunnel) -> String {
+    match t.remapped() {
+        Some(server) => format!(
+            "; it is server port {server}'s remapped local port — pick another in [forward] remap"
+        ),
+        // Ten thousand up is the convention people already use for a
+        // second Postgres (15432); past the top it is left for them.
+        None => format!(
+            "; or bring it home elsewhere: [forward] remap = {{ \"{}\" = {} }}",
+            t.remote_port,
+            match t.remote_port + 10_000 {
+                p if p <= 65_535 => p.to_string(),
+                _ => "<a free local port>".to_string(),
+            }
+        ),
+    }
 }
 
 /// The files a stack's configuration would be merged from now: the
@@ -1725,6 +1820,20 @@ fn ssh_trouble(dest: &str, stderr: &str) -> Option<String> {
     None
 }
 
+/// inotify (notify's Linux backend) also reports `IN_OPEN` and
+/// `IN_CLOSE_NOWRITE` as `EventKind::Access`. Ulak's own reconcile
+/// reads the project, so counting reads as changes makes every
+/// reconcile schedule the next one (a busy loop). `Close(Write)`
+/// (`IN_CLOSE_WRITE`) is kept because it signals a finished write.
+fn is_read_only_event(kind: &notify_debouncer_full::notify::EventKind) -> bool {
+    use notify_debouncer_full::notify::EventKind;
+    use notify_debouncer_full::notify::event::{AccessKind, AccessMode};
+    matches!(
+        kind,
+        EventKind::Access(kind) if !matches!(kind, AccessKind::Close(AccessMode::Write))
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1912,6 +2021,56 @@ mod tests {
     /// The stamp is what tells "open and answered" from "open, nobody
     /// home" — and it must not touch what `states()` decided about the
     /// port being bound at all.
+    /// A busy port's line ends with the way to bring it home elsewhere,
+    /// and a port a remap already chose points back at the remap rather
+    /// than suggesting a second one on top of it.
+    #[test]
+    fn a_busy_port_names_the_remap_that_would_bring_it_home() {
+        let tunnel = |local, remote| forward::Tunnel {
+            local_port: local,
+            connect_ip: "127.0.0.1".into(),
+            remote_port: remote,
+            service: "db".into(),
+        };
+        assert_eq!(
+            blocked_hint(&tunnel(5432, 5432)),
+            "; or bring it home elsewhere: [forward] remap = { \"5432\" = 15432 }"
+        );
+        assert!(
+            blocked_hint(&tunnel(60000, 60000)).contains("\"60000\" = <a free local port>"),
+            "a suggestion past 65535 would be refused by the config it suggests"
+        );
+        let remapped = blocked_hint(&tunnel(15432, 5432));
+        assert!(
+            remapped.contains("server port 5432's remapped local port")
+                && remapped.contains("pick another in [forward] remap"),
+            "{remapped}"
+        );
+    }
+
+    /// The remap is read from the job's own project, so an edited layer
+    /// reaches the plan the same way every other setting does: `reload`
+    /// rebuilds the job, `take` hands it over, and `covers` compares both
+    /// ends of each tunnel. Pinned on the source because the path runs
+    /// through a live ssh worker.
+    #[test]
+    fn the_tunnel_plan_reads_the_remap_from_the_job_it_was_handed() {
+        let mine = include_str!("service.rs");
+        let at = mine.find("    fn tunnel(&mut self").expect("tunnel exists");
+        let body = &mine[at..][..mine[at..].find("\n    }\n").expect("tunnel ends")];
+        assert!(
+            body.contains("forward::plan(fp, &doctor, &m.project.config.forward.remap)"),
+            "the plan must take the remap of the project `take` just installed"
+        );
+        let plan = body.find("forward::plan(").expect("plan");
+        let covers = body.find("open.covers(&plan.wanted)").expect("covers");
+        assert!(plan < covers, "the comparison must see the remapped plan");
+        assert!(
+            body.contains("changed = true") && body.contains("the ports to forward changed"),
+            "a set rebuilt for a new plan is a change, not \"the tunnels stopped\""
+        );
+    }
+
     #[test]
     fn an_open_tunnel_for_a_service_nobody_started_is_stamped_not_dressed_up() {
         let mut tunnels = vec![
@@ -1920,18 +2079,21 @@ mod tests {
                 service: "started".into(),
                 open: true,
                 service_running: None,
+                remote_port: None,
             },
             crate::intent::TunnelState {
                 port: 18083,
                 service: "later".into(),
                 open: true,
                 service_running: None,
+                remote_port: None,
             },
             crate::intent::TunnelState {
                 port: 5432,
                 service: "started".into(),
                 open: false,
                 service_running: None,
+                remote_port: None,
             },
         ];
         let running: BTreeSet<String> = ["started".to_string()].into();
@@ -2095,5 +2257,84 @@ mod tests {
         assert!(!watch.covers(Path::new("/p/logs")));
         assert!(watch.covers(Path::new("/p/logs2/output.txt")));
         assert!(watch.covers(Path::new("/p/src/main.rs")));
+    }
+
+    fn root(tail: &[&str]) -> String {
+        format!("ulak {} shop", tail.join(" "))
+    }
+
+    /// A reconcile that held files is a success with trouble: the note
+    /// names the count, the first files and what settles them, and a
+    /// clean reconcile clears it.
+    #[test]
+    fn a_held_conflict_becomes_the_stacks_note_and_a_clean_reconcile_clears_it() {
+        let conflicts: Vec<String> = ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs"]
+            .map(String::from)
+            .to_vec();
+        let note = reconcile_trouble(&conflicts, 0, root).expect("a conflict is trouble");
+        assert!(
+            note.starts_with("sync conflict in 5 file(s): a.rs, b.rs, c.rs and 2 more"),
+            "{note}"
+        );
+        assert!(
+            note.contains("make the local and server copies agree")
+                && note.ends_with("then: ulak sync shop"),
+            "a bare sync holds the file again, so the step that settles it comes first: {note}"
+        );
+        assert!(
+            !note.starts_with(STACK_DOWN),
+            "`up` must not swallow it as the stopped-stack note"
+        );
+        let one = reconcile_trouble(&["only.rs".to_string()], 0, root).unwrap();
+        assert!(
+            one.starts_with("sync conflict in 1 file(s): only.rs — "),
+            "{one}"
+        );
+
+        assert_eq!(reconcile_trouble(&[], 0, root), None);
+        let pending = reconcile_trouble(&[], 2, root).unwrap();
+        assert!(
+            pending.starts_with("2 file(s) the project no longer has")
+                && pending.ends_with("ulak sync --max-delete=2 shop"),
+            "{pending}"
+        );
+        let both = reconcile_trouble(&conflicts[..1], 2, root).unwrap();
+        assert!(
+            both.starts_with("sync conflict in 1 file(s): a.rs")
+                && both.contains("; also 2 file(s) the project no longer has"),
+            "neither fact hides the other: {both}"
+        );
+    }
+
+    #[test]
+    fn read_only_access_events_are_ignored_while_writes_and_mutations_pass() {
+        use notify_debouncer_full::notify::EventKind;
+        use notify_debouncer_full::notify::event::{
+            AccessKind, AccessMode, CreateKind, ModifyKind, RemoveKind,
+        };
+
+        // inotify emits these when Ulak itself reads or hashes the tree.
+        assert!(is_read_only_event(&EventKind::Access(AccessKind::Any)));
+        assert!(is_read_only_event(&EventKind::Access(AccessKind::Read)));
+        assert!(is_read_only_event(&EventKind::Access(AccessKind::Open(
+            AccessMode::Any
+        ))));
+        assert!(is_read_only_event(&EventKind::Access(AccessKind::Open(
+            AccessMode::Read
+        ))));
+        assert!(is_read_only_event(&EventKind::Access(AccessKind::Close(
+            AccessMode::Read
+        ))));
+        assert!(is_read_only_event(&EventKind::Access(AccessKind::Close(
+            AccessMode::Any
+        ))));
+
+        // Finished writes and real filesystem mutations must still trigger a sync.
+        assert!(!is_read_only_event(&EventKind::Access(AccessKind::Close(
+            AccessMode::Write
+        ))));
+        assert!(!is_read_only_event(&EventKind::Modify(ModifyKind::Any)));
+        assert!(!is_read_only_event(&EventKind::Create(CreateKind::File)));
+        assert!(!is_read_only_event(&EventKind::Remove(RemoveKind::File)));
     }
 }

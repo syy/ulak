@@ -1,6 +1,10 @@
 //! The daily pair: status / clean. Each stays a thin composition of the
 //! tested building blocks.
 //!
+//! `status --json` answers in the same three scopes from the same reads,
+//! through pure builders (`stack_json`). It keeps the report's rule about
+//! history: a stack nobody left up lists no tunnels.
+//!
 //! `dev` used to live here, and with it a `Babysat` machine that watched
 //! background children for an unexpected death. Both are gone. The work
 //! moved into the service, and the babysitting moved into the thing that
@@ -18,6 +22,7 @@
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
+use serde::Serialize;
 
 use crate::compose;
 use crate::config::{self, Bound};
@@ -264,10 +269,53 @@ fn fleet_detail(status: Option<&crate::intent::Status>, s: &ui::Style) -> String
     if shut > 0 {
         out.push_str(&format!("{} · {shut} not tunneled{}", s.red, s.off));
     }
+    if !st.conflicts.is_empty() {
+        out.push_str(&format!(
+            "{} · {} sync conflict(s){}",
+            s.red,
+            st.conflicts.len(),
+            s.off
+        ));
+    }
     if let Some(note) = &st.note {
         out.push_str(&format!("\n       {}{note}{}", s.dim, s.off));
     }
     out
+}
+
+/// How many conflicted files `status` lists before it counts the rest.
+const LISTED_CONFLICTS: usize = 10;
+
+/// The `conflicts` rows of `status`: every held file up to a bound, under
+/// one label, so the note's "a.rs, b.rs and 4 more" has its full answer
+/// one line down. Nothing at all when nothing is held.
+fn conflict_lines(conflicts: &[String], s: &ui::Style) -> Vec<String> {
+    let mut lines: Vec<String> = conflicts
+        .iter()
+        .take(LISTED_CONFLICTS)
+        .enumerate()
+        .map(|(i, path)| {
+            let label = if i == 0 {
+                format!("{}conflicts{} ", s.bold, s.off)
+            } else {
+                " ".repeat("conflicts ".len())
+            };
+            format!(
+                "{label}{}{path}{}   {}(both copies kept){}",
+                s.red, s.off, s.dim, s.off
+            )
+        })
+        .collect();
+    if conflicts.len() > LISTED_CONFLICTS {
+        lines.push(format!(
+            "{}{}+{} more{}",
+            " ".repeat("conflicts ".len()),
+            s.dim,
+            conflicts.len() - LISTED_CONFLICTS,
+            s.off
+        ));
+    }
+    lines
 }
 
 /// One open tunnel as `status` lists it. A function rather than the
@@ -277,15 +325,28 @@ fn fleet_detail(status: Option<&crate::intent::Status>, s: &ui::Style) -> String
 /// here, where the expectation is created, because the `compose ps` a
 /// few lines down shows that service missing and one screen must not
 /// contradict itself. `None` is an older service's report and renders
-/// as it always did.
+/// as it always did. A port `[forward] remap` moved names the server's
+/// port after the service, the one number the local side no longer says.
 fn tunnel_line(t: &crate::intent::TunnelState, s: &ui::Style) -> String {
     let nobody = match t.service_running {
         Some(false) => format!("   {}(no container is running for it){}", s.dim, s.off),
         _ => String::new(),
     };
+    let server = t.remote_port.map(|p| format!(":{p}")).unwrap_or_default();
     format!(
-        "localhost:{} {}→{} {}{nobody}",
+        "localhost:{} {}→{} {}{server}{nobody}",
         t.port, s.dim, s.off, t.service
+    )
+}
+
+/// One port that could not be taken, as `status` warns about it: the
+/// LOCAL number is what `lsof` must be asked about, and a remapped one
+/// also names the server port it was meant to reach.
+fn blocked_line(t: &crate::intent::TunnelState) -> String {
+    let server = t.remote_port.map(|p| format!(":{p}")).unwrap_or_default();
+    format!(
+        "{} NOT tunneled ({}{server}) — who holds it: lsof -i :{}",
+        t.port, t.service, t.port
     )
 }
 
@@ -296,24 +357,32 @@ fn finish_fleet(health: crate::agent::Health) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-pub fn status(globals: &[String], stack: Option<&str>) -> Result<ExitCode> {
+pub fn status(globals: &[String], stack: Option<&str>, json: bool) -> Result<ExitCode> {
     // Typed anywhere else, this is not a mistake to correct. The answer
     // to "these workspaces pile up" is not a TTL, it is being able to SEE
     // them — and seeing them must not need a new
     // command, because the question is the same one: what is going on?
     let selected = match crate::management::locate(globals, "status", &[], stack)? {
         crate::management::Context::Project(selected) => selected,
+        crate::management::Context::Several(several) if json => return here_json(&several),
         crate::management::Context::Several(several) => return here(&several),
+        crate::management::Context::Workspace(_) | crate::management::Context::Outside if json => {
+            return fleet_json();
+        }
         crate::management::Context::Workspace(_) | crate::management::Context::Outside => {
             return fleet();
         }
     };
+    let bound = config::bind_located(*selected)?;
+    if json {
+        return one_json(bound);
+    }
     let Bound {
         project,
         ssh,
         dest,
         footprint,
-    } = config::bind_located(*selected)?;
+    } = bound;
     let s = ui::style_stdout();
     // The name `ulak status <name>` takes leads, rather than the workspace
     // directory's name: one checkout can hold several stacks, and naming
@@ -416,13 +485,13 @@ pub fn status(globals: &[String], stack: Option<&str>) -> Result<ExitCode> {
                 println!("{}", tunnel_line(t, &s));
             }
             for t in st.tunnels.iter().filter(|t| !t.open) {
-                ui::warn(&format!(
-                    "{} NOT tunneled ({}) — who holds it: lsof -i :{}",
-                    t.port, t.service, t.port
-                ));
+                ui::warn(&blocked_line(t));
             }
             if let Some(note) = &st.note {
                 ui::warn(note);
+            }
+            for line in conflict_lines(&st.conflicts, &s) {
+                println!("{line}");
             }
         }
     }
@@ -440,32 +509,9 @@ pub fn status(globals: &[String], stack: Option<&str>) -> Result<ExitCode> {
         );
     }
 
-    // `ps` without -a shows RUNNING containers only, so a stopped stack
-    // printed nothing but a column header (73 bytes, exit 0) and "never
-    // started", "shut down cleanly" and "crashed 43 hours ago" all
-    // looked identical. `-a` shows them; the state roll-up underneath
-    // answers the question at a glance. Both travel in ONE round trip,
-    // and the count comes from the engine's own label filter so it needs
-    // no compose model at all.
-    let script = format!(
-        "if [ -d {dir} ]; then echo ULAK_WORKSPACE_OK; else echo ULAK_WORKSPACE_MISSING; fi\n\
-         (cd {dir} 2>/dev/null && docker compose -p {id} ps -a) 2>&1\n\
-         echo '==ULAK:states=='\n\
-         docker ps -a --filter {label} --format '{{{{.State}}}}' 2>/dev/null || echo NO_ENGINE\n\
-         echo '==ULAK:disk=='\n\
-         df -Pk \"$HOME\" 2>/dev/null | tail -1\n",
-        dir = sh_quote(&project.remote_dir()),
-        id = sh_quote(&identity),
-        label = sh_quote(&format!("label=com.docker.compose.project={identity}")),
-    );
-    let out = ssh.run_checked(&script, "reading server status")?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let (ps_part, rest) = text
-        .split_once("==ULAK:states==")
-        .unwrap_or((text.as_ref(), ""));
-    let (states_part, disk_part) = rest.split_once("==ULAK:disk==").unwrap_or((rest, ""));
+    let probe = Probe::ask(&project, &ssh, &identity)?;
 
-    if ps_part.contains("ULAK_WORKSPACE_MISSING") {
+    if probe.missing {
         println!();
         let sync = crate::management::root_command(&project, &["sync"]);
         ui::warn(&format!(
@@ -474,10 +520,10 @@ pub fn status(globals: &[String], stack: Option<&str>) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     println!();
-    for line in ps_part.lines().filter(|l| *l != "ULAK_WORKSPACE_OK") {
+    for line in &probe.ps {
         println!("{line}");
     }
-    match summarize_states(states_part) {
+    match summarize_states(&probe.states) {
         Stack::Counts(line) => println!("{}{line}{}", s.dim, s.off),
         Stack::Absent => {
             ui::warn(
@@ -499,12 +545,7 @@ pub fn status(globals: &[String], stack: Option<&str>) -> Result<ExitCode> {
         let sync = crate::management::root_command(&project, &["sync", &budget]);
         ui::dim(&format!("clear them: {sync}"));
     }
-    if let Some(gb) = disk_part
-        .split_whitespace()
-        .nth(3)
-        .and_then(|kb| kb.parse::<u64>().ok())
-        .map(|kb| kb / (1024 * 1024))
-    {
+    if let Some(gb) = probe.disk_free_gb {
         if gb < 10 {
             ui::warn(&format!(
                 "server disk low: {gb}G free — free space: ssh {dest} 'docker system prune'"
@@ -514,6 +555,282 @@ pub fn status(globals: &[String], stack: Option<&str>) -> Result<ExitCode> {
             println!("{}disk{}      {gb}G free on the server", s.bold, s.off);
         }
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+// ─── status --json ──────────────────────────────────────────────────
+
+/// `ulak status --json`: the same three scopes as the report, as data.
+/// Everything but `detail.remote` is read from local files, like the
+/// report; one stack also takes the report's one round trip. Keys are
+/// sorted by `ui::print_json`, lists here.
+#[derive(Debug, Serialize)]
+struct StatusJson {
+    /// `machine` (outside a project), `directory` (several stacks
+    /// declared here) or `stack` (one).
+    scope: &'static str,
+    service: crate::agent::Report,
+    /// Sorted by name, then server.
+    stacks: Vec<StackJson>,
+    /// Other live stacks on this machine; absent in the machine scope,
+    /// whose `stacks` are all of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    others_live: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<Detail>,
+}
+
+/// One stack, as every scope lists it.
+#[derive(Debug, PartialEq, Serialize)]
+struct StackJson {
+    /// What `ulak status <name>` takes.
+    name: String,
+    identity: String,
+    destination: String,
+    live: bool,
+    /// `idle`, `compose_missing`, `unreported`, or the service's last
+    /// link word: `up`, `down`, `blocked`.
+    state: String,
+    /// Its Compose files, in the directory scope.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    files: Option<String>,
+    /// When it was last declared up or down.
+    declared_unix: u64,
+    /// When the service last reported on it; null when it never has.
+    reported_unix: Option<u64>,
+    last_sync_unix: Option<u64>,
+    pulled_total: u64,
+    /// Only while live: a stopped stack's last report is history, and
+    /// listing its ports would announce ports nobody holds.
+    tunnels: Vec<TunnelJson>,
+    conflicts: Vec<String>,
+    note: Option<String>,
+    /// Files the project no longer has that are still on the server;
+    /// null when its declaration no longer rebuilds.
+    pending_deletions: Option<usize>,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+struct TunnelJson {
+    local_port: u32,
+    /// The server's published port; differs from `local_port` only when
+    /// `[forward] remap` moved it.
+    remote_port: u32,
+    service: String,
+    /// False: the local port is held by something else.
+    open: bool,
+    /// Whether a container was running behind it at the last probe;
+    /// null from a service too old to say.
+    service_running: Option<bool>,
+}
+
+/// One stack's row, apart from every read. The same rules as the
+/// report's `row_detail` and `fleet_detail`.
+fn stack_json(
+    name: String,
+    desired: &crate::intent::Desired,
+    rebuilds: bool,
+    status: Option<&crate::intent::Status>,
+    pending_deletions: Option<usize>,
+    files: Option<String>,
+) -> StackJson {
+    let state = match (rebuilds, desired.live, status) {
+        (false, _, _) => "compose_missing".to_string(),
+        (true, false, _) => "idle".to_string(),
+        (true, true, None) => "unreported".to_string(),
+        (true, true, Some(st)) => st.connection.clone(),
+    };
+    let current = status.filter(|_| desired.live);
+    let mut tunnels: Vec<TunnelJson> = current
+        .map(|st| {
+            st.tunnels
+                .iter()
+                .map(|t| TunnelJson {
+                    local_port: t.port,
+                    remote_port: t.remote_port.unwrap_or(t.port),
+                    service: t.service.clone(),
+                    open: t.open,
+                    service_running: t.service_running,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    tunnels.sort_by(|a, b| (a.local_port, &a.service).cmp(&(b.local_port, &b.service)));
+    let mut conflicts = current.map(|st| st.conflicts.clone()).unwrap_or_default();
+    conflicts.sort();
+    StackJson {
+        name,
+        identity: desired.identity.clone(),
+        destination: desired.destination.clone(),
+        live: desired.live,
+        state,
+        files,
+        declared_unix: desired.updated_unix,
+        reported_unix: status.map(|st| st.updated_unix),
+        last_sync_unix: status.map(|st| st.last_sync_unix).filter(|&t| t > 0),
+        pulled_total: status.map_or(0, |st| st.pulled_total),
+        tunnels,
+        conflicts,
+        note: current.and_then(|st| st.note.clone()),
+        pending_deletions,
+    }
+}
+
+fn sorted(mut stacks: Vec<StackJson>) -> Vec<StackJson> {
+    stacks.sort_by(|a, b| (&a.name, &a.destination).cmp(&(&b.name, &b.destination)));
+    stacks
+}
+
+fn fleet_json() -> Result<ExitCode> {
+    let catalog = crate::intent::catalog();
+    let stacks = catalog
+        .iter()
+        .map(|(id, desired)| {
+            let rebuilt = desired.rebuild_for_stack(id).ok();
+            let pending = rebuilt.as_ref().map(|r| {
+                crate::invocation::pending_deletions(
+                    &r.workspace_key.state_key(&desired.destination),
+                )
+            });
+            stack_json(
+                crate::management::selector_in(&catalog, desired),
+                desired,
+                rebuilt.is_some(),
+                crate::intent::read_status(id).as_ref(),
+                pending,
+                None,
+            )
+        })
+        .collect();
+    ui::print_json(&StatusJson {
+        scope: "machine",
+        service: crate::agent::report(None),
+        stacks: sorted(stacks),
+        others_live: None,
+        detail: None,
+    })?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn here_json(several: &crate::management::Several) -> Result<ExitCode> {
+    let listed = several.listed();
+    let stacks = listed
+        .iter()
+        .map(|stack| {
+            stack_json(
+                stack.selector.clone(),
+                stack.desired,
+                true,
+                crate::intent::read_status(stack.stack_id).as_ref(),
+                Some(crate::invocation::pending_deletions(&stack.state_key())),
+                Some(stack.files.clone()),
+            )
+        })
+        .collect();
+    let others = crate::intent::catalog()
+        .iter()
+        .filter(|(id, d)| d.live && !listed.iter().any(|stack| stack.stack_id == id))
+        .count();
+    ui::print_json(&StatusJson {
+        scope: "directory",
+        service: crate::agent::report(None),
+        stacks: sorted(stacks),
+        others_live: Some(others),
+        detail: None,
+    })?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The one stack's workspace, as the report's header lines show it.
+#[derive(Debug, Serialize)]
+struct Detail {
+    local: String,
+    compose: String,
+    /// Only when it differs from `local`.
+    anchor: Option<String>,
+    syncs: Syncs,
+    workspace: String,
+    remote: Remote,
+}
+
+#[derive(Debug, Serialize)]
+struct Syncs {
+    dirs: usize,
+    files: usize,
+    server_refs: usize,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+struct Remote {
+    workspace_exists: bool,
+    /// Null when the engine did not answer; all zero when nothing
+    /// carries the project's label.
+    containers: Option<Containers>,
+    disk_free_gb: Option<u64>,
+}
+
+impl Remote {
+    fn of(probe: &Probe) -> Remote {
+        Remote {
+            workspace_exists: !probe.missing,
+            containers: (!probe.missing)
+                .then(|| count_states(&probe.states))
+                .flatten(),
+            disk_free_gb: probe.disk_free_gb,
+        }
+    }
+}
+
+fn one_json(bound: Bound) -> Result<ExitCode> {
+    let Bound {
+        project,
+        ssh,
+        dest,
+        footprint,
+    } = bound;
+    let identity = project.compose_identity();
+    let id = crate::intent::stack_id(&dest, &identity);
+    // Never declared: described as the idle stack it would be, so the
+    // shape does not change with history.
+    let desired = crate::intent::read_desired(&id).unwrap_or_else(|| crate::intent::Desired {
+        updated_unix: 0,
+        ..crate::intent::Desired::of(&project, &dest, &identity, false)
+    });
+    let stack = stack_json(
+        identity.clone(),
+        &desired,
+        true,
+        crate::intent::read_status(&id).as_ref(),
+        Some(crate::invocation::pending_deletions(
+            &project.state_key(&dest),
+        )),
+        None,
+    );
+    let others = crate::intent::catalog()
+        .iter()
+        .filter(|(other, d)| d.live && *other != id)
+        .count();
+    let probe = Probe::ask(&project, &ssh, &identity)?;
+    let detail = Detail {
+        local: project.inv.project_dir.display().to_string(),
+        compose: project.inv.flags_line(),
+        anchor: (project.anchor != project.inv.project_dir)
+            .then(|| project.anchor.display().to_string()),
+        syncs: Syncs {
+            dirs: footprint.sync_dirs().len(),
+            files: footprint.entries.iter().filter(|e| !e.is_dir).count(),
+            server_refs: footprint.server_refs.len(),
+        },
+        workspace: project.remote_dir_shown(),
+        remote: Remote::of(&probe),
+    };
+    ui::print_json(&StatusJson {
+        scope: "stack",
+        service: crate::agent::report(None),
+        stacks: vec![stack],
+        others_live: Some(others),
+        detail: Some(detail),
+    })?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -549,18 +866,15 @@ enum Stack {
 }
 
 fn summarize_states(states: &str) -> Stack {
-    if states.contains("NO_ENGINE") {
+    let Some(Containers {
+        total,
+        running,
+        exited,
+        other,
+    }) = count_states(states)
+    else {
         return Stack::Unknown;
-    }
-    let (mut running, mut exited, mut other) = (0usize, 0usize, 0usize);
-    for word in states.split_whitespace() {
-        match word {
-            "running" => running += 1,
-            "exited" | "dead" => exited += 1,
-            _ => other += 1, // created, restarting, paused, removing
-        }
-    }
-    let total = running + exited + other;
+    };
     if total == 0 {
         return Stack::Absent;
     }
@@ -569,6 +883,88 @@ fn summarize_states(states: &str) -> Stack {
         line.push_str(&format!(", {other} in between"));
     }
     Stack::Counts(line)
+}
+
+/// The engine's `.State` words, counted. `None` when the engine did not
+/// answer — not zero containers, which is `Stack::Absent`'s sentence.
+fn count_states(states: &str) -> Option<Containers> {
+    if states.contains("NO_ENGINE") {
+        return None;
+    }
+    let mut c = Containers::default();
+    for word in states.split_whitespace() {
+        match word {
+            "running" => c.running += 1,
+            "exited" | "dead" => c.exited += 1,
+            _ => c.other += 1, // created, restarting, paused, removing
+        }
+    }
+    c.total = c.running + c.exited + c.other;
+    Some(c)
+}
+
+#[derive(Debug, Default, PartialEq, Serialize)]
+struct Containers {
+    total: usize,
+    running: usize,
+    exited: usize,
+    /// Created, restarting, paused, removing: "in between".
+    other: usize,
+}
+
+/// What one round trip to the server says about one stack: the
+/// workspace, `compose ps -a`, the containers' states and free disk.
+#[derive(Debug, PartialEq)]
+struct Probe {
+    missing: bool,
+    /// `compose ps -a` as the server printed it.
+    ps: Vec<String>,
+    states: String,
+    disk_free_gb: Option<u64>,
+}
+
+impl Probe {
+    /// `ps` without -a shows RUNNING containers only, so a stopped stack
+    /// printed nothing but a column header (73 bytes, exit 0) and "never
+    /// started", "shut down cleanly" and "crashed 43 hours ago" all
+    /// looked identical. `-a` shows them; the state roll-up underneath
+    /// answers the question at a glance. Both travel in ONE round trip,
+    /// and the count comes from the engine's own label filter so it needs
+    /// no compose model at all.
+    fn ask(project: &config::Project, ssh: &crate::ssh::Ssh, identity: &str) -> Result<Probe> {
+        let script = format!(
+            "if [ -d {dir} ]; then echo ULAK_WORKSPACE_OK; else echo ULAK_WORKSPACE_MISSING; fi\n\
+             (cd {dir} 2>/dev/null && docker compose -p {id} ps -a) 2>&1\n\
+             echo '==ULAK:states=='\n\
+             docker ps -a --filter {label} --format '{{{{.State}}}}' 2>/dev/null || echo NO_ENGINE\n\
+             echo '==ULAK:disk=='\n\
+             df -Pk \"$HOME\" 2>/dev/null | tail -1\n",
+            dir = sh_quote(&project.remote_dir()),
+            id = sh_quote(identity),
+            label = sh_quote(&format!("label=com.docker.compose.project={identity}")),
+        );
+        let out = ssh.run_checked(&script, "reading server status")?;
+        Ok(Probe::parse(&String::from_utf8_lossy(&out.stdout)))
+    }
+
+    fn parse(text: &str) -> Probe {
+        let (ps_part, rest) = text.split_once("==ULAK:states==").unwrap_or((text, ""));
+        let (states_part, disk_part) = rest.split_once("==ULAK:disk==").unwrap_or((rest, ""));
+        Probe {
+            missing: ps_part.contains("ULAK_WORKSPACE_MISSING"),
+            ps: ps_part
+                .lines()
+                .filter(|l| *l != "ULAK_WORKSPACE_OK")
+                .map(str::to_string)
+                .collect(),
+            states: states_part.to_string(),
+            disk_free_gb: disk_part
+                .split_whitespace()
+                .nth(3)
+                .and_then(|kb| kb.parse::<u64>().ok())
+                .map(|kb| kb / (1024 * 1024)),
+        }
+    }
 }
 
 // ─── clean ──────────────────────────────────────────────────────────
@@ -1040,6 +1436,7 @@ mod tests {
             service: "later".into(),
             open: true,
             service_running: Some(false),
+            remote_port: None,
         };
         let line = tunnel_line(&t, &plain());
         assert!(line.starts_with("localhost:18083"), "{line}");
@@ -1057,6 +1454,71 @@ mod tests {
         );
     }
 
+    /// A remapped port says the server's number after the service; a
+    /// plain one reads exactly as it always did.
+    #[test]
+    fn a_remapped_port_names_the_server_port_and_a_plain_one_is_unchanged() {
+        let mut t = crate::intent::TunnelState {
+            port: 5432,
+            service: "db".into(),
+            open: true,
+            service_running: Some(true),
+            remote_port: None,
+        };
+        assert_eq!(tunnel_line(&t, &plain()), "localhost:5432 → db");
+        t.port = 15432;
+        t.remote_port = Some(5432);
+        assert_eq!(tunnel_line(&t, &plain()), "localhost:15432 → db:5432");
+        t.service_running = Some(false);
+        assert_eq!(
+            tunnel_line(&t, &plain()),
+            "localhost:15432 → db:5432   (no container is running for it)"
+        );
+
+        t.open = false;
+        assert_eq!(
+            blocked_line(&t),
+            "15432 NOT tunneled (db:5432) — who holds it: lsof -i :15432"
+        );
+        t.remote_port = None;
+        t.port = 5432;
+        assert_eq!(
+            blocked_line(&t),
+            "5432 NOT tunneled (db) — who holds it: lsof -i :5432"
+        );
+    }
+
+    /// Held files are listed by name under one label and bounded; the
+    /// fleet row counts them. With none held neither says a word, so a
+    /// healthy stack reads exactly as it did.
+    #[test]
+    fn status_lists_held_conflicts_and_says_nothing_without_them() {
+        let plain = plain();
+        assert!(conflict_lines(&[], &plain).is_empty());
+        let two = ["src/a.rs".to_string(), "web/b.ts".to_string()];
+        assert_eq!(
+            conflict_lines(&two, &plain),
+            [
+                "conflicts src/a.rs   (both copies kept)",
+                "          web/b.ts   (both copies kept)",
+            ]
+        );
+        let many: Vec<String> = (0..13).map(|i| format!("f{i:02}")).collect();
+        let lines = conflict_lines(&many, &plain);
+        assert_eq!(lines.len(), LISTED_CONFLICTS + 1);
+        assert_eq!(lines.last().map(String::as_str), Some("          +3 more"));
+
+        let mut st = crate::intent::Status {
+            connection: "up".into(),
+            ..Default::default()
+        };
+        let quiet = fleet_detail(Some(&st), &plain);
+        assert!(!quiet.contains("conflict"), "{quiet}");
+        st.conflicts = two.to_vec();
+        let line = fleet_detail(Some(&st), &plain);
+        assert!(line.contains(" · 2 sync conflict(s)"), "{line}");
+    }
+
     #[test]
     fn a_port_with_nobody_behind_it_is_not_counted_home() {
         let plain = plain();
@@ -1065,6 +1527,7 @@ mod tests {
             service: "svc".into(),
             open,
             service_running,
+            remote_port: None,
         };
         let st = crate::intent::Status {
             connection: "up".into(),
@@ -1180,5 +1643,198 @@ mod tests {
         assert!(
             row_detail(&desired, false, None, &plain()).contains("compose file it named is gone")
         );
+    }
+
+    fn desired(identity: &str, live: bool) -> crate::intent::Desired {
+        crate::intent::Desired {
+            schema: crate::intent::SCHEMA,
+            live,
+            workspace_id: "abc".into(),
+            workspace_namespace: "client-a".into(),
+            destination: "devbox".into(),
+            identity: identity.into(),
+            cwd: "/code/shop".into(),
+            argv_globals: Vec::new(),
+            compose_env: std::collections::BTreeMap::new(),
+            updated_unix: 1_700_000_000,
+        }
+    }
+
+    fn reported() -> crate::intent::Status {
+        let tunnel = |port, service: &str, remote_port, open, running| crate::intent::TunnelState {
+            port,
+            service: service.into(),
+            open,
+            service_running: running,
+            remote_port,
+        };
+        crate::intent::Status {
+            schema: crate::intent::SCHEMA,
+            updated_unix: 1_700_000_100,
+            connection: "up".into(),
+            since_unix: 1_700_000_000,
+            tunnels: vec![
+                tunnel(18080, "web", Some(8080), true, Some(true)),
+                tunnel(5432, "db", None, false, None),
+                tunnel(6379, "cache", None, true, Some(false)),
+            ],
+            last_sync_unix: 1_700_000_050,
+            pulled_total: 3,
+            note: Some("2 file(s) are held as sync conflicts".into()),
+            conflicts: vec!["src/b.rs".into(), "src/a.rs".into()],
+        }
+    }
+
+    /// A live stack's report travels whole: every tunnel with both of its
+    /// port numbers, sorted, and its conflicts sorted.
+    #[test]
+    fn a_live_stack_lists_its_tunnels_with_both_ports_and_its_conflicts() {
+        let st = reported();
+        let row = stack_json(
+            "shop".into(),
+            &desired("shop", true),
+            true,
+            Some(&st),
+            Some(2),
+            None,
+        );
+        assert_eq!(row.state, "up");
+        let ports: Vec<(u32, u32, bool)> = row
+            .tunnels
+            .iter()
+            .map(|t| (t.local_port, t.remote_port, t.open))
+            .collect();
+        assert_eq!(
+            ports,
+            vec![(5432, 5432, false), (6379, 6379, true), (18080, 8080, true)]
+        );
+        assert_eq!(row.conflicts, vec!["src/a.rs", "src/b.rs"]);
+        assert_eq!(row.pending_deletions, Some(2));
+        assert_eq!(row.last_sync_unix, Some(1_700_000_050));
+        assert!(row.note.is_some());
+    }
+
+    /// The report's rule for history, kept in the JSON: a stopped stack
+    /// announces no port, conflict or note, only when it was last seen.
+    #[test]
+    fn an_idle_stack_announces_no_ports_and_a_lost_compose_file_says_so() {
+        let st = reported();
+        let idle = stack_json(
+            "shop".into(),
+            &desired("shop", false),
+            true,
+            Some(&st),
+            Some(0),
+            None,
+        );
+        assert_eq!(idle.state, "idle");
+        assert!(idle.tunnels.is_empty() && idle.conflicts.is_empty() && idle.note.is_none());
+        assert_eq!(idle.reported_unix, Some(1_700_000_100));
+
+        let gone = stack_json(
+            "shop".into(),
+            &desired("shop", true),
+            false,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(gone.state, "compose_missing");
+        assert_eq!(gone.pending_deletions, None, "unknown is not zero");
+
+        let silent = stack_json(
+            "shop".into(),
+            &desired("shop", true),
+            true,
+            None,
+            Some(0),
+            None,
+        );
+        assert_eq!(silent.state, "unreported");
+        assert_eq!((silent.reported_unix, silent.last_sync_unix), (None, None));
+    }
+
+    /// The whole machine-scope document: keys sorted, stacks by name, no
+    /// escape codes. Generated, never hand-written.
+    #[test]
+    fn the_status_json_shape_is_pinned() {
+        let st = reported();
+        let doc = StatusJson {
+            scope: "machine",
+            service: crate::agent::Report {
+                state: "running",
+                installed: true,
+                running: true,
+                auto: true,
+                pid: Some(4242),
+                version: Some("0.4.0".into()),
+                summary: "running (pid 4242, v0.4.0)".into(),
+                problem: None,
+                next: None,
+                agent: Some("/Users/x/Library/LaunchAgents/dev.ulak.plist".into()),
+                log: Some("/Users/x/.local/state/ulak/service/service.log".into()),
+                log_exists: true,
+                stacks: None,
+            },
+            stacks: sorted(vec![
+                stack_json(
+                    "shop".into(),
+                    &desired("shop", true),
+                    true,
+                    Some(&st),
+                    Some(0),
+                    None,
+                ),
+                stack_json(
+                    "blog".into(),
+                    &desired("blog", false),
+                    true,
+                    None,
+                    Some(1),
+                    None,
+                ),
+            ]),
+            others_live: None,
+            detail: None,
+        };
+        let json = ui::json_text(&doc).unwrap();
+        assert!(!json.contains('\x1b'));
+        insta::assert_snapshot!(json);
+    }
+
+    /// One round trip's answer, read apart: the workspace marker, compose's
+    /// own table, the engine's states and the free space.
+    #[test]
+    fn the_server_probe_reads_its_three_sections() {
+        let text = "ULAK_WORKSPACE_OK\nNAME   IMAGE\nweb    nginx\n==ULAK:states==\nrunning\nexited\ncreated\n==ULAK:disk==\n/dev/sda1 100 50 20971520 50% /\n";
+        let probe = Probe::parse(text);
+        assert!(!probe.missing);
+        assert_eq!(probe.ps, vec!["NAME   IMAGE", "web    nginx"]);
+        assert_eq!(probe.disk_free_gb, Some(20));
+        assert_eq!(
+            Remote::of(&probe),
+            Remote {
+                workspace_exists: true,
+                containers: Some(Containers {
+                    total: 3,
+                    running: 1,
+                    exited: 1,
+                    other: 1
+                }),
+                disk_free_gb: Some(20),
+            }
+        );
+
+        let missing = Probe::parse("ULAK_WORKSPACE_MISSING\n==ULAK:states==\n==ULAK:disk==\n");
+        assert!(missing.missing);
+        assert_eq!(Remote::of(&missing).containers, None);
+        let no_engine =
+            Probe::parse("ULAK_WORKSPACE_OK\n==ULAK:states==\nNO_ENGINE\n==ULAK:disk==\n");
+        assert_eq!(
+            Remote::of(&no_engine).containers,
+            None,
+            "silence is not zero"
+        );
+        assert_eq!(count_states(""), Some(Containers::default()));
     }
 }

@@ -34,11 +34,36 @@ pub struct Cli {
     #[arg(long, value_name = "DIR")]
     pub project_directory: Option<String>,
 
+    /// SSH destination for this command, over ULAK_HOST and every config file
+    ///
+    /// An alias, hostname or user@hostname. Written before the command,
+    /// like the Compose globals: `ulak --host dev-box docker ps`. Not a
+    /// Compose global, and never Docker's own `--host`.
+    #[arg(long, value_name = "HOST")]
+    pub host: Option<String>,
+
     #[command(subcommand)]
     pub command: Command,
 }
 
 impl Cli {
+    /// The `--host` this command was given: before the command, or after
+    /// one that takes it too. Both spellings mean one thing, so two
+    /// different values are refused rather than one silently winning.
+    pub fn host(&self) -> Result<Option<&str>, String> {
+        let after = match &self.command {
+            Command::Doctor { host, .. } => host.as_deref(),
+            Command::Init { host_flag, .. } => host_flag.as_deref(),
+            _ => None,
+        };
+        match (self.host.as_deref(), after) {
+            (Some(before), Some(after)) if before != after => {
+                Err(format!("--host is given twice, as {before} and as {after}"))
+            }
+            (before, after) => Ok(before.or(after)),
+        }
+    }
+
     /// `--raw` on the command that was typed.
     pub fn raw(&self) -> bool {
         matches!(
@@ -83,7 +108,11 @@ pub enum Command {
     /// Create an ulak.toml for this project (optional convenience)
     Init {
         /// SSH destination to write; omit to create a template
+        #[arg(value_name = "HOST")]
         host: Option<String>,
+        /// The same destination, spelled as the root flag
+        #[arg(long = "host", value_name = "HOST", conflicts_with = "host")]
+        host_flag: Option<String>,
     },
 
     /// Preflight checks: local tools, remote server, compose file references
@@ -94,12 +123,25 @@ pub enum Command {
         /// NAME@SERVER when two servers have a stack of that name.
         #[arg(value_name = "STACK")]
         stack: Option<String>,
+        /// Check this SSH destination, even outside any project
+        ///
+        /// In a project it is the root `--host`. Outside one, doctor checks
+        /// this machine and that server for everything Ulak needs: ssh,
+        /// the Docker daemon, Compose v2, rsync, python3 and disk space.
+        #[arg(long, value_name = "HOST")]
+        host: Option<String>,
         /// Spell suggested commands in full instead of by stack name
         ///
         /// Absolute Compose files, project name and project directory:
         /// longer, but the same from any directory.
         #[arg(long)]
         raw: bool,
+        /// Print one JSON object instead of the report
+        ///
+        /// Every check with its status (pass, warn, fail or skip), the
+        /// problems with their fixes, and `ok`. The exit code is the same.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Synchronize project files with the server once
@@ -113,10 +155,11 @@ pub enum Command {
         /// NAME@SERVER when two servers have a stack of that name.
         #[arg(value_name = "STACK")]
         stack: Option<String>,
-        /// Preview uploads and remote deletions without applying them
+        /// Preview uploads, downloads, remote deletions and conflicts
         ///
-        /// Resolving the Compose model may upload temporary configuration
-        /// files to the server. Downloads are not previewed.
+        /// Compares contents on both machines without changing synchronized
+        /// files or sync state. Resolving the Compose model may upload temporary configuration
+        /// files to the server.
         #[arg(long)]
         dry_run: bool,
         /// Allow up to N server-side deletions without asking, or
@@ -124,6 +167,20 @@ pub enum Command {
         /// (overrides [sync] max_delete from the config)
         #[arg(long, value_name = "N")]
         max_delete: Option<String>,
+        /// Resolve a sync conflict by sending this machine's copy of PATH,
+        /// repeatable
+        ///
+        /// PATH is the file as the conflict warning and `ulak status` name
+        /// it. Only a file in conflict is accepted.
+        #[arg(long, value_name = "PATH")]
+        keep_local: Vec<String>,
+        /// Resolve a sync conflict by bringing the server's copy of PATH
+        /// home, repeatable
+        ///
+        /// PATH is the file as the conflict warning and `ulak status` name
+        /// it. Only a file in conflict, up to 1 MiB, is accepted.
+        #[arg(long, value_name = "PATH")]
+        keep_remote: Vec<String>,
         /// Spell suggested commands in full instead of by stack name
         ///
         /// Absolute Compose files, project name and project directory:
@@ -166,15 +223,20 @@ pub enum Command {
         /// project name and project directory, the same from any directory.
         #[arg(long)]
         raw: bool,
+        /// Print one JSON object instead of the report
+        ///
+        /// The service, and each stack's state, tunnels, conflicts and
+        /// pending deletions. For one stack it also asks the server.
+        #[arg(long)]
+        json: bool,
     },
 
-    /// Open the dashboard (beta): containers, images, volumes, networks and logs
+    /// Open the dashboard: containers, images, volumes, networks and logs
     ///
     /// A full-screen view of the server's Docker, like Docker Desktop's
     /// window, with the project you are in at the top. Start, stop,
     /// restart, delete, follow logs, open a shell or a forwarded port —
     /// destructive actions always ask first. Press ? inside for every key.
-    /// In beta: keys and layout may still change between releases.
     Ui,
 
     /// Delete the remote workspace directory (refuses while a stack still uses it)
@@ -304,10 +366,10 @@ pub enum ServiceCommand {
     /// Install (or refresh) the background service on this machine
     ///
     /// ulak does this by itself the first time you run it in a
-    /// terminal, so you rarely need it. Running it again is also how you
-    /// restart the service — after an upgrade, or once the binary has
-    /// moved. Nothing restarts by itself: that would cut somebody's `up`
-    /// in half.
+    /// terminal, so you rarely need it. Run it again once the binary has
+    /// moved, to point the service at the ulak you are typing; for an
+    /// upgrade in place, `ulak service restart` is enough. Nothing
+    /// restarts by itself: that would cut somebody's `up` in half.
     Install {
         /// Write the agent but do not start it now (it starts at your
         /// next login)
@@ -320,6 +382,41 @@ pub enum ServiceCommand {
     /// To prevent automatic installation on the next terminal command,
     /// also set [service] auto = false in the global configuration.
     Uninstall,
+
+    /// Stop the installed service and start it again
+    ///
+    /// After an upgrade, when it has stopped reporting, or to start its
+    /// log over. It runs the binary its agent names; when that is not
+    /// this ulak, it says so — `ulak service install` points it here.
+    /// Installs nothing: with no service installed, or with
+    /// [service] auto = false, it refuses and says what to run instead.
+    Restart,
+
+    /// Say whether the service is installed and running, and what it looks after
+    ///
+    /// Its pid, its agent file and log, the stacks declared on this
+    /// machine, and the command to run when it is not doing its job.
+    Status {
+        /// Print one JSON object instead of the report
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Print the installed service's log, or follow it
+    ///
+    /// What the service says while nobody is watching: tunnels it opened,
+    /// ports it could not take, files it brought back, the server it
+    /// could not reach. Only the installed service writes this log; one
+    /// run by hand prints to its own terminal.
+    Logs {
+        /// Print the last N lines first (0: none — with -f, only what
+        /// comes next)
+        #[arg(short = 'n', long = "lines", value_name = "N", default_value_t = 50)]
+        lines: usize,
+        /// Keep printing lines as the service writes them (Ctrl-C stops)
+        #[arg(short = 'f', long)]
+        follow: bool,
+    },
 }
 
 #[cfg(test)]
@@ -506,6 +603,41 @@ mod tests {
         assert_eq!(stack, None);
     }
 
+    /// Each side of a conflict is chosen per file, repeatably, and only on
+    /// `sync`; `resolve::resolution` judges the names themselves.
+    #[test]
+    fn sync_takes_repeatable_keep_local_and_keep_remote_paths() {
+        let Command::Sync {
+            keep_local,
+            keep_remote,
+            ..
+        } = parse(&[
+            "sync",
+            "--keep-local",
+            "a.rs",
+            "--keep-remote=b.rs",
+            "--keep-local",
+            "src/c.rs",
+        ])
+        .command
+        else {
+            panic!("expected sync");
+        };
+        assert_eq!(keep_local, ["a.rs", "src/c.rs"]);
+        assert_eq!(keep_remote, ["b.rs"]);
+        let Command::Sync {
+            keep_local,
+            keep_remote,
+            ..
+        } = parse(&["sync"]).command
+        else {
+            panic!("expected sync");
+        };
+        assert!(keep_local.is_empty() && keep_remote.is_empty());
+        assert!(Cli::try_parse_from(["ulak", "sync", "--keep-local"]).is_err());
+        assert!(Cli::try_parse_from(["ulak", "status", "--keep-remote", "a.rs"]).is_err());
+    }
+
     /// The full spelling is asked for on the command it changes, and only
     /// there: the default stays short.
     #[test]
@@ -527,11 +659,168 @@ mod tests {
         );
     }
 
+    /// `-f` after `service logs` is FOLLOW, the way it is after
+    /// `docker compose logs` — never the root's compose file — and `-n`
+    /// counts lines, 50 unless asked.
+    #[test]
+    fn service_logs_takes_follow_and_a_line_count_and_restart_takes_nothing() {
+        let cli = parse(&["service", "logs", "-f", "-n", "200"]);
+        assert!(cli.file.is_empty(), "-f after logs is not a compose file");
+        let Command::Service {
+            command: ServiceCommand::Logs { lines, follow },
+        } = cli.command
+        else {
+            panic!("expected service logs");
+        };
+        assert_eq!((lines, follow), (200, true));
+
+        let Command::Service {
+            command: ServiceCommand::Logs { lines, follow },
+        } = parse(&["service", "logs"]).command
+        else {
+            panic!("expected service logs");
+        };
+        assert_eq!((lines, follow), (50, false));
+
+        let Command::Service {
+            command: ServiceCommand::Logs { lines, follow },
+        } = parse(&["service", "logs", "--lines=0", "--follow"]).command
+        else {
+            panic!("expected service logs");
+        };
+        assert_eq!((lines, follow), (0, true));
+
+        for refused in [
+            ["ulak", "service", "logs", "-n", "-3"].as_slice(),
+            &["ulak", "service", "logs", "--lines", "many"],
+            &["ulak", "service", "restart", "--now"],
+        ] {
+            assert!(Cli::try_parse_from(refused).is_err(), "{refused:?}");
+        }
+        assert!(matches!(
+            parse(&["service", "restart"]).command,
+            Command::Service {
+                command: ServiceCommand::Restart
+            }
+        ));
+    }
+
     /// `--forget-destination` selects by server, so a stack name beside it
     /// would be a second, contradicting answer.
     #[test]
     fn clean_takes_a_stack_or_a_destination_to_forget_but_not_both() {
         let refused = Cli::try_parse_from(["ulak", "clean", "shop", "--forget-destination", "old"]);
         assert!(refused.is_err(), "both were accepted");
+    }
+
+    /// `--json` belongs to the reporting commands, off unless asked.
+    #[test]
+    fn status_doctor_and_service_status_take_json() {
+        let Command::Status { json, stack, .. } = parse(&["status", "--json", "shop"]).command
+        else {
+            panic!("expected status");
+        };
+        assert_eq!((json, stack.as_deref()), (true, Some("shop")));
+        let Command::Doctor { json, .. } = parse(&["doctor", "--json"]).command else {
+            panic!("expected doctor");
+        };
+        assert!(json);
+        let Command::Doctor { json, .. } = parse(&["doctor"]).command else {
+            panic!("expected doctor");
+        };
+        assert!(!json);
+        for (argv, want) in [
+            (["service", "status"].as_slice(), false),
+            (&["service", "status", "--json"], true),
+        ] {
+            let Command::Service {
+                command: ServiceCommand::Status { json },
+            } = parse(argv).command
+            else {
+                panic!("expected service status");
+            };
+            assert_eq!(json, want, "{argv:?}");
+        }
+        assert!(Cli::try_parse_from(["ulak", "sync", "--json"]).is_err());
+    }
+
+    /// `--host` is ours before the command, never a Compose global, and
+    /// `doctor` and `init` take it after themselves too; one value typed
+    /// twice is fine, two different ones are refused.
+    #[test]
+    fn host_is_a_root_flag_and_doctor_and_init_take_it_too() {
+        let cli = parse(&["--host", "me@dev-box", "status"]);
+        assert_eq!(cli.host(), Ok(Some("me@dev-box")));
+        assert!(cli.globals().is_empty(), "--host is not a Compose global");
+
+        let cli = parse(&["-f", "a.yaml", "--host=box", "docker", "ps"]);
+        assert_eq!(cli.host(), Ok(Some("box")));
+        assert_eq!(cli.globals(), vec!["-f", "a.yaml"]);
+
+        assert_eq!(parse(&["doctor", "--host", "box"]).host(), Ok(Some("box")));
+        assert_eq!(
+            parse(&["doctor", "--json", "--host", "box"]).host(),
+            Ok(Some("box"))
+        );
+        assert_eq!(
+            parse(&["--host", "box", "doctor", "--host", "box"]).host(),
+            Ok(Some("box"))
+        );
+        assert!(
+            parse(&["--host", "one", "doctor", "--host", "two"])
+                .host()
+                .is_err()
+        );
+        assert_eq!(parse(&["doctor"]).host(), Ok(None));
+
+        // `init <host>` stays positional; `init --host` is the same line.
+        let Command::Init { host, host_flag } = parse(&["init", "me@box"]).command else {
+            panic!("expected init");
+        };
+        assert_eq!((host.as_deref(), host_flag), (Some("me@box"), None));
+        let cli = parse(&["init", "--host", "me@box"]);
+        assert_eq!(cli.host(), Ok(Some("me@box")));
+        let Command::Init { host, .. } = cli.command else {
+            panic!("expected init");
+        };
+        assert_eq!(host, None);
+        assert!(Cli::try_parse_from(["ulak", "init", "a", "--host", "b"]).is_err());
+
+        // After any other command it is that command's business, not ours.
+        assert!(Cli::try_parse_from(["ulak", "status", "--host", "box"]).is_err());
+        assert!(Cli::try_parse_from(["ulak", "--host"]).is_err());
+        Cli::command().debug_assert();
+    }
+
+    /// Docker has a `--host` of its own; after `ulak docker` it arrives at
+    /// the catalog verbatim, never as Ulak's.
+    #[test]
+    fn dockers_own_host_flag_reaches_the_catalog_untouched() {
+        let cli = parse(&["docker", "--host", "tcp://x", "ps"]);
+        assert_eq!(cli.host(), Ok(None));
+        let Command::Docker { args } = cli.command else {
+            panic!("expected docker");
+        };
+        assert_eq!(args, vec!["--host", "tcp://x", "ps"]);
+        assert_eq!(
+            docker_argv(&["docker", "run", "--host", "x", "img"]),
+            vec!["run", "--host", "x", "img"]
+        );
+        assert_eq!(
+            docker_argv(&["--host", "box", "docker", "compose", "-H", "x", "ps"]),
+            vec!["compose", "-H", "x", "ps"]
+        );
+    }
+
+    /// The dashboard is no longer labelled beta anywhere in its help.
+    #[test]
+    fn ui_help_carries_no_beta_label() {
+        let mut command = Cli::command();
+        let ui = command.find_subcommand_mut("ui").expect("ui subcommand");
+        let help = ui.render_long_help().to_string();
+        assert!(help.starts_with("Open the dashboard: containers"), "{help}");
+        assert!(!help.to_lowercase().contains("beta"), "{help}");
+        let root = Cli::command().render_long_help().to_string();
+        assert!(!root.to_lowercase().contains("beta"), "{root}");
     }
 }

@@ -235,6 +235,10 @@ impl Ssh {
         for o in LINK_OPTS {
             c.arg("-o").arg(o);
         }
+        // Same credentials and batch options as the multiplexed path:
+        // without them the service's probes, tunnels and direct retries
+        // ignore ULAK_SSH_KEY, ULAK_SSH_KEY_FILE and ULAK_KNOWN_HOSTS.
+        c.args(&self.identity);
         c
     }
 
@@ -1033,6 +1037,34 @@ mod tests {
         // would just recreate the master we just retired.
         assert!(argv.contains(&"none".to_string()), "{argv:?}");
         assert!(argv.contains(&"ControlMaster=no".to_string()), "{argv:?}");
+    }
+
+    #[test]
+    fn the_unmultiplexed_command_carries_the_configured_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ssh = Ssh::new_in(
+            "example",
+            &env(&[
+                ("ULAK_SSH_KEY", PLAINTEXT_KEY),
+                ("ULAK_KNOWN_HOSTS", "example ssh-ed25519 AAAA\n"),
+            ]),
+            false,
+            tmp.path(),
+        )
+        .unwrap()
+        .batch();
+        let argv: Vec<String> = ssh
+            .direct_command()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(argv.contains(&"-i".to_string()), "{argv:?}");
+        assert!(argv.contains(&"IdentitiesOnly=yes".to_string()), "{argv:?}");
+        assert!(
+            argv.iter().any(|a| a.starts_with("UserKnownHostsFile=")),
+            "{argv:?}"
+        );
+        assert!(argv.contains(&"-oBatchMode=yes".to_string()), "{argv:?}");
     }
 
     /// The link gets ssh's arguments unchanged and in order, which is what

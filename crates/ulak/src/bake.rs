@@ -449,7 +449,7 @@ fn buildx_command(ours: &[&str], tail: &[String]) -> String {
 }
 
 fn push_bootstrap(ssh: &Ssh, boot_rel: &str, files: &[PathBuf]) -> Result<()> {
-    let rsync = crate::sync::local_rsync()?;
+    let rsync = crate::rsync::local_rsync()?;
     let mut command = Command::new(&rsync);
     command.args([
         "--relative",

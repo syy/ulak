@@ -88,7 +88,16 @@ and Python 3.7 or later. Compose projects also need Docker Compose v2.
 The SSH user must be able to run Docker without `sudo`.
 
 Run `ulak doctor` to check the requirements and get commands to fix missing
-tools. From a cloned repository, you can check a server before configuration:
+tools. To check a server before any project points at it, run doctor with
+`--host` outside a project:
+
+```bash
+ulak doctor --host my-server          # add --json for scripts
+```
+
+It checks SSH, the Docker daemon without `sudo`, Docker Compose v2, rsync,
+Python 3 and free disk space. Without Ulak installed, a cloned repository's
+script checks the same requirements, plus memory, firewall and exposed ports:
 
 ```bash
 ssh my-server 'bash -s' < scripts/check-server.sh
@@ -123,7 +132,10 @@ entire repository by default.
 
 Local edits go to the server; files created or changed by containers come back.
 If both sides changed a file differently since their last agreed content, Ulak
-keeps both copies and reports a conflict. It does not merge files.
+keeps both copies and reports a conflict; `ulak status` lists the files the
+background service holds. It does not merge files: choose a copy with
+`ulak sync --keep-local <path>` or `ulak sync --keep-remote <path>`, or make
+both copies agree yourself.
 
 **Without recorded common content, `[sync] no_history = "send"` is the default:
 the local copy replaces a differing server copy, with a warning.** Set it to
@@ -171,8 +183,7 @@ ulak ui
 
 ![ulak ui: containers grouped by Compose project with live CPU and memory](https://raw.githubusercontent.com/syy/ulak/main/docs/images/dashboard-containers.svg)
 
-The dashboard is in beta: keys and layout may still change. Destructive
-actions ask first, with No as the default. See the
+Destructive actions ask first, with No as the default. See the
 [dashboard guide](https://github.com/syy/ulak/blob/main/docs/dashboard.md)
 for every key and what it runs on the server.
 
@@ -181,22 +192,34 @@ for every key and what it runs on the server.
 | Command | Purpose |
 |---|---|
 | `ulak init [host]` | Create an optional project configuration. |
-| `ulak doctor [stack]` | Check local tools, the server, and Compose references. |
+| `ulak doctor [stack]` | Check local tools, the server, and Compose references; with `--host` outside a project, check that server alone. |
 | `ulak docker <command>` | Run a supported Docker command on the server. |
 | `ulak sync [stack]` | Synchronize the current project once. |
 | `ulak status [stack]` | Show the workspace, stack, service, and forwarded ports. |
-| `ulak ui` | Open the dashboard (beta): containers, logs, images, volumes and networks. |
+| `ulak ui` | Open the dashboard: containers, logs, images, volumes and networks. |
 | `ulak config` | Show the effective settings and the layer that supplied each one. |
 | `ulak shim ...` | Let project scripts use the remote Docker daemon. |
 | `ulak clean [stack]` | Remove the selected remote workspace when no stack uses it. |
 | `ulak clean --forget-destination <ssh-host>` | Retire what this checkout declared on a server that no longer exists, without contacting it. |
-| `ulak service ...` | Install, remove, or run the local background service. |
+| `ulak service ...` | Install, restart, remove, run, inspect, or read the log of the local background service. |
 | `ulak completions <shell>` | Generate Bash, Zsh, or Fish completions. |
 
 `[stack]` is a Compose project name; see [several stacks in one checkout](https://github.com/syy/ulak/blob/main/docs/stacks.md).
 
-`ulak sync --dry-run` previews uploads and remote deletions, not downloads.
-It still contacts the server; its upload list can differ from the real sync.
+`--host <ssh-host>` before any command picks the server for that one command,
+over `ULAK_HOST` and every config file: `ulak --host staging docker ps`.
+`doctor` and `init` also take it after the command. A stack already declared
+on another server keeps its server, and the command is refused rather than
+sent to either one.
+
+For scripts and agents, `ulak status --json`, `ulak doctor --json` and
+`ulak service status --json` print one JSON object on stdout with sorted keys
+and no color. `doctor --json` keeps doctor's exit code. See
+[machine-readable output](https://github.com/syy/ulak/blob/main/docs/env.md#machine-readable-output).
+
+`ulak sync --dry-run` previews uploads, downloads, remote deletions and held
+conflicts without changing synchronized files or sync state. It still contacts
+the server to compare contents.
 See [preview details](https://github.com/syy/ulak/blob/main/docs/synchronization.md#previewing-a-sync).
 
 When you change `host`, Ulak's management commands can keep addressing the
@@ -211,11 +234,15 @@ Settings apply in this order; later layers override earlier ones:
 1. Global: `~/.config/ulak/config.toml`
 2. Project: `ulak.toml`
 3. Checkout: `ulak.local.toml`
-4. Environment variables
-5. CLI flags
+4. Environment variables (`ULAK_HOST` for `host`)
+5. CLI flags (`--host` for `host`)
 
-Project and checkout files sit next to the Compose file. Lists replace earlier
-lists. Run `ulak config` to inspect the result, or `ulak config --json` for scripts.
+So `host` comes from `--host`, else `ULAK_HOST`, else `ulak.local.toml`,
+else `ulak.toml`, else the global config; `ulak config` names the winner.
+
+Project and checkout files sit next to the Compose file. Lists and the
+`[forward] remap` table replace earlier ones rather than merging. Run
+`ulak config` to inspect the result, or `ulak config --json` for scripts.
 The first ordinary interactive run creates a fully commented global config.
 The old `.config/ulak.toml` project location is ignored.
 
@@ -263,8 +290,16 @@ auto = false
 | Command | Purpose |
 |---|---|
 | `ulak service run --foreground` | Run continuous sync and tunnels manually. |
-| `ulak service install` | Install or refresh the service; run after upgrading. |
+| `ulak service install` | Install or refresh the service; run after moving the binary. |
+| `ulak service restart` | Restart the installed service, e.g. after upgrading in place. |
+| `ulak service status [--json]` | Show whether the service is installed and running, its pid, log, stacks, and what to run when it is not. |
+| `ulak service logs [-n N] [-f]` | Print the last N lines (default 50) of the service log; `-f` follows it. |
 | `ulak service uninstall` | Stop and remove the installed service. |
+
+`restart` installs nothing: without an installed service, or with
+`auto = false`, it says which command to run instead. It runs the binary the
+installed service names and says so when that is not the `ulak` you typed;
+`ulak service install` points it at the current one.
 
 Keep `auto = false` to prevent a later terminal command from reinstalling it.
 Small changes use a persistent SSH connection; larger transfers use rsync.
@@ -284,6 +319,23 @@ services:
 
 With the stack and background service running, this is available at
 `http://localhost:8080`. A busy local port is reported; other ports still open.
+
+To bring a server port home on a different local port, for example when a
+local Postgres already holds 5432, remap it in `ulak.toml`, `ulak.local.toml`
+or the global config:
+
+```toml
+[forward]
+remap = { "5432" = 15432, "3000" = 13000 }
+```
+
+Keys are the server's published ports; values are local ports on
+`127.0.0.1`. Ports must be 1–65535, and two server ports cannot share a local
+port. A later layer replaces the whole map, and `remap = {}` clears it. The
+running service picks up an edit and reopens the tunnels; `ulak status` then
+shows `localhost:15432 → db:5432`. A remap never takes a local port from a
+service that publishes that number itself: that service keeps it, and the
+conflict is reported.
 
 **`"8080:80"` publishes on all server interfaces.** A localhost tunnel does not
 make that server port private, and Docker's port rules can bypass UFW.
@@ -311,7 +363,7 @@ checked for identity conflicts. SSH host-key checking stays enabled.
 ## Known limits
 
 - Absolute and `~` paths in Compose refer to the server; `ulak doctor` checks them.
-- Conflicts require manual resolution. Ulak does not merge or create conflict files.
+- Conflicts require a choice: Ulak does not merge or create conflict files.
 - Rsync compares files before writing them: a concurrent server edit can be
   overwritten. Avoid editing locally a file that a container is rewriting.
 - Digest caching assumes consistent filesystem clocks. Network filesystems

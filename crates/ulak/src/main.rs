@@ -7,12 +7,15 @@ mod baseline;
 mod bridge;
 mod buildflags;
 mod catalog;
+mod cells;
 mod cli;
 mod commands;
 mod compose;
 mod composepaths;
 mod config;
 mod configcmd;
+mod detail;
+mod dialog;
 mod dirfd;
 mod docker;
 mod dockerignore;
@@ -25,6 +28,7 @@ mod hashcache;
 mod hashid;
 mod init;
 mod intent;
+mod inventory;
 mod invocation;
 mod ledger;
 mod link;
@@ -32,10 +36,19 @@ mod lockfile;
 mod management;
 mod manifest;
 mod observer;
+mod panes;
 mod passthrough;
+mod peek;
 #[cfg(test)]
 mod pictures;
+mod policy;
+mod popup;
+mod ports;
+mod preview;
 mod proc;
+mod removal;
+mod resolve;
+mod rsync;
 mod runspec;
 mod selection;
 mod service;
@@ -44,11 +57,14 @@ mod ssh;
 mod stack;
 mod stream;
 mod sync;
+mod theme;
+mod trace;
 mod tui;
 mod ui;
 mod verbs;
 mod view;
 mod walk;
+mod workspace;
 
 use std::process::ExitCode;
 
@@ -76,11 +92,63 @@ fn main() -> ExitCode {
     }
 }
 
+/// Validate `--host`, or refuse it where it would reach nothing, and
+/// record it as the top config layer. Not for `init`: there it is only the
+/// host to write, exactly like `ulak init <host>`, and selects nothing.
+fn host_flag(cli: &Cli) -> Result<Option<String>> {
+    let host = cli.host().map_err(|twice| {
+        ui::fail!("{twice}")
+            .now("give it once, before the command: ulak --host <ssh-host> <command>")
+            .into_err()
+    })?;
+    let Some(host) = host else {
+        return Ok(None);
+    };
+    // The service belongs to the machine and its stacks keep the servers
+    // they were declared on; a shim's children are separate processes the
+    // flag never reaches. Accepting it there would be a no-op that reads
+    // like a choice.
+    let elsewhere = match &cli.command {
+        Command::Service { .. } => Some("service"),
+        Command::Shim { .. } => Some("shim"),
+        Command::Completions { .. } => Some("completions"),
+        _ => None,
+    };
+    if let Some(command) = elsewhere {
+        let mut err = ui::fail!("--host does not apply to `ulak {command}`");
+        if command == "shim" {
+            err = err.now(format!(
+                "aim a script's docker with the environment instead: env ULAK_HOST={} ulak shim run -- <command>",
+                ssh::sh_quote(host)
+            ));
+        }
+        return Err(err
+            .now(format!("run it without --host: ulak {command} …"))
+            .into_err());
+    }
+    if matches!(cli.command, Command::Init { .. }) {
+        return config::validate_host_flag(host).map(Some);
+    }
+    config::set_host_flag(host)?;
+    Ok(Some(host.to_string()))
+}
+
 fn run(cli: Cli) -> Result<ExitCode> {
     // Compose globals typed before the command feed EVERY command,
     // including ulak's own — otherwise a repo whose files are named
     // compose.dev.yaml has no way in at all.
     let globals = cli.globals();
+    // Before anything reads a config layer — `ensure_global` and the agent
+    // below included — so every layer read in this process sees it, and a
+    // refused value costs no round trip.
+    let typed_host = match host_flag(&cli) {
+        Ok(host) => host,
+        // doctor --json owes its document even for this refusal.
+        Err(e) if matches!(cli.command, Command::Doctor { json: true, .. }) => {
+            return doctor::refused(e);
+        }
+        Err(e) => return Err(e),
+    };
     // ulak is on this machine, so the service is on this machine —
     // not hung off `init` (which an upgrading user never runs again) and
     // not hung off `up -d` (whose job is a stack, not a login item).
@@ -100,16 +168,32 @@ fn run(cli: Cli) -> Result<ExitCode> {
         management::spell_raw();
     }
     match cli.command {
-        Command::Init { host } => {
-            init::run(host, &globals)?;
+        Command::Init { host, .. } => {
+            // `ulak init me@box` and `ulak [init] --host me@box` write the
+            // same line, and neither selects a server for anything else.
+            if let (Some(written), Some(typed)) = (host.as_deref(), typed_host.as_deref())
+                && written.trim() != typed
+            {
+                return Err(
+                    ui::fail!("init is given two hosts: {written} and --host {typed}")
+                        .now(format!("give one: ulak init {}", ssh::sh_quote(typed)))
+                        .into_err(),
+                );
+            }
+            init::run(host.or(typed_host), &globals)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Sync {
             stack,
             dry_run,
             max_delete,
+            keep_local,
+            keep_remote,
             ..
         } => {
+            // Checked before anything connects: a refusal here costs no
+            // round trip and changes nothing.
+            let resolve = crate::resolve::resolution(&keep_local, &keep_remote, dry_run)?;
             let mut command_args = Vec::new();
             if dry_run {
                 command_args.push("--dry-run".to_string());
@@ -117,6 +201,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
             if let Some(value) = &max_delete {
                 command_args.push("--max-delete".to_string());
                 command_args.push(value.clone());
+            }
+            for (flag, paths) in [
+                ("--keep-local", &keep_local),
+                ("--keep-remote", &keep_remote),
+            ] {
+                for path in paths {
+                    command_args.push(flag.to_string());
+                    command_args.push(path.clone());
+                }
             }
             let project = management::project(
                 &globals,
@@ -158,17 +251,21 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     quiet: false,
                     over_budget: sync::OverBudget::Ask,
                 },
+                &resolve,
             )?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Doctor { stack, .. } => doctor::run(&globals, stack.as_deref()),
+        Command::Doctor { stack, json, .. } => doctor::run(&globals, stack.as_deref(), json),
         Command::Service { command } => match command {
             ServiceCommand::Run { foreground } => service::run(foreground),
             ServiceCommand::Install { no_start } => agent::install(!no_start),
             ServiceCommand::Uninstall => agent::uninstall(),
+            ServiceCommand::Restart => agent::restart(),
+            ServiceCommand::Logs { lines, follow } => agent::logs(lines, follow),
+            ServiceCommand::Status { json } => agent::status(json),
         },
         Command::Config { json } => configcmd::run(&globals, json),
-        Command::Status { stack, .. } => commands::status(&globals, stack.as_deref()),
+        Command::Status { stack, json, .. } => commands::status(&globals, stack.as_deref(), json),
         Command::Ui => tui::run(&globals),
         Command::Clean {
             stack,

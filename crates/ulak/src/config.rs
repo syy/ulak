@@ -4,8 +4,25 @@
 //!   2. project   <root>/ulak.toml           — project settings
 //!   3. local     <root>/ulak.local.toml     — optional local overrides
 //!
-//! Later layers override earlier ones, field by field. Lists replace
-//! (they do not append) — "sonraki katman ezer".
+//! Later layers override earlier ones, field by field. Above the files sit
+//! the `ULAK_*` variables (`ENV_VARS`), and above those, for `host` alone,
+//! the root `--host` flag (`host_flag`):
+//!
+//!   --host  >  ULAK_HOST  >  ulak.local.toml  >  ulak.toml  >  global
+//!
+//! The flag is typed for one command, so it outranks every standing answer,
+//! the way Docker's own flags outrank its environment. It is validated by the
+//! same rule as every other host (`ssh_dest_rule`), refused in its own words,
+//! and reported by `ulak config` as won by `--host`. It is still a layer of
+//! the cascade, not a route: a declared stack's pin outranks it as it
+//! outranks a `host` edit, and `management::adopt` refuses the pair when they
+//! disagree rather than silently addressing the other server.
+//!
+//! Lists replace
+//! (they do not append) — "sonraki katman ezer". The `[forward] remap`
+//! table follows the same rule: a layer that sets it replaces the whole
+//! map, so a checkout's `ulak.local.toml` can clear a project's remap with
+//! `remap = {}` instead of inheriting entries it cannot see.
 //!
 //! GLOBAL means this LAYER — the file that belongs to this machine rather
 //! than to a checkout. Docker's own globals, the argv words typed before a
@@ -52,6 +69,7 @@ use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -218,6 +236,73 @@ impl<'de> Deserialize<'de> for DeleteBudget {
 #[serde(deny_unknown_fields)]
 struct RawForward {
     auto: Option<bool>,
+    remap: Option<Remap>,
+}
+
+/// `[forward] remap`: a server's published port → the local port its
+/// tunnel binds on 127.0.0.1, for the port this machine already uses
+/// (a local Postgres on 5432, a dev server on 3000).
+///
+/// Validated while the file is read, for `DeleteBudget`'s reason: a port
+/// that cannot be bound, or two server ports aimed at one local port,
+/// becomes the same "is not valid Ulak TOML" refusal as any other type
+/// error rather than a tunnel that fails to open minutes later in the
+/// service's log.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Remap(BTreeMap<u16, u16>);
+
+impl<'de> Deserialize<'de> for Remap {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let raw = BTreeMap::<String, i64>::deserialize(d)?;
+        remap_from(raw.iter().map(|(k, v)| (k.as_str(), v.to_string())))
+            .map(Remap)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// The one judge of a remap, for the TOML table and `ULAK_FORWARD_REMAP`
+/// alike, so the two surfaces cannot disagree about what a port is.
+/// Answers the reason in words; each caller wraps it in its own refusal.
+fn remap_from<'a>(
+    pairs: impl IntoIterator<Item = (&'a str, String)>,
+) -> std::result::Result<BTreeMap<u16, u16>, String> {
+    let mut map = BTreeMap::new();
+    let mut taken: BTreeMap<u16, u16> = BTreeMap::new();
+    for (remote, local) in pairs {
+        let remote_port = port_number(remote).ok_or_else(|| {
+            format!(
+                "forward.remap: `{remote}` is not a server port — use a published port number from 1 to 65535, such as \"5432\""
+            )
+        })?;
+        let local_port = port_number(&local).ok_or_else(|| {
+            format!(
+                "forward.remap: server port {remote_port} maps to `{local}`, which is not a local port — use a number from 1 to 65535"
+            )
+        })?;
+        if let Some(other) = taken.insert(local_port, remote_port)
+            && other != remote_port
+        {
+            let (a, b) = (other.min(remote_port), other.max(remote_port));
+            return Err(format!(
+                "forward.remap: server ports {a} and {b} both map to local port {local_port} — only one tunnel can bind it; give one of them another local port"
+            ));
+        }
+        if map.insert(remote_port, local_port).is_some() {
+            return Err(format!(
+                "forward.remap: server port {remote_port} is mapped twice — keep one entry"
+            ));
+        }
+    }
+    Ok(map)
+}
+
+/// A TCP port as a person writes one: digits only, 1..=65535. No sign,
+/// no whitespace and no range — a remap names one published port.
+fn port_number(raw: &str) -> Option<u16> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u16>().ok().filter(|p| *p != 0)
 }
 
 /// The background service's own settings. Measured before this existed:
@@ -260,6 +345,10 @@ pub struct SyncCfg {
 #[derive(Debug, Clone)]
 pub struct ForwardCfg {
     pub auto: bool,
+    /// Server published port → local port. Empty: every port comes home
+    /// on its own number. Validated (`remap_from`): every port is 1..=65535
+    /// and no two server ports share a local one.
+    pub remap: BTreeMap<u16, u16>,
 }
 
 #[derive(Debug, Clone)]
@@ -299,7 +388,10 @@ impl Default for Config {
                 max_delete: DeleteBudget::Limit(25),
                 no_history: NoHistory::Send,
             },
-            forward: ForwardCfg { auto: true },
+            forward: ForwardCfg {
+                auto: true,
+                remap: BTreeMap::new(),
+            },
             service: ServiceCfg {
                 auto: true,
                 notify: true,
@@ -345,11 +437,17 @@ impl Config {
                 won.set("sync.no_history", from);
             }
         }
-        if let Some(forward) = layer.forward
-            && let Some(auto) = forward.auto
-        {
-            self.forward.auto = auto;
-            won.set("forward.auto", from);
+        if let Some(forward) = layer.forward {
+            if let Some(auto) = forward.auto {
+                self.forward.auto = auto;
+                won.set("forward.auto", from);
+            }
+            // The whole map, like a list: merging entries across layers
+            // would leave a checkout unable to drop a project's remap.
+            if let Some(Remap(map)) = forward.remap {
+                self.forward.remap = map;
+                won.set("forward.remap", from);
+            }
         }
         // Whether this MACHINE runs a background service is not a
         // per-project decision. Ignoring it silently would be its own
@@ -1117,7 +1215,59 @@ fn load_layers(config_home: &Path, global: Option<&Path>) -> Result<Config> {
 }
 
 pub(crate) fn resolve_layers(config_home: &Path, global: Option<&Path>) -> Result<Resolved> {
-    resolve_layers_in(config_home, global, &std::env::vars().collect())
+    resolve_layers_with(
+        config_home,
+        global,
+        &std::env::vars().collect(),
+        host_flag(),
+    )
+}
+
+/// The root `--host`, once `main` has validated and recorded it.
+static HOST_FLAG: OnceLock<String> = OnceLock::new();
+
+/// The spelling the flag is refused and reported under.
+pub(crate) const HOST_FLAG_NAME: &str = "--host";
+
+/// Record the `--host` this process was given, the top layer for `host`.
+/// Set once, by `main`, before anything reads a layer; tests pass the
+/// value to `resolve_layers_with` instead, so no test leaks it into
+/// another.
+pub fn set_host_flag(raw: &str) -> Result<()> {
+    let host = validate_host_flag(raw)?;
+    // `main` calls this once per process; a second value cannot exist.
+    let _ = HOST_FLAG.set(host);
+    Ok(())
+}
+
+/// The `--host` this command was given, already validated.
+pub fn host_flag() -> Option<&'static str> {
+    HOST_FLAG.get().map(String::as_str)
+}
+
+/// `--host` by the rule every configured host obeys (`ssh_dest_rule`), in
+/// words that name the flag and the value as typed: the generic refusal
+/// blames a config line and offers to remove it, which a flag does not have.
+/// An empty value is refused, not read as unset: unlike `ULAK_HOST=${MAYBE}`,
+/// nobody types `--host ""` meaning "the layer below".
+pub(crate) fn validate_host_flag(raw: &str) -> Result<String> {
+    ssh_dest_rule(raw).map_err(|why| {
+        fail!("{HOST_FLAG_NAME} {} is not an SSH destination: {why}", shown_value(raw))
+            .now(format!(
+                "pass one SSH destination: an alias, hostname, or user@hostname, e.g. {HOST_FLAG_NAME} me@dev-box"
+            ))
+            .into_err()
+    })
+}
+
+/// A typed value as a refusal shows it: quoted when blank or when it
+/// carries whitespace, so the reader can see what was actually passed.
+fn shown_value(raw: &str) -> String {
+    if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        format!("{raw:?}")
+    } else {
+        format!("`{raw}`")
+    }
 }
 
 /// Where a setting's value came from.
@@ -1126,6 +1276,8 @@ pub(crate) enum Source {
     Default,
     File(PathBuf),
     Env(&'static str),
+    /// A root flag typed for this command: `--host`.
+    Flag(&'static str),
 }
 
 /// The winning layer per key, recorded by the merge itself.
@@ -1139,6 +1291,10 @@ impl Won {
 
     fn set_env(&mut self, key: &'static str, var: &'static str) {
         self.0.insert(key, Source::Env(var));
+    }
+
+    fn set_flag(&mut self, key: &'static str, flag: &'static str) {
+        self.0.insert(key, Source::Flag(flag));
     }
 
     pub(crate) fn of(&self, key: &str) -> Source {
@@ -1177,10 +1333,22 @@ pub(crate) struct Resolved {
 /// Resolve the cascade against an explicit environment so tests never
 /// touch the process-wide one, which they would race under `cargo test`.
 /// The production twin above is the only place that reads `std::env`.
+#[cfg(test)]
 pub(crate) fn resolve_layers_in(
     config_home: &Path,
     global: Option<&Path>,
     env: &BTreeMap<String, String>,
+) -> Result<Resolved> {
+    resolve_layers_with(config_home, global, env, None)
+}
+
+/// `resolve_layers_in` with the `--host` flag as an argument, already
+/// validated: the flag is applied last, over the environment.
+pub(crate) fn resolve_layers_with(
+    config_home: &Path,
+    global: Option<&Path>,
+    env: &BTreeMap<String, String>,
+    host_flag: Option<&str>,
 ) -> Result<Resolved> {
     let mut config = Config::default();
     let mut won = Won::default();
@@ -1236,6 +1404,10 @@ pub(crate) fn resolve_layers_in(
         });
     }
     apply_env(&mut config, env, &mut won)?;
+    if let Some(host) = host_flag {
+        config.host = Some(host.to_string());
+        won.set_flag("host", HOST_FLAG_NAME);
+    }
     Ok(Resolved {
         config,
         layers,
@@ -1352,6 +1524,11 @@ pub(crate) const ENV_VARS: &[EnvVar] = &[
     EnvVar {
         name: "ULAK_FORWARD_AUTO",
         key: Some("forward.auto"),
+        secret: false,
+    },
+    EnvVar {
+        name: "ULAK_FORWARD_REMAP",
+        key: Some("forward.remap"),
         secret: false,
     },
     EnvVar {
@@ -1474,6 +1651,7 @@ fn apply_env(config: &mut Config, env: &BTreeMap<String, String>, won: &mut Won)
                 })?
             }
             "ULAK_FORWARD_AUTO" => config.forward.auto = env_bool(var.name, raw)?,
+            "ULAK_FORWARD_REMAP" => config.forward.remap = env_remap(var.name, raw)?,
             // No warning, unlike a project TOML carrying [service]:
             // whoever sets an environment variable is the machine's owner
             // or the CI job's, not a checked-in file speaking for someone
@@ -1513,6 +1691,26 @@ fn env_bool(name: &str, raw: &str) -> Result<bool> {
             .now(format!("set {name} to true or false"))
             .into_err()),
     }
+}
+
+/// `REMOTE:LOCAL` entries, one per line — the list rule `env_list`
+/// follows, so every multi-valued variable splits the same way.
+fn env_remap(name: &str, raw: &str) -> Result<BTreeMap<u16, u16>> {
+    let refuse = |why: String| {
+        fail!("{name} is not a port remap: {why}")
+            .now(format!(
+                "set {name} to SERVER:LOCAL pairs, one per line, for example {name}=5432:15432"
+            ))
+            .into_err()
+    };
+    let mut pairs = Vec::new();
+    for entry in env_list(raw) {
+        let Some((remote, local)) = entry.split_once(':') else {
+            return Err(refuse(format!("`{entry}` has no `:`")));
+        };
+        pairs.push((remote.trim().to_string(), local.trim().to_string()));
+    }
+    remap_from(pairs.iter().map(|(r, l)| (r.as_str(), l.clone()))).map_err(refuse)
 }
 
 /// The `--max-delete` value, refused in Ulak's own words.
@@ -1557,12 +1755,41 @@ fn ssh_dest(config: &Config) -> Result<String> {
 /// Kept at the config boundary so `init` and loaded config accept exactly
 /// the same spellings.
 pub(crate) fn validate_ssh_dest(raw_host: &str) -> Result<String> {
-    let host = raw_host.trim();
-    if host.is_empty() {
-        return Err(fail!("the configured SSH host is empty")
+    ssh_dest_rule(raw_host).map_err(|why| match why {
+        DestRefusal::Empty => fail!("the configured SSH host is empty")
             .now("set it to an SSH alias, hostname, or user@hostname")
             .now("or remove that host line to inherit an earlier config layer")
-            .into_err());
+            .into_err(),
+        DestRefusal::Invalid => fail!("the configured SSH host is not a valid destination")
+            .now("use one SSH destination: an alias, hostname, or user@hostname")
+            .into_err(),
+    })
+}
+
+/// Why a host is no SSH destination; the words are each caller's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DestRefusal {
+    Empty,
+    Invalid,
+}
+
+impl std::fmt::Display for DestRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            DestRefusal::Empty => "it is empty",
+            DestRefusal::Invalid => {
+                "it would reach ssh or rsync as an option, or is not one destination"
+            }
+        })
+    }
+}
+
+/// The one rule a host must pass, wherever it was written: `validate_ssh_dest`
+/// for config layers and `init`, `validate_host_flag` for `--host`.
+fn ssh_dest_rule(raw_host: &str) -> std::result::Result<String, DestRefusal> {
+    let host = raw_host.trim();
+    if host.is_empty() {
+        return Err(DestRefusal::Empty);
     }
     let (user, target) = host
         .rsplit_once('@')
@@ -1573,9 +1800,7 @@ pub(crate) fn validate_ssh_dest(raw_host: &str) -> Result<String> {
         || user.is_some_and(|user| user.is_empty() || user.contains('@'))
         || host.chars().any(|c| c.is_control() || c.is_whitespace())
     {
-        return Err(fail!("the configured SSH host is not a valid destination")
-            .now("use one SSH destination: an alias, hostname, or user@hostname")
-            .into_err());
+        return Err(DestRefusal::Invalid);
     }
     Ok(host.to_string())
 }
@@ -1973,6 +2198,7 @@ mod tests {
                 "sync.max_delete" => "7",
                 "sync.no_history" => "hold",
                 "forward.auto" | "service.auto" => "false",
+                "forward.remap" => "5432:15432",
                 _ => "probe",
             };
             let got = load_layers_in(home, None, &env(&[(var.name, probe)])).unwrap();
@@ -1985,6 +2211,7 @@ mod tests {
                 "sync.max_delete" => got.sync.max_delete == DeleteBudget::Limit(7),
                 "sync.no_history" => got.sync.no_history == NoHistory::Hold,
                 "forward.auto" => !got.forward.auto,
+                "forward.remap" => got.forward.remap == BTreeMap::from([(5432, 15432)]),
                 "service.auto" => !got.service.auto,
                 other => panic!("{other} has a row but this test cannot see it take effect"),
             };
@@ -2006,6 +2233,67 @@ mod tests {
 
         let with_env = load_layers_in(home, Some(&global), &env(&[("ULAK_HOST", "env")])).unwrap();
         assert_eq!(with_env.host.as_deref(), Some("env"));
+    }
+
+    /// `--host` is typed for one command, so it outranks every standing
+    /// answer: the environment and each file, whichever of them is set.
+    #[test]
+    fn the_host_flag_outranks_the_environment_and_every_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let global = tmp.path().join("global.toml");
+        write(&global, "host = \"global\"\n");
+        let resolve = |vars: &[(&str, &str)], flag: Option<&str>| {
+            resolve_layers_with(home, Some(&global), &env(vars), flag).unwrap()
+        };
+
+        let only_global = resolve(&[], Some("typed"));
+        assert_eq!(only_global.config.host.as_deref(), Some("typed"));
+        write(&home.join(PROJECT_CONFIG), "host = \"project\"\n");
+        write(&home.join(LOCAL_CONFIG), "host = \"local\"\n");
+        let everything = resolve(&[("ULAK_HOST", "env")], Some("typed"));
+        assert_eq!(everything.config.host.as_deref(), Some("typed"));
+        assert_eq!(everything.won.of("host"), Source::Flag("--host"));
+
+        let without = resolve(&[("ULAK_HOST", "env")], None);
+        assert_eq!(without.config.host.as_deref(), Some("env"));
+        assert_eq!(without.won.of("host"), Source::Env("ULAK_HOST"));
+    }
+
+    /// The flag obeys the rule every configured host does, and its refusal
+    /// names the flag and the value as typed rather than a config line.
+    #[test]
+    fn the_host_flag_accepts_a_destination_and_refuses_an_option() {
+        for good in ["dev-box", "me@dev-box", "deploy@10.0.0.1", " padded "] {
+            assert_eq!(
+                validate_host_flag(good).unwrap(),
+                good.trim(),
+                "{good:?} must be accepted"
+            );
+        }
+        for bad in [
+            "-oProxyCommand=anything",
+            "user@-oProxyCommand=anything",
+            "server -o anything",
+            "server\nother",
+            "user@",
+            "@server",
+            "one@two@server",
+            "",
+            "   ",
+        ] {
+            let err = ui::flatten(&validate_host_flag(bad).unwrap_err());
+            assert!(
+                err.starts_with("--host ") && err.contains("is not an SSH destination"),
+                "{bad:?}: {err}"
+            );
+            assert!(!err.contains("configured"), "{bad:?}: {err}");
+            assert!(err.contains("now: pass one SSH destination"), "{err}");
+        }
+        assert!(
+            ui::flatten(&validate_host_flag("-oProxyCommand=x").unwrap_err())
+                .contains("`-oProxyCommand=x`")
+        );
     }
 
     /// CI writes `ULAK_HOST=${MAYBE_UNSET}` constantly. The predictable
@@ -2442,6 +2730,147 @@ mod tests {
             Source::Default,
             "a key no layer touched must still say so"
         );
+    }
+
+    /// A remap is read as a whole table per layer: the checkout's file
+    /// replaces the project's map rather than adding to it, and the
+    /// layer that set it is the one `ulak config` names.
+    #[test]
+    fn a_later_layer_replaces_the_whole_remap_and_is_named_for_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let project = home.join(PROJECT_CONFIG);
+        let local = home.join(LOCAL_CONFIG);
+        write(
+            &project,
+            "[forward]\nremap = { \"5432\" = 15432, 3000 = 13000 }\n",
+        );
+
+        let got = resolve_layers_in(home, None, &BTreeMap::new()).unwrap();
+        assert_eq!(
+            got.config.forward.remap,
+            BTreeMap::from([(3000, 13000), (5432, 15432)])
+        );
+        assert_eq!(got.won.of("forward.remap"), Source::File(project.clone()));
+        assert!(got.config.forward.auto, "a remap leaves the switch alone");
+        assert_eq!(got.won.of("forward.auto"), Source::Default);
+
+        write(&local, "[forward]\nremap = { 8080 = 18080 }\n");
+        let got = resolve_layers_in(home, None, &BTreeMap::new()).unwrap();
+        assert_eq!(
+            got.config.forward.remap,
+            BTreeMap::from([(8080, 18080)]),
+            "the later layer's map replaces, it does not merge"
+        );
+        assert_eq!(got.won.of("forward.remap"), Source::File(local.clone()));
+
+        write(&local, "[forward]\nremap = {}\n");
+        let got = resolve_layers_in(home, None, &BTreeMap::new()).unwrap();
+        assert!(
+            got.config.forward.remap.is_empty(),
+            "an empty table is how a checkout drops the project's remap"
+        );
+
+        let got = resolve_layers_in(
+            home,
+            None,
+            &env(&[("ULAK_FORWARD_REMAP", "5432:15432\n 3000 : 3001 \n")]),
+        )
+        .unwrap();
+        assert_eq!(
+            got.config.forward.remap,
+            BTreeMap::from([(3000, 3001), (5432, 15432)])
+        );
+        assert_eq!(
+            got.won.of("forward.remap"),
+            Source::Env("ULAK_FORWARD_REMAP")
+        );
+    }
+
+    /// Every way a remap can name something that is not a bindable port,
+    /// or aim two server ports at one local port, refuses the file with
+    /// the reason — and the accepting cases beside them still load.
+    #[test]
+    fn a_remap_that_cannot_be_bound_is_refused_while_the_file_is_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let refused = |toml: &str, why: &str| {
+            write(&home.join(PROJECT_CONFIG), toml);
+            let err = load_layers_in(home, None, &BTreeMap::new())
+                .expect_err(&format!("{toml} must be refused"));
+            let said = ui::flatten(&err);
+            assert!(said.contains("is not valid Ulak TOML"), "{said}");
+            assert!(said.contains(why), "{toml}: {said}");
+        };
+        refused(
+            "[forward]\nremap = { 0 = 15432 }\n",
+            "`0` is not a server port",
+        );
+        refused(
+            "[forward]\nremap = { \"db\" = 15432 }\n",
+            "`db` is not a server port",
+        );
+        refused(
+            "[forward]\nremap = { \"9000-9002\" = 19000 }\n",
+            "is not a server port",
+        );
+        refused(
+            "[forward]\nremap = { 70000 = 15432 }\n",
+            "`70000` is not a server port",
+        );
+        refused(
+            "[forward]\nremap = { 5432 = 0 }\n",
+            "maps to `0`, which is not a local port",
+        );
+        refused(
+            "[forward]\nremap = { 5432 = -1 }\n",
+            "maps to `-1`, which is not a local port",
+        );
+        refused("[forward]\nremap = { 5432 = 65536 }\n", "maps to `65536`");
+        refused(
+            "[forward]\nremap = { 5432 = 15000, 3000 = 15000 }\n",
+            "server ports 3000 and 5432 both map to local port 15000",
+        );
+        refused(
+            "[forward]\nremap = { \"05432\" = 15432, 5432 = 15432 }\n",
+            "server port 5432 is mapped twice",
+        );
+        refused("[forward]\nremap = [\"5432:15432\"]\n", "remap");
+
+        // The accepting edges: the highest port, and a port mapped to
+        // itself, which changes nothing and is not worth refusing.
+        write(
+            &home.join(PROJECT_CONFIG),
+            "[forward]\nremap = { 65535 = 1, 8080 = 8080 }\n",
+        );
+        let got = load_layers_in(home, None, &BTreeMap::new()).unwrap();
+        assert_eq!(
+            got.forward.remap,
+            BTreeMap::from([(8080, 8080), (65535, 1)])
+        );
+    }
+
+    #[test]
+    fn a_remap_variable_that_is_not_server_colon_local_is_refused_by_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (raw, why) in [
+            ("5432", "`5432` has no `:`"),
+            ("5432=15432", "has no `:`"),
+            ("db:15432", "`db` is not a server port"),
+            ("5432:0", "maps to `0`"),
+            ("5432:1\n3000:1", "both map to local port 1"),
+            ("5432:1\n5432:2", "server port 5432 is mapped twice"),
+        ] {
+            let err = load_layers_in(tmp.path(), None, &env(&[("ULAK_FORWARD_REMAP", raw)]))
+                .expect_err(raw);
+            let said = ui::flatten(&err);
+            assert!(
+                said.contains("ULAK_FORWARD_REMAP is not a port remap"),
+                "{said}"
+            );
+            assert!(said.contains(why), "{raw}: {said}");
+            assert!(said.contains("ULAK_FORWARD_REMAP=5432:15432"), "{said}");
+        }
     }
 
     #[test]

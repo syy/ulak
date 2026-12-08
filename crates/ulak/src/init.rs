@@ -121,6 +121,11 @@ fn write_project_layer(root: &Path, host: Option<&str>) -> Result<()> {
 # is up. The service opens the tunnels; set this to false and nothing on
 # this project is forwarded.
 auto = true
+
+# A server port whose number is already taken on this machine (a local
+# Postgres on 5432) can come home on another local port instead. Keys
+# are the server's published ports; a later layer replaces the map.
+#remap = {{ \"5432\" = 15432, \"3000\" = 13000 }}
 "
     );
 
@@ -239,6 +244,11 @@ fn write_global_layer(path: &Path) -> Result<bool> {
 # Bring every compose-published port home to localhost while a stack is
 # up. Set false and nothing on this machine is forwarded.
 #auto = true
+
+# Bring a server port home on another local port, for every project
+# that publishes it — this machine's own Postgres keeps 5432. A
+# project's ulak.toml or ulak.local.toml remap replaces this map.
+#remap = { \"5432\" = 15432 }
 ";
     // 0600 for `invocation::write_private`'s reason: ulak wrote it into
     // someone's home, and a host line names an account.
@@ -262,6 +272,7 @@ mod tests {
         assert!(text.contains("#namespace = \"alice-laptop\""));
         assert!(text.contains("[sync]"));
         assert!(text.contains("[forward]"));
+        assert!(text.contains("#remap = { \"5432\" = 15432"));
         assert!(!tmp.path().join("ulak.local.toml").exists());
         assert!(!tmp.path().join(".gitignore").exists());
     }
@@ -320,6 +331,40 @@ mod tests {
             format!("{:?}", bare.config),
             "a file nobody asked for must not move a single setting"
         );
+    }
+
+    /// The commented remap examples are what a user uncomments, so each
+    /// one, uncommented, must load as the map it describes.
+    #[test]
+    fn the_remap_examples_load_once_uncommented() {
+        let tmp = tempfile::tempdir().unwrap();
+        let global = tmp.path().join("config.toml");
+        write_global_layer(&global).unwrap();
+        write_project_layer(tmp.path(), Some("dev-box")).unwrap();
+        let env = std::collections::BTreeMap::new();
+        for (path, want) in [
+            (
+                global.clone(),
+                std::collections::BTreeMap::from([(5432, 15432)]),
+            ),
+            (
+                tmp.path().join(PROJECT_CONFIG),
+                std::collections::BTreeMap::from([(3000, 13000), (5432, 15432)]),
+            ),
+        ] {
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(text.matches("#remap = ").count(), 1, "{text}");
+            std::fs::write(&path, text.replace("#remap = ", "remap = ")).unwrap();
+            let got = config::resolve_layers_in(tmp.path(), Some(&global), &env).unwrap();
+            assert!(
+                got.layers
+                    .iter()
+                    .all(|l| !matches!(l.state, config::LayerState::Broken(_))),
+                "{}",
+                path.display()
+            );
+            assert_eq!(got.config.forward.remap, want, "{}", path.display());
+        }
     }
 
     /// `ensure_global` runs before EVERY command, so a template that

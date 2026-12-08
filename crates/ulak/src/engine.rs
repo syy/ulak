@@ -307,6 +307,136 @@ pub struct Disk {
     pub free_kb: u64,
 }
 
+impl Disk {
+    /// Under 10 GiB free, or under a tenth of the filesystem: about where
+    /// a few image builds or pulls start failing with ENOSPC. The header
+    /// and the Ulak tab both warn from this one answer.
+    pub fn low(&self) -> bool {
+        const FLOOR_KB: u64 = 10 * 1024 * 1024;
+        self.free_kb < FLOOR_KB || (self.total_kb > 0 && self.free_kb < self.total_kb / 10)
+    }
+}
+
+/// What a person reads first in a container's `docker inspect`: where
+/// its ports are published, what is mounted where, and which variables
+/// it was handed. Every field is read null-tolerant, since Docker's API
+/// types these as nullable (an exposed but unpublished port's bindings,
+/// `Mounts`, `Config.Env`); not yet measured against a live engine here.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Inspected {
+    /// `80/tcp` and the host addresses it is published on, sorted by port.
+    pub ports: Vec<(String, Vec<String>)>,
+    pub mounts: Vec<Mount>,
+    /// `KEY=VALUE` as Docker holds them, sorted by key.
+    pub env: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Mount {
+    #[serde(rename = "Type")]
+    pub kind: String,
+    #[serde(rename = "Name")]
+    pub name: String,
+    #[serde(rename = "Source")]
+    pub source: String,
+    #[serde(rename = "Destination")]
+    pub destination: String,
+    #[serde(rename = "RW")]
+    pub rw: bool,
+}
+
+type Bindings = std::collections::BTreeMap<String, Option<Vec<Binding>>>;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct Binding {
+    #[serde(rename = "HostIp")]
+    host_ip: String,
+    #[serde(rename = "HostPort")]
+    host_port: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawInspect {
+    #[serde(rename = "Config")]
+    config: Option<RawConfig>,
+    #[serde(rename = "Mounts")]
+    mounts: Option<Vec<Mount>>,
+    #[serde(rename = "NetworkSettings")]
+    network: Option<RawNetworkSettings>,
+    #[serde(rename = "HostConfig")]
+    host: Option<RawHostConfig>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawConfig {
+    #[serde(rename = "Env")]
+    env: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawNetworkSettings {
+    #[serde(rename = "Ports")]
+    ports: Option<Bindings>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawHostConfig {
+    #[serde(rename = "PortBindings")]
+    bindings: Option<Bindings>,
+}
+
+/// `docker inspect --type container` output: a one-element array. A
+/// stopped container has no `NetworkSettings.Ports`, so what it asked to
+/// publish (`HostConfig.PortBindings`) stands in. `None` when the text is
+/// not one container's inspect.
+pub fn parse_inspected(text: &str) -> Option<Inspected> {
+    let mut all: Vec<RawInspect> = serde_json::from_str(text).ok()?;
+    if all.len() != 1 {
+        return None;
+    }
+    let raw = all.pop()?;
+    let live = raw.network.and_then(|n| n.ports).unwrap_or_default();
+    let bindings = if live.is_empty() {
+        raw.host.and_then(|h| h.bindings).unwrap_or_default()
+    } else {
+        live
+    };
+    let mut ports: Vec<(String, Vec<String>)> = bindings
+        .into_iter()
+        .map(|(port, on)| {
+            let mut hosts: Vec<String> = on
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|b| !b.host_port.is_empty())
+                .map(|b| match b.host_ip.as_str() {
+                    // Every address, v4 and v6 alike: one port to a reader.
+                    "" | "0.0.0.0" | "::" => b.host_port,
+                    ip if ip.contains(':') => format!("[{ip}]:{}", b.host_port),
+                    ip => format!("{ip}:{}", b.host_port),
+                })
+                .collect();
+            hosts.sort();
+            hosts.dedup();
+            (port, hosts)
+        })
+        .collect();
+    ports.sort_by_key(|(port, _)| {
+        let (number, proto) = port.split_once('/').unwrap_or((port, ""));
+        (number.parse::<u32>().unwrap_or(u32::MAX), proto.to_string())
+    });
+    let mut mounts = raw.mounts.unwrap_or_default();
+    mounts.sort_by(|a, b| a.destination.cmp(&b.destination));
+    let mut env = raw.config.and_then(|c| c.env).unwrap_or_default();
+    env.sort_by(|a, b| a.split('=').next().cmp(&b.split('=').next()));
+    Some(Inspected { ports, mounts, env })
+}
+
 /// One row of `docker system df`.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
@@ -1047,5 +1177,46 @@ mod tests {
         assert_eq!(size("7.565GiB"), Some(7.565 * 1024.0 * 1024.0 * 1024.0));
         assert_eq!(size("--"), None);
         assert_eq!(size("12parsecs"), None);
+    }
+
+    #[test]
+    fn disk_is_low_under_ten_gib_or_a_tenth_of_the_filesystem() {
+        let gib = 1024 * 1024;
+        let disk = |free: u64, total: u64| Disk {
+            total_kb: total * gib,
+            used_kb: (total - free) * gib,
+            free_kb: free * gib,
+        };
+        assert!(disk(3, 80).low());
+        assert!(disk(9, 40).low());
+        assert!(disk(40, 1000).low(), "4% of a big disk");
+        assert!(!disk(57, 80).low());
+        assert!(!disk(120, 1000).low());
+        let unknown_total = Disk {
+            total_kb: 0,
+            used_kb: 0,
+            free_kb: 50 * gib,
+        };
+        assert!(!unknown_total.low(), "no total, no percentage to judge");
+    }
+
+    #[test]
+    fn a_containers_inspect_reads_through_nulls_and_a_stopped_one_shows_what_it_asked_for() {
+        let bare =
+            r#"[{"Config": {"Env": null}, "Mounts": null, "NetworkSettings": {"Ports": null}}]"#;
+        assert_eq!(parse_inspected(bare), Some(Inspected::default()));
+        let stopped = r#"[{"NetworkSettings": {"Ports": {}},
+            "HostConfig": {"PortBindings": {"5432/tcp": [{"HostIp": "", "HostPort": "15432"}]}}}]"#;
+        assert_eq!(
+            parse_inspected(stopped).map(|i| i.ports),
+            Some(vec![("5432/tcp".to_string(), vec!["15432".to_string()])])
+        );
+        let v6 = r#"[{"NetworkSettings": {"Ports": {"80/tcp": [{"HostIp": "::1", "HostPort": "80"}]}}}]"#;
+        assert_eq!(
+            parse_inspected(v6).map(|i| i.ports),
+            Some(vec![("80/tcp".to_string(), vec!["[::1]:80".to_string()])])
+        );
+        assert_eq!(parse_inspected("[]"), None, "not one container");
+        assert_eq!(parse_inspected("Error: No such object"), None);
     }
 }

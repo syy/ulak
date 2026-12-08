@@ -1,0 +1,70 @@
+---
+source: crates/ulak/src/doctor.rs
+expression: json
+---
+{
+  "checks": [
+    {
+      "detail": "3.4  (/opt/homebrew/bin/rsync)",
+      "fix": null,
+      "id": "local.rsync",
+      "name": "rsync",
+      "section": "local",
+      "status": "pass"
+    },
+    {
+      "detail": "not installed — direct Docker commands remain available",
+      "fix": null,
+      "id": "local.compose_v2",
+      "name": "compose v2",
+      "section": "local",
+      "status": "skip"
+    },
+    {
+      "detail": "declared identity, no local record yet",
+      "fix": "persist XDG_STATE_HOME",
+      "id": "local.state",
+      "name": "state",
+      "section": "local",
+      "status": "warn"
+    },
+    {
+      "detail": "installed, NOT running",
+      "fix": "ulak service install",
+      "id": "local.service",
+      "name": "service",
+      "section": "local",
+      "status": "fail"
+    },
+    {
+      "detail": "1 port(s) are published on every interface of devbox: 8080 (web)",
+      "fix": "bind them to loopback",
+      "id": "compose.public_ports",
+      "name": "public ports",
+      "section": "compose",
+      "status": "warn"
+    },
+    {
+      "detail": "1 referenced path(s) would reach the container EMPTY",
+      "fix": "check the path · or reference it absolutely",
+      "id": "compose.empty_references",
+      "name": "empty references",
+      "section": "compose",
+      "status": "fail"
+    }
+  ],
+  "kind": "compose",
+  "next": "ulak doctor shop",
+  "ok": false,
+  "problems": [
+    {
+      "fix": "ulak service install",
+      "summary": "nothing is running"
+    },
+    {
+      "fix": null,
+      "summary": "1 referenced path(s) would arrive empty"
+    }
+  ],
+  "target": "shop"
+}

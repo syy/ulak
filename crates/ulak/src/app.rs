@@ -3,9 +3,14 @@
 //! Pure on purpose: no terminal, no network, no clock except the `now`
 //! handed in. `tui.rs` feeds this keys, clicks and `feed::Msg`s and
 //! carries out the `Effect`s that come back; `view.rs` draws it. Every
-//! decision the dashboard makes lives here, which is what lets the tests
-//! drive a whole session — select, stop, confirm, read logs — with no
-//! server and no terminal.
+//! decision the dashboard makes lives here or in the modules that extend
+//! `App` beside it, which is what lets the tests drive a whole session —
+//! select, stop, confirm, read logs — with no server and no terminal.
+//!
+//! This file keeps the lists, the messages and the routing: `on_key` and
+//! `on_mouse` decide where an input goes. A detail screen (`detail.rs`),
+//! the dialogs (`dialog.rs`) and the localhost ports `o` offers
+//! (`ports.rs`) each keep their own state and what keys do to it.
 //!
 //! Three rules shape it:
 //!
@@ -32,14 +37,14 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::{Position, Rect};
 
+use crate::detail::{Detail, LogView, Pane, Source, Subject, TextView};
+use crate::dialog::{Confirm, Input, Overlay, Prompt, Then};
 use crate::engine::{
-    self, Container, Disk, Image, Info, Network, Notice, Snapshot, Stat, Usage, Volume, Want,
+    Container, Disk, Image, Info, Network, Notice, Snapshot, Stat, Usage, Volume, Want,
 };
 use crate::feed::{Feed, Local, Msg};
 use crate::verbs::{self, Action, Driver};
 
-/// Log lines kept per view; older ones are dropped and counted.
-pub const LOG_CAP: usize = 20_000;
 /// Stats samples kept per container — two minutes at one a second.
 pub const HISTORY: usize = 120;
 /// Output lines kept per task.
@@ -57,6 +62,8 @@ const BLIND_POLL: Duration = Duration::from_secs(5);
 /// see `App::leave`.
 pub const LEAVE_GRACE: Duration = Duration::from_secs(4);
 const FEED_BACKOFF: &[u64] = &[2, 5, 15, 30];
+/// Lines of the service's log `L` shows: `ulak service logs` has the rest.
+pub const SERVICE_LOG_LINES: usize = 2_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tab {
@@ -197,307 +204,9 @@ pub struct History {
 }
 
 #[derive(Debug, Clone)]
-pub struct Source {
-    pub name: String,
-    pub id: String,
-    pub ended: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct LogLine {
-    pub source: usize,
-    pub stamp: Option<String>,
-    pub text: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct LogView {
-    pub stream: u64,
-    pub sources: Vec<Source>,
-    pub lines: VecDeque<LogLine>,
-    pub dropped: u64,
-    pub follow: bool,
-    /// Logical lines between the newest line and the bottom of the view.
-    pub scroll: usize,
-    pub wrap: bool,
-    pub timestamps: bool,
-    pub search: Option<String>,
-    /// The line the last search jump landed on, drawn marked.
-    pub hit: Option<usize>,
-    /// Rows the view last drew, so a jump can show a match mid-screen.
-    pub page: std::cell::Cell<usize>,
-}
-
-impl LogView {
-    fn new(stream: u64, sources: Vec<Source>) -> LogView {
-        LogView {
-            stream,
-            sources,
-            lines: VecDeque::new(),
-            dropped: 0,
-            follow: true,
-            scroll: 0,
-            wrap: false,
-            timestamps: false,
-            search: None,
-            hit: None,
-            page: std::cell::Cell::new(0),
-        }
-    }
-
-    /// Lines arrive per container and per pipe: stdout and stderr are read
-    /// apart, so even one container's backlog lands as two bursts. Each
-    /// line is merged in by Docker's fixed-width stamp, scanning back only
-    /// as far as it must.
-    fn push(&mut self, source: usize, raw: &str) {
-        let (stamp, text) = engine::split_timestamp(raw);
-        let line = LogLine {
-            source,
-            stamp: stamp.map(str::to_string),
-            text: text.to_string(),
-        };
-        let at = match &line.stamp {
-            Some(stamp) => {
-                let mut at = self.lines.len();
-                let floor = at.saturating_sub(2_000);
-                while at > floor {
-                    match &self.lines[at - 1].stamp {
-                        Some(prev) if prev > stamp => at -= 1,
-                        _ => break,
-                    }
-                }
-                at
-            }
-            _ => self.lines.len(),
-        };
-        self.lines.insert(at, line);
-        if let Some(hit) = self.hit.as_mut()
-            && at <= *hit
-        {
-            *hit += 1;
-        }
-        if !self.follow && at >= self.lines.len() - 1 - self.scroll.min(self.lines.len() - 1) {
-            // Keep a reader's place: a line landing below what they see
-            // must not scroll the text out from under them.
-            self.scroll += 1;
-        }
-        if self.lines.len() > LOG_CAP {
-            self.lines.pop_front();
-            self.dropped += 1;
-            self.hit = self.hit.and_then(|h| h.checked_sub(1));
-        }
-    }
-
-    fn scroll_by(&mut self, delta: isize) {
-        let max = self.lines.len().saturating_sub(1);
-        let next = (self.scroll as isize + delta).clamp(0, max as isize) as usize;
-        self.scroll = next;
-        self.follow = next == 0;
-    }
-
-    /// Jump to the next match older or newer than the last one — or,
-    /// before any, than the bottom line — and show it mid-screen.
-    fn jump(&mut self, older: bool) -> bool {
-        let Some(term) = self.search.as_ref().map(|s| s.to_lowercase()) else {
-            return false;
-        };
-        let len = self.lines.len();
-        if len == 0 {
-            return false;
-        }
-        let bottom = len - 1 - self.scroll.min(len - 1);
-        let matches = |i: &usize| contains(&self.lines[*i].text, &term);
-        let found = if older {
-            (0..self.hit.unwrap_or(bottom + 1)).rev().find(matches)
-        } else {
-            (self.hit.unwrap_or(bottom) + 1..len).find(matches)
-        };
-        match found {
-            Some(i) => {
-                self.hit = Some(i);
-                self.scroll = (len - 1 - i).saturating_sub(self.page.get() / 2);
-                self.follow = self.scroll == 0;
-                true
-            }
-            None => false,
-        }
-    }
-}
-
-impl LogView {
-    /// Which match the marked line is, oldest first, and how many lines
-    /// match the search; `None` without a search.
-    pub fn tally(&self) -> Option<(Option<usize>, usize)> {
-        let term = self.search.as_ref()?.to_lowercase();
-        let mut nth = None;
-        let mut total = 0;
-        for (i, line) in self.lines.iter().enumerate() {
-            if contains(&line.text, &term) {
-                total += 1;
-                if self.hit == Some(i) {
-                    nth = Some(total);
-                }
-            }
-        }
-        Some((nth, total))
-    }
-}
-
-/// A scrollable text: an inspect document.
-#[derive(Debug, Clone, Default)]
-pub struct TextView {
-    pub req: u64,
-    pub lines: Vec<String>,
-    pub scroll: usize,
-    pub loading: bool,
-    pub error: Option<String>,
-    pub search: Option<String>,
-}
-
-impl TextView {
-    fn jump(&mut self, forward: bool) -> bool {
-        let Some(term) = self.search.as_ref().map(|s| s.to_lowercase()) else {
-            return false;
-        };
-        let hit = |i: &usize| self.lines[*i].to_lowercase().contains(&term);
-        let found = if forward {
-            (self.scroll + 1..self.lines.len()).find(hit)
-        } else {
-            (0..self.scroll).rev().find(hit)
-        };
-        match found {
-            Some(i) => {
-                self.scroll = i;
-                true
-            }
-            None => false,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Pane {
-    Logs,
-    Inspect,
-    Stats,
-}
-
-/// What a detail screen is about.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Subject {
-    Container(String),
-    Stack(String),
-    Image(String),
-    Volume(String),
-    Network(String),
-}
-
-impl Subject {
-    fn kind(&self) -> &'static str {
-        match self {
-            Subject::Container(_) | Subject::Stack(_) => "container",
-            Subject::Image(_) => "image",
-            Subject::Volume(_) => "volume",
-            Subject::Network(_) => "network",
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct Detail {
-    pub subject: Subject,
-    pub title: String,
-    pub pane: Pane,
-    pub logs: Option<LogView>,
-    pub inspect: TextView,
-}
-
-impl Detail {
-    pub fn panes(&self) -> &'static [Pane] {
-        match self.subject {
-            Subject::Container(_) => &[Pane::Logs, Pane::Inspect, Pane::Stats],
-            Subject::Stack(_) => &[Pane::Logs],
-            _ => &[Pane::Inspect],
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
 pub enum Screen {
     Main,
     Detail(Box<Detail>),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum Then {
-    Run(Action),
-    Quit,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Confirm {
-    pub question: String,
-    pub then: Then,
-    pub yes: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Prompt {
-    Filter,
-    Search,
-    Command,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Input {
-    pub prompt: Prompt,
-    pub text: String,
-    /// What the filter was before typing began, for Esc.
-    pub before: String,
-}
-
-/// `Leaving` is quitting while the tasks that were running stop: `App::leave`.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Overlay {
-    None,
-    Help { scroll: usize },
-    Confirm(Confirm),
-    Input(Input),
-    Tasks { selected: usize, scroll: usize },
-    Servers { selected: usize },
-    Leaving { since: Instant },
-    Ports(Ports),
-}
-
-/// The ports list: what Ulak forwards for one stack, by its id, or for
-/// one service of it when `service` is not empty (`App::forwards`).
-#[derive(Debug, Clone, PartialEq)]
-pub struct Ports {
-    pub stack: String,
-    pub service: String,
-    pub selected: usize,
-}
-
-/// A port Ulak forwards to this machine, as the ports list shows it.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Forward {
-    pub port: u32,
-    pub service: String,
-    /// `TunnelState::open`. When false, something on this machine holds
-    /// the port, and opening it would reach that instead.
-    pub open: bool,
-    /// `TunnelState::service_running`: `Some(false)` when no container
-    /// answers behind it.
-    pub running: Option<bool>,
-}
-
-/// What `o` does with a stack's ports, or one service's: `App::port_key`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum PortKey {
-    /// The only port, and it is tunneled: straight to the browser.
-    Open(u32),
-    /// Several, or one that is not tunneled: the ports list, which says why.
-    List,
 }
 
 #[derive(Debug, Clone)]
@@ -539,12 +248,29 @@ pub struct Toast {
 /// `App::ring`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
-    Run { task: u64, action: Action },
-    Cancel { task: u64 },
+    Run {
+        task: u64,
+        action: Action,
+    },
+    Cancel {
+        task: u64,
+    },
     Shell(Box<Container>),
-    OpenLogs { stream: u64, ids: Vec<String> },
-    CloseLogs { stream: u64 },
-    Fetch { req: u64, argv: Vec<String> },
+    OpenLogs {
+        stream: u64,
+        ids: Vec<String>,
+    },
+    CloseLogs {
+        stream: u64,
+    },
+    Fetch {
+        req: u64,
+        argv: Vec<String>,
+    },
+    /// Read the tail of the service's log on this machine.
+    ServiceLog {
+        req: u64,
+    },
     Poke(Want),
     Interest(Want),
     Open(String),
@@ -640,7 +366,7 @@ pub struct App {
     last_click: Option<(Instant, Position)>,
 }
 
-fn contains(hay: &str, needle_lower: &str) -> bool {
+pub(crate) fn contains(hay: &str, needle_lower: &str) -> bool {
     hay.to_lowercase().contains(needle_lower)
 }
 
@@ -692,7 +418,7 @@ impl App {
         app
     }
 
-    fn id(&mut self) -> u64 {
+    pub(crate) fn id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
     }
@@ -960,7 +686,7 @@ impl App {
     }
 
     /// Re-find every tab's cursor after the lists changed.
-    fn fix_selection(&mut self) {
+    pub(crate) fn fix_selection(&mut self) {
         for tab in TABS {
             let rows = self.rows_of(tab);
             let found = self.sel[tab.index()]
@@ -984,7 +710,7 @@ impl App {
         self.rows().get(self.sel[self.tab.index()].index).copied()
     }
 
-    fn select(&mut self, index: usize) {
+    pub(crate) fn select(&mut self, index: usize) {
         let rows = self.rows();
         if rows.is_empty() {
             return;
@@ -1011,65 +737,6 @@ impl App {
             Row::Group(g) | Row::Empty(g) => Some(g),
             Row::Container(i) => self.groups.iter().position(|g| g.members.contains(&i)),
             _ => None,
-        }
-    }
-
-    /// What Ulak forwards for a stack, by its id, or for one service of
-    /// it, from the service's own report. Only while the stack is
-    /// declared live, because a report about a stack nobody keeps is
-    /// history.
-    pub fn forwards(&self, stack: &str, service: &str) -> Vec<Forward> {
-        // A tunnel no running service holds open is history too, the way
-        // `ulak status` reads it, and a port shown from history is one
-        // that connects to nothing.
-        if !self.kept_live(stack) || !self.local.service_running {
-            return Vec::new();
-        }
-        let mut forwards: Vec<Forward> = self
-            .local
-            .statuses
-            .iter()
-            .filter(|(sid, _)| sid == stack)
-            .flat_map(|(_, st)| st.tunnels.iter())
-            .filter(|t| service.is_empty() || t.service == service)
-            .map(|t| Forward {
-                port: t.port,
-                service: t.service.clone(),
-                open: t.open,
-                running: t.service_running,
-            })
-            .collect();
-        forwards.sort_by_key(|f| f.port);
-        forwards.dedup_by_key(|f| f.port);
-        forwards
-    }
-
-    fn kept_live(&self, stack: &str) -> bool {
-        self.local
-            .catalog
-            .iter()
-            .any(|(sid, d)| sid == stack && d.live)
-    }
-
-    /// The localhost ports that reach this container's service.
-    pub fn ports_home(&self, project: &str, service: &str) -> Vec<u32> {
-        if project.is_empty() {
-            return Vec::new();
-        }
-        let id = crate::intent::stack_id(&self.dest, project);
-        self.forwards(&id, service)
-            .into_iter()
-            .filter(|f| f.open)
-            .map(|f| f.port)
-            .collect()
-    }
-
-    /// What `o` does here; the footer names the same thing.
-    pub fn port_key(&self, stack: &str, service: &str) -> Option<PortKey> {
-        match self.forwards(stack, service).as_slice() {
-            [] => None,
-            [only] if only.open => Some(PortKey::Open(only.port)),
-            _ => Some(PortKey::List),
         }
     }
 
@@ -1241,7 +908,7 @@ impl App {
                     d.inspect.loading = false;
                     match result {
                         Ok(text) => {
-                            d.inspect.lines = pretty(&text).lines().map(str::to_string).collect();
+                            d.inspect.land(&d.subject, &text);
                             d.inspect.error = None;
                         }
                         Err(why) => d.inspect.error = Some(why),
@@ -1299,13 +966,6 @@ impl App {
         let excess = finished.len().saturating_sub(TASKS_KEPT);
         let drop: BTreeSet<u64> = finished.into_iter().take(excess).collect();
         self.tasks.retain(|t| !drop.contains(&t.id));
-    }
-
-    fn logs_mut(&mut self, stream: u64) -> Option<&mut LogView> {
-        match &mut self.screen {
-            Screen::Detail(d) => d.logs.as_mut().filter(|l| l.stream == stream),
-            Screen::Main => None,
-        }
     }
 
     fn take_snapshot(&mut self, snap: Snapshot, took: Duration, now: Instant) {
@@ -1578,6 +1238,9 @@ impl App {
             KeyCode::Char('B') if self.tab == Tab::Images => {
                 return self.act(verbs::prune_build_cache(self.usage_of("Build Cache")), now);
             }
+            KeyCode::Char('L') if self.tab == Tab::Project => {
+                return self.open(Subject::ServiceLog, "service log".into(), Pane::Inspect);
+            }
             KeyCode::Char('a') if self.tab == Tab::Containers => {
                 self.show_stopped = !self.show_stopped;
                 self.fix_selection();
@@ -1620,7 +1283,7 @@ impl App {
     /// or Ctrl-C. The wait used to come after the loop, with nobody
     /// reading: every click and key made during it was left in the
     /// terminal for the shell.
-    fn leave(&mut self, now: Instant) -> Vec<Effect> {
+    pub(crate) fn leave(&mut self, now: Instant) -> Vec<Effect> {
         let running: Vec<u64> = self
             .tasks
             .iter()
@@ -1667,7 +1330,7 @@ impl App {
         self.run(action, now)
     }
 
-    fn run(&mut self, action: Action, now: Instant) -> Vec<Effect> {
+    pub(crate) fn run(&mut self, action: Action, now: Instant) -> Vec<Effect> {
         let task = self.id();
         self.tasks.push(TaskView {
             id: task,
@@ -1785,7 +1448,12 @@ impl App {
     }
 
     /// The verbs a container answers on the list and on its own page.
-    fn container_verb(&mut self, c: &Container, key: KeyEvent, now: Instant) -> Vec<Effect> {
+    pub(crate) fn container_verb(
+        &mut self,
+        c: &Container,
+        key: KeyEvent,
+        now: Instant,
+    ) -> Vec<Effect> {
         match key.code {
             KeyCode::Char('e') => {
                 if c.running() {
@@ -1834,93 +1502,6 @@ impl App {
         }
     }
 
-    fn open_ports(&mut self, stack: &str, service: &str, name: &str, now: Instant) -> Vec<Effect> {
-        match self.port_key(stack, service) {
-            Some(PortKey::Open(port)) => self.open_url(port, now),
-            Some(PortKey::List) => {
-                let selected = self
-                    .forwards(stack, service)
-                    .iter()
-                    .position(|f| f.open)
-                    .unwrap_or(0);
-                self.overlay = Overlay::Ports(Ports {
-                    stack: stack.to_string(),
-                    service: service.to_string(),
-                    selected,
-                });
-                Vec::new()
-            }
-            None => {
-                let said = if self.kept_live(stack) && !self.local.service_running {
-                    let fix = if self.service_fix().is_some() {
-                        " — I starts it"
-                    } else {
-                        ""
-                    };
-                    format!("no Ulak service is running, so nothing forwards {name}'s ports{fix}")
-                } else {
-                    format!(
-                        "{name} has no localhost port — Ulak forwards the published ports of stacks it keeps live"
-                    )
-                };
-                self.toast(Tone::Note, said, now);
-                Vec::new()
-            }
-        }
-    }
-
-    fn open_url(&mut self, port: u32, now: Instant) -> Vec<Effect> {
-        let url = format!("http://localhost:{port}");
-        self.toast(Tone::Note, format!("opening {url}"), now);
-        vec![Effect::Open(url)]
-    }
-
-    fn on_ports_key(&mut self, mut list: Ports, key: KeyEvent, now: Instant) -> Vec<Effect> {
-        let forwards = self.forwards(&list.stack, &list.service);
-        let chosen = match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => {
-                self.overlay = Overlay::None;
-                return Vec::new();
-            }
-            KeyCode::Up | KeyCode::Char('k') => {
-                list.selected = list.selected.saturating_sub(1);
-                self.overlay = Overlay::Ports(list);
-                return Vec::new();
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                list.selected = (list.selected + 1).min(forwards.len().saturating_sub(1));
-                self.overlay = Overlay::Ports(list);
-                return Vec::new();
-            }
-            KeyCode::Enter | KeyCode::Char('o') => forwards.get(list.selected),
-            KeyCode::Char(c @ '1'..='9') => forwards.get(c as usize - '1' as usize),
-            KeyCode::Char('y') => {
-                let Some(f) = forwards.get(list.selected) else {
-                    return Vec::new();
-                };
-                self.overlay = Overlay::None;
-                return self.copy(format!("localhost:{}", f.port), now);
-            }
-            _ => None,
-        };
-        let Some(f) = chosen else {
-            return Vec::new();
-        };
-        self.overlay = Overlay::None;
-        if !f.open {
-            self.toast(
-                Tone::Bad,
-                format!(
-                    "localhost:{0} is not tunneled: something on this machine holds it — lsof -i :{0}",
-                    f.port
-                ),
-                now,
-            );
-            return Vec::new();
-        }
-        self.open_url(f.port, now)
-    }
-
     /// `I`: what the service's problem says to type, asked first.
     fn install_service(&mut self, now: Instant) -> Vec<Effect> {
         let Some(how) = self.service_fix() else {
@@ -1936,7 +1517,7 @@ impl App {
         self.act(verbs::install_service(cwd, how), now)
     }
 
-    fn copy(&mut self, text: String, now: Instant) -> Vec<Effect> {
+    pub(crate) fn copy(&mut self, text: String, now: Instant) -> Vec<Effect> {
         self.toast(Tone::Note, format!("copied {text}"), now);
         vec![Effect::Copy(text)]
     }
@@ -2021,6 +1602,22 @@ impl App {
                 None if group.key.is_empty() => Vec::new(),
                 None => no_driver(self),
             },
+            KeyCode::Char('B') => match &group.driver {
+                Some(d) => {
+                    let action = verbs::compose_rebuild(d, &stack);
+                    self.act(action, now)
+                }
+                None if group.key.is_empty() => Vec::new(),
+                None => no_driver(self),
+            },
+            KeyCode::Char('p') => match &group.driver {
+                Some(d) => {
+                    let action = verbs::compose_pull(d, &stack);
+                    self.act(action, now)
+                }
+                None if group.key.is_empty() => Vec::new(),
+                None => no_driver(self),
+            },
             KeyCode::Char('s') => {
                 let action = match (&group.driver, any_running) {
                     (Some(d), true) => verbs::compose(d, &stack, &["stop"]),
@@ -2100,7 +1697,7 @@ impl App {
                 }
                 vec![Effect::Interest(Tab::Containers.interest())]
             }
-            KeyCode::Char('u' | 'D' | 'S' | 'c') => {
+            KeyCode::Char('u' | 'D' | 'S' | 'c' | 'B' | 'p') => {
                 let Some(d) = driver else {
                     self.toast(Tone::Bad, format!("the declaration for {stack} no longer rebuilds — its compose file may be gone"), now);
                     return Vec::new();
@@ -2109,6 +1706,8 @@ impl App {
                     KeyCode::Char('u') => verbs::compose(&d, &stack, &["up", "-d"]),
                     KeyCode::Char('D') => verbs::compose(&d, &stack, &["down"]),
                     KeyCode::Char('S') => verbs::sync(&d, &stack),
+                    KeyCode::Char('B') => verbs::compose_rebuild(&d, &stack),
+                    KeyCode::Char('p') => verbs::compose_pull(&d, &stack),
                     _ => verbs::doctor(&d, &stack),
                 };
                 self.act(action, now)
@@ -2150,441 +1749,6 @@ impl App {
         self.toast(Tone::Note, format!("switching to {dest}"), now);
         fx.push(Effect::Switch(dest));
         fx
-    }
-
-    fn open(&mut self, subject: Subject, title: String, pane: Pane) -> Vec<Effect> {
-        let mut fx = self.close_detail_fx();
-        let mut detail = Detail {
-            subject,
-            title,
-            pane,
-            logs: None,
-            inspect: TextView::default(),
-        };
-        fx.extend(self.load_pane(&mut detail));
-        self.screen = Screen::Detail(Box::new(detail));
-        fx
-    }
-
-    /// Start whatever the pane shows, if it has not started yet.
-    fn load_pane(&mut self, detail: &mut Detail) -> Vec<Effect> {
-        match (detail.pane, &detail.subject) {
-            (Pane::Logs, Subject::Container(id)) if detail.logs.is_none() => {
-                let stream = self.id();
-                let name = self
-                    .container_by_id(id)
-                    .map(|c| c.name.clone())
-                    .unwrap_or_else(|| id.clone());
-                detail.logs = Some(LogView::new(
-                    stream,
-                    vec![Source {
-                        name,
-                        id: id.clone(),
-                        ended: None,
-                    }],
-                ));
-                vec![Effect::OpenLogs {
-                    stream,
-                    ids: vec![id.clone()],
-                }]
-            }
-            (Pane::Inspect, subject)
-                if !detail.inspect.loading && detail.inspect.lines.is_empty() =>
-            {
-                let id = match subject {
-                    Subject::Container(id)
-                    | Subject::Image(id)
-                    | Subject::Volume(id)
-                    | Subject::Network(id) => id.clone(),
-                    Subject::Stack(_) => return Vec::new(),
-                };
-                match verbs::inspect_argv(subject.kind(), &id) {
-                    Ok(argv) => {
-                        let req = self.id();
-                        detail.inspect.req = req;
-                        detail.inspect.loading = true;
-                        detail.inspect.error = None;
-                        vec![Effect::Fetch { req, argv }]
-                    }
-                    Err(e) => {
-                        detail.inspect.error = Some(crate::ui::flatten(&e));
-                        Vec::new()
-                    }
-                }
-            }
-            _ => Vec::new(),
-        }
-    }
-
-    fn close_detail_fx(&mut self) -> Vec<Effect> {
-        match &self.screen {
-            Screen::Detail(d) => match &d.logs {
-                Some(logs) => vec![Effect::CloseLogs {
-                    stream: logs.stream,
-                }],
-                None => Vec::new(),
-            },
-            Screen::Main => Vec::new(),
-        }
-    }
-
-    fn back(&mut self) -> Vec<Effect> {
-        let fx = self.close_detail_fx();
-        self.screen = Screen::Main;
-        fx
-    }
-
-    fn on_detail_key(&mut self, key: KeyEvent, now: Instant) -> Vec<Effect> {
-        let Screen::Detail(detail) = &self.screen else {
-            return Vec::new();
-        };
-        let panes = detail.panes();
-        let pane = detail.pane;
-        let subject = detail.subject.clone();
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Backspace => return self.back(),
-            KeyCode::Tab | KeyCode::Right | KeyCode::BackTab | KeyCode::Left if panes.len() > 1 => {
-                let at = panes.iter().position(|p| *p == pane).unwrap_or(0) as isize;
-                let step = if matches!(key.code, KeyCode::Tab | KeyCode::Right) {
-                    1
-                } else {
-                    -1
-                };
-                let next = panes[(at + step).rem_euclid(panes.len() as isize) as usize];
-                return self.show_pane(next);
-            }
-            KeyCode::Char(c @ '1'..='3') => {
-                if let Some(next) = panes.get(c as usize - '1' as usize).copied() {
-                    return self.show_pane(next);
-                }
-                return Vec::new();
-            }
-            KeyCode::Char('/') if pane != Pane::Stats => {
-                self.overlay = Overlay::Input(Input {
-                    prompt: Prompt::Search,
-                    text: String::new(),
-                    before: String::new(),
-                });
-                return Vec::new();
-            }
-            _ => {}
-        }
-        if let Some(fx) = self.on_pane_key(pane, key) {
-            return fx;
-        }
-        // The subject's own verbs, as on the list.
-        match subject {
-            Subject::Container(id) => match self.container_by_id(&id).cloned() {
-                Some(c) => self.container_verb(&c, key, now),
-                None => Vec::new(),
-            },
-            Subject::Image(_) | Subject::Volume(_) | Subject::Network(_) | Subject::Stack(_) => {
-                Vec::new()
-            }
-        }
-    }
-
-    fn show_pane(&mut self, next: Pane) -> Vec<Effect> {
-        let Screen::Detail(detail) = &mut self.screen else {
-            return Vec::new();
-        };
-        let mut detail = std::mem::replace(
-            detail,
-            Box::new(Detail {
-                subject: Subject::Stack(String::new()),
-                title: String::new(),
-                pane: Pane::Logs,
-                logs: None,
-                inspect: TextView::default(),
-            }),
-        );
-        detail.pane = next;
-        let fx = self.load_pane(&mut detail);
-        self.screen = Screen::Detail(detail);
-        fx
-    }
-
-    /// Scrolling and toggles inside a pane; `None` when the key is not
-    /// the pane's, so the subject's verbs get a turn.
-    fn on_pane_key(&mut self, pane: Pane, key: KeyEvent) -> Option<Vec<Effect>> {
-        let Screen::Detail(detail) = &mut self.screen else {
-            return None;
-        };
-        let page = 20isize;
-        match pane {
-            Pane::Logs => {
-                let logs = detail.logs.as_mut()?;
-                match key.code {
-                    KeyCode::Up | KeyCode::Char('k') => logs.scroll_by(1),
-                    KeyCode::Down | KeyCode::Char('j') => logs.scroll_by(-1),
-                    KeyCode::PageUp => logs.scroll_by(page),
-                    KeyCode::PageDown => logs.scroll_by(-page),
-                    KeyCode::Home | KeyCode::Char('g') => logs.scroll_by(isize::MAX / 2),
-                    KeyCode::End | KeyCode::Char('G') => logs.scroll_by(isize::MIN / 2),
-                    KeyCode::Char('f') => {
-                        logs.follow = !logs.follow;
-                        if logs.follow {
-                            logs.scroll = 0;
-                        }
-                    }
-                    KeyCode::Char('w') => logs.wrap = !logs.wrap,
-                    KeyCode::Char('t') => logs.timestamps = !logs.timestamps,
-                    KeyCode::Char('n') => {
-                        logs.jump(true);
-                    }
-                    KeyCode::Char('N') => {
-                        logs.jump(false);
-                    }
-                    KeyCode::Char('c') => {
-                        logs.lines.clear();
-                        logs.scroll = 0;
-                        logs.follow = true;
-                        logs.hit = None;
-                    }
-                    _ => return None,
-                }
-                Some(Vec::new())
-            }
-            Pane::Inspect => {
-                let text = &mut detail.inspect;
-                let max = text.lines.len().saturating_sub(1);
-                match key.code {
-                    KeyCode::Up | KeyCode::Char('k') => text.scroll = text.scroll.saturating_sub(1),
-                    KeyCode::Down | KeyCode::Char('j') => text.scroll = (text.scroll + 1).min(max),
-                    KeyCode::PageUp => text.scroll = text.scroll.saturating_sub(page as usize),
-                    KeyCode::PageDown => text.scroll = (text.scroll + page as usize).min(max),
-                    KeyCode::Home | KeyCode::Char('g') => text.scroll = 0,
-                    KeyCode::End | KeyCode::Char('G') => text.scroll = max,
-                    KeyCode::Char('n') => {
-                        text.jump(true);
-                    }
-                    KeyCode::Char('N') => {
-                        text.jump(false);
-                    }
-                    _ => return None,
-                }
-                Some(Vec::new())
-            }
-            Pane::Stats => None,
-        }
-    }
-
-    fn on_confirm_key(&mut self, mut c: Confirm, key: KeyEvent, now: Instant) -> Vec<Effect> {
-        let decided = match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') => Some(true),
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Char('q') => {
-                Some(false)
-            }
-            KeyCode::Enter => Some(c.yes),
-            KeyCode::Left
-            | KeyCode::Right
-            | KeyCode::Tab
-            | KeyCode::BackTab
-            | KeyCode::Char('h')
-            | KeyCode::Char('l') => {
-                c.yes = !c.yes;
-                self.overlay = Overlay::Confirm(c);
-                return Vec::new();
-            }
-            _ => None,
-        };
-        match decided {
-            None => Vec::new(),
-            Some(false) => {
-                self.overlay = Overlay::None;
-                // Said, so an Enter on the default reads as the No it is
-                // and not as a command that ran and did nothing.
-                if let Then::Run(action) = &c.then {
-                    self.toast(Tone::Note, format!("{}: cancelled", action.title), now);
-                }
-                Vec::new()
-            }
-            Some(true) => {
-                self.overlay = Overlay::None;
-                match c.then {
-                    Then::Quit => self.leave(now),
-                    Then::Run(action) => {
-                        let deleting_here = matches!(
-                            (&self.screen, &action.plan),
-                            (Screen::Detail(d), verbs::Plan::Daemon(argv))
-                                if matches!(&d.subject, Subject::Container(id) if argv.first().map(String::as_str) == Some("rm") && argv.contains(id))
-                        );
-                        let mut fx = self.run(action, now);
-                        if deleting_here {
-                            fx.extend(self.back());
-                        }
-                        fx
-                    }
-                }
-            }
-        }
-    }
-
-    fn on_input_key(&mut self, mut input: Input, key: KeyEvent, now: Instant) -> Vec<Effect> {
-        match key.code {
-            KeyCode::Esc => {
-                if input.prompt == Prompt::Filter {
-                    self.filter = input.before.clone();
-                    self.fix_selection();
-                }
-                self.overlay = Overlay::None;
-                return Vec::new();
-            }
-            KeyCode::Enter => {
-                self.overlay = Overlay::None;
-                return self.submit(input, now);
-            }
-            KeyCode::Backspace => {
-                input.text.pop();
-            }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                input.text.clear()
-            }
-            KeyCode::Char(ch) => input.text.push(ch),
-            _ => {}
-        }
-        if input.prompt == Prompt::Filter {
-            // Live: the list narrows as you type.
-            self.filter = input.text.clone();
-            self.fix_selection();
-            self.select(0);
-        }
-        self.overlay = Overlay::Input(input);
-        Vec::new()
-    }
-
-    fn submit(&mut self, input: Input, now: Instant) -> Vec<Effect> {
-        match input.prompt {
-            Prompt::Filter => {
-                self.filter = input.text;
-                self.fix_selection();
-                Vec::new()
-            }
-            Prompt::Search => {
-                let term = (!input.text.is_empty()).then_some(input.text);
-                let mut missed = None;
-                if let Screen::Detail(d) = &mut self.screen {
-                    match d.pane {
-                        Pane::Logs => {
-                            if let Some(logs) = d.logs.as_mut() {
-                                logs.search = term.clone();
-                                logs.hit = None;
-                                if term.is_some() && !logs.jump(true) && !logs.jump(false) {
-                                    missed = term.clone();
-                                }
-                            }
-                        }
-                        Pane::Inspect => {
-                            d.inspect.search = term.clone();
-                            if term.is_some() {
-                                d.inspect.scroll = 0;
-                                let first = d.inspect.lines.first().is_some_and(|l| {
-                                    l.to_lowercase()
-                                        .contains(&term.clone().unwrap_or_default().to_lowercase())
-                                });
-                                if !first && !d.inspect.jump(true) {
-                                    missed = term.clone();
-                                }
-                            }
-                        }
-                        Pane::Stats => {}
-                    }
-                }
-                if let Some(term) = missed {
-                    self.toast(Tone::Note, format!("no match for “{term}”"), now);
-                }
-                Vec::new()
-            }
-            Prompt::Command => {
-                if input.text.trim().is_empty() {
-                    return Vec::new();
-                }
-                let (cwd, env) = match self.here.as_ref().filter(|h| h.dest == self.dest) {
-                    Some(h) => (h.driver.cwd.clone(), h.driver.env.clone()),
-                    None => (
-                        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/")),
-                        crate::config::env_var_for("host").map(|v| (v, self.dest.clone())),
-                    ),
-                };
-                match verbs::typed(cwd, env, &input.text) {
-                    Ok(action) => {
-                        let fx = self.run(action, now);
-                        self.overlay = Overlay::Tasks {
-                            selected: self.tasks.len().saturating_sub(1),
-                            scroll: 0,
-                        };
-                        fx
-                    }
-                    Err(e) => {
-                        self.toast(Tone::Bad, crate::ui::flatten(&e), now);
-                        Vec::new()
-                    }
-                }
-            }
-        }
-    }
-
-    fn on_tasks_key(&mut self, selected: usize, scroll: usize, key: KeyEvent) -> Vec<Effect> {
-        let len = self.tasks.len();
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('T') => self.overlay = Overlay::None,
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.overlay = Overlay::Tasks {
-                    selected: selected.saturating_sub(1),
-                    scroll: 0,
-                }
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.overlay = Overlay::Tasks {
-                    selected: (selected + 1).min(len.saturating_sub(1)),
-                    scroll: 0,
-                }
-            }
-            KeyCode::PageUp => {
-                self.overlay = Overlay::Tasks {
-                    selected,
-                    scroll: scroll + 10,
-                }
-            }
-            KeyCode::PageDown => {
-                self.overlay = Overlay::Tasks {
-                    selected,
-                    scroll: scroll.saturating_sub(10),
-                }
-            }
-            KeyCode::Char('x') => {
-                if let Some(t) = self.tasks.get(selected).filter(|t| t.running()) {
-                    return vec![Effect::Cancel { task: t.id }];
-                }
-            }
-            _ => {}
-        }
-        Vec::new()
-    }
-
-    fn on_servers_key(&mut self, selected: usize, key: KeyEvent, now: Instant) -> Vec<Effect> {
-        let servers = self.servers();
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('@') => self.overlay = Overlay::None,
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.overlay = Overlay::Servers {
-                    selected: selected.saturating_sub(1),
-                }
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.overlay = Overlay::Servers {
-                    selected: (selected + 1).min(servers.len().saturating_sub(1)),
-                }
-            }
-            KeyCode::Enter => {
-                self.overlay = Overlay::None;
-                if let Some(dest) = servers.get(selected).cloned() {
-                    return self.switch(dest, now);
-                }
-            }
-            _ => {}
-        }
-        Vec::new()
     }
 
     pub fn on_mouse(&mut self, ev: MouseEvent, hits: &Hits, now: Instant) -> Vec<Effect> {
@@ -2741,17 +1905,10 @@ fn freed(line: &str) -> Option<&str> {
     (!size.is_empty()).then_some(size)
 }
 
-/// Pretty-print a JSON document; anything else is shown as it came.
-fn pretty(text: &str) -> String {
-    serde_json::from_str::<serde_json::Value>(text)
-        .ok()
-        .and_then(|v| serde_json::to_string_pretty(&v).ok())
-        .unwrap_or_else(|| text.to_string())
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::engine;
     use crate::intent::{Desired, Status, TunnelState};
     use std::path::PathBuf;
 
@@ -2826,7 +1983,7 @@ pub(crate) mod tests {
         app
     }
 
-    fn names(app: &App) -> Vec<String> {
+    pub(crate) fn names(app: &App) -> Vec<String> {
         app.rows()
             .iter()
             .map(|r| match r {
@@ -2919,25 +2076,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_destructive_verb_asks_and_enter_on_a_fresh_dialog_is_no() {
-        let mut a = app();
-        a.on_key(code(KeyCode::Down), Instant::now());
-        assert!(a.on_key(key('d'), Instant::now()).is_empty());
-        assert!(matches!(a.overlay, Overlay::Confirm(_)));
-        assert!(a.on_key(code(KeyCode::Enter), Instant::now()).is_empty());
-        assert_eq!(a.overlay, Overlay::None);
-        assert!(a.tasks.is_empty(), "No must run nothing");
-
-        a.on_key(key('d'), Instant::now());
-        let fx = a.on_key(key('y'), Instant::now());
-        let [Effect::Run { action, .. }] = fx.as_slice() else {
-            panic!("{fx:?}");
-        };
-        assert!(matches!(&action.plan, verbs::Plan::Daemon(argv) if argv[0] == "rm"));
-        assert_eq!(a.running_tasks(), 1);
-    }
-
-    #[test]
     fn s_stops_a_running_container_and_starts_a_stopped_one() {
         let mut a = app();
         a.on_key(code(KeyCode::Down), Instant::now());
@@ -2976,19 +2114,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_filter_narrows_live_and_esc_puts_it_back() {
-        let mut a = app();
-        a.on_key(key('/'), Instant::now());
-        for c in "web".chars() {
-            a.on_key(key(c), Instant::now());
-        }
-        assert_eq!(names(&a), vec!["[demo]", "demo-web-1"]);
-        a.on_key(code(KeyCode::Esc), Instant::now());
-        assert_eq!(a.filter, "");
-        assert_eq!(names(&a).len(), 7);
-    }
-
-    #[test]
     fn collapsing_a_group_hides_its_rows_and_keeps_the_cursor_on_it() {
         let mut a = app();
         a.on_key(code(KeyCode::Enter), Instant::now());
@@ -2997,159 +2122,6 @@ pub(crate) mod tests {
             ["[demo]".to_string(), "[other]".to_string()]
         );
         assert_eq!(a.selected(), Some(Row::Group(0)));
-    }
-
-    #[test]
-    fn enter_opens_logs_and_esc_closes_the_stream() {
-        let mut a = app();
-        a.on_key(code(KeyCode::Down), Instant::now());
-        let fx = a.on_key(code(KeyCode::Enter), Instant::now());
-        let [Effect::OpenLogs { stream, ids }] = fx.as_slice() else {
-            panic!("{fx:?}");
-        };
-        let stream = *stream;
-        assert_eq!(ids.len(), 1);
-        a.on_msg(
-            Msg::Lines {
-                stream,
-                source: 0,
-                lines: vec!["2026-10-12T21:08:44.039917653Z ready".into()],
-            },
-            Instant::now(),
-        );
-        let Screen::Detail(d) = &a.screen else {
-            panic!("expected the container page");
-        };
-        let logs = d.logs.as_ref().unwrap();
-        assert_eq!(logs.lines[0].text, "ready");
-        assert_eq!(
-            logs.lines[0].stamp.as_deref(),
-            Some("2026-10-12T21:08:44.039917653Z")
-        );
-        let fx = a.on_key(code(KeyCode::Esc), Instant::now());
-        assert_eq!(fx, vec![Effect::CloseLogs { stream }]);
-        assert!(matches!(a.screen, Screen::Main));
-    }
-
-    #[test]
-    fn a_stack_view_merges_its_containers_lines_by_time() {
-        let mut view = LogView::new(
-            1,
-            vec![
-                Source {
-                    name: "web".into(),
-                    id: "a".into(),
-                    ended: None,
-                },
-                Source {
-                    name: "db".into(),
-                    id: "b".into(),
-                    ended: None,
-                },
-            ],
-        );
-        view.push(0, "2026-10-12T21:00:02.000000000Z web two");
-        view.push(1, "2026-10-12T21:00:01.000000000Z db one");
-        view.push(1, "2026-10-12T21:00:03.000000000Z db three");
-        let texts: Vec<&str> = view.lines.iter().map(|l| l.text.as_str()).collect();
-        assert_eq!(texts, vec!["db one", "web two", "db three"]);
-    }
-
-    #[test]
-    fn one_containers_stderr_backlog_lands_between_its_stdout_lines() {
-        let mut view = LogView::new(
-            1,
-            vec![Source {
-                name: "worker".into(),
-                id: "a".into(),
-                ended: None,
-            }],
-        );
-        // The stdout reader drains its burst before the stderr reader runs.
-        view.push(0, "2026-10-12T21:00:01.000000000Z tick 1");
-        view.push(0, "2026-10-12T21:00:03.000000000Z tick 2");
-        view.push(0, "2026-10-12T21:00:05.000000000Z tick 3");
-        view.push(0, "2026-10-12T21:00:04.000000000Z ERROR job 2");
-        let texts: Vec<&str> = view.lines.iter().map(|l| l.text.as_str()).collect();
-        assert_eq!(texts, vec!["tick 1", "tick 2", "ERROR job 2", "tick 3"]);
-    }
-
-    #[test]
-    fn scrolling_up_stops_following_and_new_lines_keep_the_readers_place() {
-        let mut view = LogView::new(
-            1,
-            vec![Source {
-                name: "web".into(),
-                id: "a".into(),
-                ended: None,
-            }],
-        );
-        for i in 0..10 {
-            view.push(0, &format!("line {i}"));
-        }
-        view.scroll_by(3);
-        assert!(!view.follow);
-        view.push(0, "line 10");
-        assert_eq!(view.scroll, 4, "the reader's line stays put");
-        view.scroll_by(isize::MIN / 2);
-        assert!(view.follow && view.scroll == 0);
-    }
-
-    #[test]
-    fn the_log_cap_drops_the_oldest_and_counts_them() {
-        let mut view = LogView::new(
-            1,
-            vec![Source {
-                name: "web".into(),
-                id: "a".into(),
-                ended: None,
-            }],
-        );
-        for i in 0..LOG_CAP + 5 {
-            view.push(0, &format!("{i}"));
-        }
-        assert_eq!(view.lines.len(), LOG_CAP);
-        assert_eq!(view.dropped, 5);
-        assert_eq!(view.lines[0].text, "5");
-    }
-
-    #[test]
-    fn search_jumps_to_older_matches_first() {
-        let mut view = LogView::new(
-            1,
-            vec![Source {
-                name: "web".into(),
-                id: "a".into(),
-                ended: None,
-            }],
-        );
-        for text in ["boot", "ERROR one", "ok", "error two", "ok"] {
-            view.push(0, text);
-        }
-        view.search = Some("error".into());
-        assert!(view.jump(true));
-        assert_eq!(view.scroll, 1, "error two is one above the bottom");
-        assert!(view.jump(true));
-        assert_eq!(view.scroll, 3);
-        assert!(!view.jump(true), "nothing older");
-        assert!(view.jump(false));
-        assert_eq!(view.scroll, 1);
-        // With a page drawn, the match lands mid-screen, and the next
-        // jump starts from the match, not from the bottom.
-        view.page.set(4);
-        view.hit = None;
-        view.scroll = 0;
-        assert!(view.jump(true));
-        assert_eq!(
-            (view.hit, view.scroll),
-            (Some(3), 0),
-            "too near the bottom to centre"
-        );
-        assert!(view.jump(true));
-        assert_eq!((view.hit, view.scroll), (Some(1), 1));
-        // A line arriving keeps the mark on the same text.
-        view.push(0, "later");
-        assert_eq!(view.lines[view.hit.unwrap()].text, "ERROR one");
     }
 
     #[test]
@@ -3448,6 +2420,7 @@ pub(crate) mod tests {
                     service: (*service).into(),
                     open: *open,
                     service_running: Some(true),
+                    remote_port: None,
                 })
                 .collect(),
             ..Status::default()
@@ -3467,214 +2440,13 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn localhost_ports_come_from_a_live_stacks_tunnels_only() {
-        let mut a = app();
-        declare(
-            &mut a,
-            "demo",
-            true,
-            &[(8080, "web", true), (5432, "db", false)],
-        );
-        assert_eq!(a.ports_home("demo", "web"), vec![8080]);
-        assert_eq!(
-            a.ports_home("demo", "db"),
-            Vec::<u32>::new(),
-            "a port not tunneled is not home"
-        );
-        assert_eq!(a.ports_home("demo", ""), vec![8080]);
-        declare(&mut a, "demo", false, &[(8080, "web", true)]);
-        assert!(
-            a.ports_home("demo", "web").is_empty(),
-            "history is not a port"
-        );
-        // `o` on the web row opens it while live.
-        declare(&mut a, "demo", true, &[(8080, "web", true)]);
-        a.select(2);
-        let fx = a.on_key(key('o'), Instant::now());
-        assert_eq!(fx, vec![Effect::Open("http://localhost:8080".into())]);
-    }
-
-    #[test]
-    fn a_service_that_is_not_running_brings_no_port_home() {
-        let mut a = app();
-        declare(&mut a, "demo", true, &[(8080, "web", true)]);
-        assert_eq!(a.ports_home("demo", "web"), vec![8080]);
-        let mut dead = a.local.clone();
-        dead.service_running = false;
-        a.on_msg(Msg::Local(Box::new(dead)), Instant::now());
-        assert!(
-            a.ports_home("demo", "web").is_empty(),
-            "its status.json is history now"
-        );
-        a.select(2);
-        let fx = a.on_key(key('o'), Instant::now());
-        assert!(
-            !fx.iter().any(|e| matches!(e, Effect::Open(_))),
-            "o opens no dead port: {fx:?}"
-        );
-        let said = &a.toasts.last().unwrap().text;
-        assert!(
-            said.starts_with("no Ulak service is running, so nothing forwards demo-web-1's ports")
-                && !said.contains("I starts it"),
-            "the reason, and no key that would not help: {said}"
-        );
-        service(
-            &mut a,
-            Some("the service agent is installed but nothing is running"),
-            false,
-            true,
-        );
-        a.on_key(key('o'), Instant::now());
-        let said = &a.toasts.last().unwrap().text;
-        assert!(said.ends_with(" — I starts it"), "{said}");
-    }
-
     /// The service as `agent::health` would report it.
-    fn service(a: &mut App, problem: Option<&str>, running: bool, installed: bool) {
+    pub(crate) fn service(a: &mut App, problem: Option<&str>, running: bool, installed: bool) {
         let mut local = a.local.clone();
         local.service_problem = problem.map(str::to_string);
         local.service_running = running;
         local.service_installed = installed;
         a.on_msg(Msg::Local(Box::new(local)), Instant::now());
-    }
-
-    fn ports_listed(a: &App) -> (Vec<u32>, String, usize) {
-        let Overlay::Ports(list) = &a.overlay else {
-            panic!("no ports list: {:?}", a.overlay);
-        };
-        let ports = a
-            .forwards(&list.stack, &list.service)
-            .iter()
-            .map(|f| f.port)
-            .collect();
-        (ports, list.service.clone(), list.selected)
-    }
-
-    #[test]
-    fn o_opens_the_only_port_and_lists_several_or_one_that_is_not_tunneled() {
-        let mut a = app();
-        declare(&mut a, "demo", true, &[(8080, "web", true)]);
-        a.select(2);
-        assert_eq!(
-            a.on_key(key('o'), Instant::now()),
-            vec![Effect::Open("http://localhost:8080".into())]
-        );
-        declare(
-            &mut a,
-            "demo",
-            true,
-            &[(8443, "web", true), (8080, "web", true), (5432, "db", true)],
-        );
-        assert!(a.on_key(key('o'), Instant::now()).is_empty());
-        assert_eq!(
-            ports_listed(&a),
-            (vec![8080, 8443], "web".to_string(), 0),
-            "the web row lists web's ports, in order"
-        );
-        a.overlay = Overlay::None;
-        a.select(0);
-        a.on_key(key('o'), Instant::now());
-        assert_eq!(
-            ports_listed(&a),
-            (vec![5432, 8080, 8443], String::new(), 0),
-            "the stack's row lists every service's"
-        );
-        a.overlay = Overlay::None;
-        declare(
-            &mut a,
-            "demo",
-            true,
-            &[(5432, "db", false), (8080, "web", true)],
-        );
-        a.select(1);
-        a.on_key(key('o'), Instant::now());
-        assert_eq!(
-            ports_listed(&a),
-            (vec![5432], "db".to_string(), 0),
-            "one port that is not tunneled is listed, so the list can say why"
-        );
-    }
-
-    #[test]
-    fn the_ports_list_opens_by_number_or_enter_copies_with_y_and_explains_a_held_port() {
-        let mut a = app();
-        declare(
-            &mut a,
-            "demo",
-            true,
-            &[
-                (5432, "db", false),
-                (3000, "web", true),
-                (8080, "web", true),
-            ],
-        );
-        a.select(0);
-        a.on_key(key('o'), Instant::now());
-        assert_eq!(
-            ports_listed(&a),
-            (vec![3000, 5432, 8080], String::new(), 0),
-            "the cursor starts on a port that opens"
-        );
-        assert_eq!(
-            a.on_key(key('3'), Instant::now()),
-            vec![Effect::Open("http://localhost:8080".into())]
-        );
-        assert_eq!(a.overlay, Overlay::None);
-
-        a.on_key(key('o'), Instant::now());
-        assert!(a.on_key(key('2'), Instant::now()).is_empty());
-        let toast = a.toasts.last().unwrap();
-        assert_eq!(toast.tone, Tone::Bad);
-        assert!(toast.text.contains("lsof -i :5432"), "{}", toast.text);
-
-        a.on_key(key('o'), Instant::now());
-        assert!(
-            a.on_key(key('9'), Instant::now()).is_empty(),
-            "no ninth port: nothing happens"
-        );
-        assert!(matches!(a.overlay, Overlay::Ports(_)));
-        for _ in 0..3 {
-            a.on_key(code(KeyCode::Down), Instant::now());
-        }
-        assert_eq!(ports_listed(&a).2, 2, "down stops at the last");
-        assert_eq!(
-            a.on_key(key('y'), Instant::now()),
-            vec![Effect::Copy("localhost:8080".into())]
-        );
-        a.on_key(key('o'), Instant::now());
-        assert_eq!(
-            a.on_key(code(KeyCode::Enter), Instant::now()),
-            vec![Effect::Open("http://localhost:3000".into())]
-        );
-        a.on_key(key('o'), Instant::now());
-        assert!(a.on_key(code(KeyCode::Esc), Instant::now()).is_empty());
-        assert_eq!(a.overlay, Overlay::None);
-    }
-
-    #[test]
-    fn a_click_picks_a_port_and_a_double_click_opens_it() {
-        let mut a = app();
-        declare(
-            &mut a,
-            "demo",
-            true,
-            &[(3000, "web", true), (8080, "web", true)],
-        );
-        a.select(2);
-        a.on_key(key('o'), Instant::now());
-        let hits = Hits {
-            picks: Some((Rect::new(30, 10, 40, 2), 0)),
-            dialog: Some(Rect::new(29, 9, 42, 4)),
-            ..Hits::default()
-        };
-        let t0 = Instant::now();
-        assert!(a.on_mouse(left_click(35, 11), &hits, t0).is_empty());
-        assert_eq!(ports_listed(&a).2, 1);
-        assert_eq!(
-            a.on_mouse(left_click(35, 11), &hits, t0 + Duration::from_millis(100)),
-            vec![Effect::Open("http://localhost:8080".into())]
-        );
     }
 
     #[test]
@@ -3896,7 +2668,7 @@ pub(crate) mod tests {
         assert!(matches!(fx.as_slice(), [Effect::OpenLogs { .. }]), "{fx:?}");
     }
 
-    fn left_click(column: u16, row: u16) -> MouseEvent {
+    pub(crate) fn left_click(column: u16, row: u16) -> MouseEvent {
         MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column,
@@ -3926,42 +2698,6 @@ pub(crate) mod tests {
         };
         a.on_mouse(left_click(12, 23), &hits, Instant::now());
         assert!(matches!(a.overlay, Overlay::Help { .. }), "{:?}", a.overlay);
-    }
-
-    #[test]
-    fn a_click_outside_a_confirm_dialog_answers_no() {
-        let mut a = app();
-        a.select(1);
-        a.on_key(KeyEvent::from(KeyCode::Char('d')), Instant::now());
-        assert!(matches!(a.overlay, Overlay::Confirm(_)), "{:?}", a.overlay);
-        let hits = Hits {
-            dialog: Some(Rect::new(20, 8, 40, 7)),
-            ..Hits::default()
-        };
-        let inside = a.on_mouse(left_click(30, 10), &hits, Instant::now());
-        assert!(inside.is_empty());
-        assert!(matches!(a.overlay, Overlay::Confirm(_)));
-        let outside = a.on_mouse(left_click(2, 2), &hits, Instant::now());
-        assert!(outside.is_empty(), "{outside:?}");
-        assert_eq!(a.overlay, Overlay::None);
-    }
-
-    #[test]
-    fn a_confirm_button_click_is_its_answer() {
-        let mut a = app();
-        a.select(1);
-        a.on_key(KeyEvent::from(KeyCode::Char('d')), Instant::now());
-        let hits = Hits {
-            keys: vec![
-                (Rect::new(30, 12, 4, 1), "n".into()),
-                (Rect::new(37, 12, 5, 1), "y".into()),
-            ],
-            dialog: Some(Rect::new(20, 8, 40, 7)),
-            ..Hits::default()
-        };
-        let fx = a.on_mouse(left_click(38, 12), &hits, Instant::now());
-        assert!(matches!(fx.as_slice(), [Effect::Run { .. }]), "{fx:?}");
-        assert_eq!(a.overlay, Overlay::None);
     }
 
     #[test]
@@ -4029,20 +2765,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn declining_a_question_says_nothing_was_done() {
-        for no in [key('n'), code(KeyCode::Esc), code(KeyCode::Enter)] {
-            let mut a = app();
-            a.on_key(key('2'), Instant::now());
-            a.on_key(key('P'), Instant::now());
-            let fx = a.on_key(no, Instant::now());
-            assert!(fx.is_empty(), "{no:?}: {fx:?}");
-            assert_eq!(a.overlay, Overlay::None);
-            let toast = a.toasts.last().expect("a word about it");
-            assert_eq!(toast.text, "prune unused images: cancelled", "{no:?}");
-        }
-    }
-
-    #[test]
     fn a_prune_that_worked_says_what_docker_says_it_freed() {
         assert_eq!(freed("Total reclaimed space: 3.404GB"), Some("3.404GB"));
         assert_eq!(freed("Total:\t3.532GB"), Some("3.532GB"));
@@ -4083,9 +2805,74 @@ pub(crate) mod tests {
         assert_eq!(toast.text, "prune unused images · 3.404GB freed");
     }
 
-    #[test]
-    fn inspect_text_is_pretty_printed() {
-        assert_eq!(pretty("[{\"a\":1}]"), "[\n  {\n    \"a\": 1\n  }\n]");
-        assert_eq!(pretty("not json"), "not json");
+    pub(crate) fn ran(fx: &[Effect]) -> Vec<String> {
+        fx.iter()
+            .filter_map(|e| match e {
+                Effect::Run { action, .. } => Some(action.title.clone()),
+                _ => None,
+            })
+            .collect()
     }
+
+    #[test]
+    fn b_rebuilds_and_p_pulls_a_stack_on_both_tabs_and_p_still_prunes_containers() {
+        let mut a = app();
+        let now = Instant::now();
+        a.select(0);
+        assert_eq!(a.selected(), Some(Row::Group(0)), "demo comes first");
+        assert_eq!(
+            ran(&a.on_key(key('B'), now)),
+            ["compose up -d --build (demo)"]
+        );
+        assert_eq!(ran(&a.on_key(key('p'), now)), ["compose pull (demo)"]);
+        // A stack nobody declared here has no files to build or pull from.
+        let other = a.groups.iter().position(|g| g.key == "other").unwrap();
+        let at = a
+            .rows()
+            .iter()
+            .position(|r| *r == Row::Group(other))
+            .unwrap();
+        a.select(at);
+        for k in ['B', 'p'] {
+            assert!(a.on_key(key(k), now).is_empty());
+            assert!(
+                a.toasts
+                    .last()
+                    .is_some_and(|t| t.text.contains("not started from this machine")),
+                "{k}"
+            );
+        }
+        // `P` on the Containers tab is the tab's own prune, whatever is selected.
+        a.on_key(key('P'), now);
+        assert!(
+            matches!(&a.overlay, Overlay::Confirm(c) if matches!(&c.then, Then::Run(act) if act.title == "prune stopped containers")),
+            "{:?}",
+            a.overlay
+        );
+        a.overlay = Overlay::None;
+
+        a.on_key(key('5'), now);
+        a.select(0);
+        assert_eq!(a.selected(), Some(Row::Here));
+        assert_eq!(
+            ran(&a.on_key(key('B'), now)),
+            ["compose up -d --build (demo)"]
+        );
+        assert_eq!(ran(&a.on_key(key('p'), now)), ["compose pull (demo)"]);
+    }
+
+    pub(crate) const INSPECT: &str = r#"[{
+        "Id": "abc",
+        "Config": {"Env": ["PATH=/usr/bin", "DB_PASSWORD=hunter2", "EMPTY="]},
+        "Mounts": [
+            {"Type": "volume", "Name": "pgdata", "Source": "/var/lib/docker/volumes/pgdata/_data",
+             "Destination": "/var/lib/postgresql/data", "RW": true},
+            {"Type": "bind", "Source": "/srv/conf", "Destination": "/etc/app", "RW": false}
+        ],
+        "NetworkSettings": {"Ports": {
+            "8080/tcp": [{"HostIp": "0.0.0.0", "HostPort": "18080"}, {"HostIp": "::", "HostPort": "18080"}],
+            "443/tcp": null,
+            "80/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8000"}]
+        }}
+    }]"#;
 }

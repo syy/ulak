@@ -218,6 +218,8 @@ impl Report {
                     Source::Default => ("default".to_string(), None),
                     Source::File(p) => (p.display().to_string(), None),
                     Source::Env(var) => ("env".to_string(), Some(var)),
+                    // Typed for this command: the flag itself is the layer.
+                    Source::Flag(flag) => (flag.to_string(), None),
                 };
                 SettingRow {
                     key,
@@ -374,8 +376,21 @@ fn settings_of(c: &Config) -> Vec<(&'static str, String)> {
         ("sync.max_delete", c.sync.max_delete.to_string()),
         ("sync.no_history", c.sync.no_history.to_string()),
         ("forward.auto", c.forward.auto.to_string()),
+        ("forward.remap", remap(&c.forward.remap)),
         ("service.auto", c.service.auto.to_string()),
     ]
+}
+
+/// `SERVER:LOCAL` pairs in server-port order — the spelling
+/// `ULAK_FORWARD_REMAP` takes, so the value reads back as typed.
+fn remap(map: &BTreeMap<u16, u16>) -> String {
+    if map.is_empty() {
+        return "(none)".to_string();
+    }
+    map.iter()
+        .map(|(server, local)| format!("{server}:{local}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn list(v: &[String]) -> String {
@@ -734,6 +749,30 @@ mod tests {
         assert_eq!(row("sync.protect").from, "default");
     }
 
+    /// `--host` is the top layer for `host`, over `ULAK_HOST` and every
+    /// file, and the report names the flag as the layer that won it.
+    #[test]
+    fn a_host_typed_as_a_flag_is_reported_as_won_by_the_flag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        write(&home.join("ulak.toml"), "host = \"from-file\"\n");
+        let vars = [("ULAK_HOST", "from-env")];
+        let resolved =
+            config::resolve_layers_with(home, None, &env(&vars), Some("typed-box")).unwrap();
+        let report = Report::build(None, &resolved, &env(&vars));
+        let host = report.settings.iter().find(|s| s.key == "host").unwrap();
+        assert_eq!(
+            (host.value.as_str(), host.from.as_str(), host.variable),
+            ("typed-box", "--host", None)
+        );
+        let lines = rendered(&report);
+        assert!(
+            row_for(&lines, "host").ends_with("← --host"),
+            "{}",
+            row_for(&lines, "host")
+        );
+    }
+
     /// A list variable is newline-separated by design, so its value
     /// reaches the report carrying real newlines. Printed raw it tore
     /// the ENVIRONMENT table in half and the rows below it lost their
@@ -900,6 +939,39 @@ mod tests {
             "the winning variable is not named: {row:?}"
         );
         assert!(row.contains("false"), "the winning value is wrong: {row:?}");
+    }
+
+    /// The remap row reads back in the spelling `ULAK_FORWARD_REMAP`
+    /// takes, in server-port order, names the layer that set it, and
+    /// says `(none)` when nothing is remapped — in both forms.
+    #[test]
+    fn the_remap_row_reads_back_as_server_colon_local_pairs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let resolved = resolved_in(tmp.path(), &[]);
+        let settings: BTreeMap<&str, String> = settings_of(&resolved.config).into_iter().collect();
+        assert_eq!(settings["forward.remap"].as_str(), "(none)");
+
+        let local = tmp.path().join("ulak.local.toml");
+        write(
+            &local,
+            "[forward]\nremap = { 5432 = 15432, 3000 = 13000 }\n",
+        );
+        let report = Report::build(None, &resolved_in(tmp.path(), &[]), &env(&[]));
+        let lines = rendered(&report);
+        let row = row_for(&lines, "forward.remap");
+        assert!(row.contains("3000:13000, 5432:15432"), "{row:?}");
+        assert!(row.ends_with(&format!("← {}", local.display())), "{row:?}");
+
+        let json = serde_json::to_value(&report).unwrap();
+        let entry = json["settings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["key"] == "forward.remap")
+            .expect("the JSON carries the remap row")
+            .clone();
+        assert_eq!(entry["value"], "3000:13000, 5432:15432");
+        assert_eq!(entry["from"], local.display().to_string());
     }
 
     /// ULAK_CONFIG relocates the global layer rather than adding one,

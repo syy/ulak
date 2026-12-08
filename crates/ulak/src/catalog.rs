@@ -82,6 +82,17 @@ pub enum Route {
     /// the smallest safe footprint is synced and argv rewritten.
     Footprint,
 
+    /// `buildx policy eval`/`test`: the working directory is the
+    /// policy's filesystem, so it travels whole with `eval`'s policy
+    /// file and the command runs in its server copy. `policy.rs` says
+    /// what Buildx reads.
+    Policy,
+
+    /// `buildx history trace`: Buildx serves a viewer on the loopback of
+    /// whichever machine runs it, so the server's port comes home over
+    /// a tunnel this process owns. `trace.rs` says when it serves.
+    Trace,
+
     /// Deliberately not proxied. The string says what to do instead.
     Excluded(&'static str),
 
@@ -388,7 +399,8 @@ const fn fb(
 
 use Bridge::{Confidential, Cp, Pull, Push};
 use Route::{
-    Bake, Bridge as Br, Build, Compose, Daemon, Excluded, Family, Footprint, Planned, Stack, Stream,
+    Bake, Bridge as Br, Build, Compose, Daemon, Excluded, Family, Footprint, Planned, Policy,
+    Stack, Stream, Trace,
 };
 
 /// Why the client's own state is not something a remote runner should
@@ -415,19 +427,6 @@ const MANIFEST_STORE_IS_LOCAL: &str = "a manifest list is assembled in ~/.docker
      forwarding these looked harmless. Forwarded, the list is built in the SERVER's store, \
      where the `docker manifest push` you type next cannot find it; run them here with plain \
      `docker`";
-
-/// Measured on Buildx 0.33.0, which is what the rest of this map was
-/// measured against: the policy commands are not newer than it and not
-/// missing from it, they simply read a tree that is here and not there.
-const POLICY_READS_A_LOCAL_TREE: &str = "`policy eval` takes a local source and reads the `.rego` policy file beside its \
-     Dockerfile, and `policy test` takes a local test path — the same footprint `build` already \
-     syncs, not yet wired to these two";
-
-/// `--addr` defaults to `127.0.0.1:0`, so the viewer is served on the
-/// loopback of whichever machine runs the command.
-const TRACE_SERVES_A_UI: &str = "trace serves the trace viewer on 127.0.0.1 of whichever machine runs it, so forwarded it \
-     binds a port on the server and prints a URL no browser here can open — it wants the tunnel \
-     Ulak already builds for Compose, which is not wired to it yet";
 
 const PLUGIN_ROOTFS: &str = "plugin create reads a local rootfs directory that Ulak does not sync yet — build the \
      plugin on the server, or push it to a registry and `plugin install` from there";
@@ -649,7 +648,7 @@ pub static CATALOG: &[Entry] = &[
     c(&["builder", "history", "ls"], Daemon, "List build records"),
     c(&["builder", "history", "open"], Excluded(DESKTOP_IS_LOCAL), "Open a build record in Docker Desktop"),
     c(&["builder", "history", "rm"], Daemon, "Remove build records"),
-    c(&["builder", "history", "trace"], Planned(TRACE_SERVES_A_UI), "Show the OpenTelemetry trace of a build record"),
+    c(&["builder", "history", "trace"], Trace, "Show the OpenTelemetry trace of a build record"),
     c(&["builder", "imagetools"], Family, "Commands to work on images in registry"),
     fb(&["builder", "imagetools", "create"], Daemon, "Create a new image based on source images", IMAGETOOLS_FILES, IMAGETOOLS_BOOLEANS),
     c(&["builder", "imagetools", "inspect"], Daemon, "Show details of an image in the registry"),
@@ -657,8 +656,8 @@ pub static CATALOG: &[Entry] = &[
     c(&["builder", "install"], Excluded(ALIAS_IS_LOCAL), "Install buildx as a 'docker builder' alias"),
     c(&["builder", "ls"], Daemon, "List builder instances"),
     c(&["builder", "policy"], Family, "Commands to work on build policies"),
-    c(&["builder", "policy", "eval"], Planned(POLICY_READS_A_LOCAL_TREE), "Evaluate a policy"),
-    c(&["builder", "policy", "test"], Planned(POLICY_READS_A_LOCAL_TREE), "Test a policy"),
+    c(&["builder", "policy", "eval"], Policy, "Evaluate a policy"),
+    c(&["builder", "policy", "test"], Policy, "Test a policy"),
     c(&["builder", "prune"], Daemon, "Remove build cache"),
     c(&["builder", "rm"], Daemon, "Remove one or more builder instances"),
     c(&["builder", "stop"], Daemon, "Stop builder instance"),
@@ -690,7 +689,7 @@ pub static CATALOG: &[Entry] = &[
     c(&["buildx", "history", "ls"], Daemon, "List build records"),
     c(&["buildx", "history", "open"], Excluded(DESKTOP_IS_LOCAL), "Open a build record in Docker Desktop"),
     c(&["buildx", "history", "rm"], Daemon, "Remove build records"),
-    c(&["buildx", "history", "trace"], Planned(TRACE_SERVES_A_UI), "Show the OpenTelemetry trace of a build record"),
+    c(&["buildx", "history", "trace"], Trace, "Show the OpenTelemetry trace of a build record"),
     c(&["buildx", "imagetools"], Family, "Commands to work on images in registry"),
     fb(&["buildx", "imagetools", "create"], Daemon, "Create a new image based on source images", IMAGETOOLS_FILES, IMAGETOOLS_BOOLEANS),
     c(&["buildx", "imagetools", "inspect"], Daemon, "Show details of an image in the registry"),
@@ -698,8 +697,8 @@ pub static CATALOG: &[Entry] = &[
     c(&["buildx", "install"], Excluded(ALIAS_IS_LOCAL), "Install buildx as a 'docker builder' alias"),
     c(&["buildx", "ls"], Daemon, "List builder instances"),
     c(&["buildx", "policy"], Family, "Commands to work on build policies"),
-    c(&["buildx", "policy", "eval"], Planned(POLICY_READS_A_LOCAL_TREE), "Evaluate a policy"),
-    c(&["buildx", "policy", "test"], Planned(POLICY_READS_A_LOCAL_TREE), "Test a policy"),
+    c(&["buildx", "policy", "eval"], Policy, "Evaluate a policy"),
+    c(&["buildx", "policy", "test"], Policy, "Test a policy"),
     c(&["buildx", "prune"], Daemon, "Remove build cache"),
     c(&["buildx", "rm"], Daemon, "Remove one or more builder instances"),
     c(&["buildx", "stop"], Daemon, "Stop builder instance"),
@@ -1428,6 +1427,8 @@ impl Route {
             Route::Stack => "STACK_SYNC",
             Route::Bridge(_) => "FILE_BRIDGE",
             Route::Footprint => "FOOTPRINT_SYNC",
+            Route::Policy => "POLICY_SYNC",
+            Route::Trace => "TRACE_TUNNEL",
             Route::Excluded(_) => "LOCAL_ONLY",
             Route::Planned(_) => "NOT_YET",
         }
@@ -1469,6 +1470,12 @@ impl Route {
             Route::Footprint => {
                 "Bind sources, env and label files are yours. The smallest safe set travels; the argv is rewritten."
             }
+            Route::Policy => {
+                "The working directory is the policy's filesystem: it travels whole, with the policy file `eval` names."
+            }
+            Route::Trace => {
+                "The viewer runs on the server; its port comes home on the same number over a tunnel this process owns."
+            }
             Route::Excluded(_) => "Deliberately not carried. The row says what to do instead.",
             Route::Planned(_) => "Mapped, transport not built. The row says what is missing.",
             Route::Family => {
@@ -1498,6 +1505,8 @@ const LEGEND: &[Route] = &[
     Route::Bake,
     Route::Bridge(Bridge::Cp),
     Route::Footprint,
+    Route::Policy,
+    Route::Trace,
     Route::Family,
     Route::Excluded(""),
     Route::Planned(""),
@@ -2517,29 +2526,43 @@ mod tests {
     }
 
     #[test]
-    fn a_command_that_serves_a_ui_says_which_machine_it_would_serve_it_on() {
+    fn a_command_that_serves_a_ui_brings_the_port_home_in_both_spellings() {
+        // `history trace` binds a viewer on whichever machine runs it.
+        // Daemon would bind it on the server and print a URL nothing
+        // here can open; the tunnel route is the only honest one.
         for path in [
             ["buildx", "history", "trace"],
             ["builder", "history", "trace"],
         ] {
-            let Planned(why) = find(&path).unwrap().route else {
-                panic!("{path:?} binds a port on whichever machine runs it");
-            };
-            assert!(why.contains("127.0.0.1"), "{why}");
+            assert_eq!(find(&path).unwrap().route, Trace, "{path:?}");
         }
     }
 
     #[test]
-    fn the_policy_commands_are_described_by_what_was_measured() {
-        // The old wording said build policies were newer than the Buildx
-        // this map was measured against. They are not: `buildx policy
-        // eval` and `test` both ship in 0.33.0, and both read a tree on
-        // this machine.
-        let Planned(why) = find(&["buildx", "policy", "eval"]).unwrap().route else {
-            panic!("policy eval has no transport yet");
-        };
-        assert!(!why.contains("newer than"), "{why}");
-        assert!(why.contains("local"), "{why}");
+    fn the_policy_commands_carry_their_tree_in_both_spellings() {
+        // Both read the working directory as the policy's filesystem,
+        // which a daemon call would resolve against the server's home.
+        for family in ["buildx", "builder"] {
+            for verb in ["eval", "test"] {
+                let e = find(&[family, "policy", verb]).unwrap();
+                assert_eq!(e.route, Policy, "{}", e.name());
+                assert!(e.client_paths.is_empty(), "{} carries its paths", e.name());
+            }
+        }
+        // Nothing under `buildx` is left mapped-but-unbuilt except the
+        // debugger, which speaks a protocol rather than reading a tree.
+        let planned: Vec<String> = CATALOG
+            .iter()
+            .filter(|e| e.path[0] == "buildx" && matches!(e.route, Planned(_)))
+            .map(Entry::name)
+            .collect();
+        assert!(!planned.is_empty());
+        assert!(
+            planned
+                .iter()
+                .all(|n| n.contains("dap") || n.contains("debug")),
+            "{planned:?}"
+        );
     }
 
     #[test]

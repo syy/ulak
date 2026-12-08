@@ -188,6 +188,22 @@ pub fn flatten(err: &anyhow::Error) -> String {
     }
 }
 
+/// A machine-readable report on stdout: pretty JSON with every object's
+/// keys sorted, whatever order the struct declares them in, so a script
+/// diffing two runs sees only what changed. No style ever reaches it.
+pub fn print_json(report: &impl serde::Serialize) -> anyhow::Result<()> {
+    println!("{}", json_text(report)?);
+    Ok(())
+}
+
+/// The text `print_json` writes, apart from the writing. Going through
+/// `serde_json::Value` is what sorts the keys: its map is ordered.
+pub fn json_text(report: &impl serde::Serialize) -> anyhow::Result<String> {
+    Ok(serde_json::to_string_pretty(&serde_json::to_value(
+        report,
+    )?)?)
+}
+
 /// Render any error chain; Fail errors get their "now:" block. Errors
 /// without one (rare internal failures) still get a next step — the
 /// contract is: no dead-end error messages, ever.
@@ -280,5 +296,33 @@ fn hushed(level: Level, msg: &str) -> bool {
             true
         }
         None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A script diffing two runs must not see keys move: whatever order a
+    /// struct declares, the text is sorted.
+    #[test]
+    fn json_reports_sort_their_keys_at_every_depth() {
+        #[derive(serde::Serialize)]
+        struct Inner {
+            zeta: u8,
+            alpha: u8,
+        }
+        #[derive(serde::Serialize)]
+        struct Outer {
+            zulu: Inner,
+            bravo: Vec<Inner>,
+        }
+        let text = super::json_text(&Outer {
+            zulu: Inner { zeta: 1, alpha: 2 },
+            bravo: vec![Inner { zeta: 3, alpha: 4 }],
+        })
+        .unwrap();
+        let order = |a: &str, b: &str| text.find(a).unwrap() < text.find(b).unwrap();
+        assert!(order("\"bravo\"", "\"zulu\""), "{text}");
+        assert!(order("\"alpha\": 4", "\"zeta\": 3"), "{text}");
+        assert!(order("\"alpha\": 2", "\"zeta\": 1"), "{text}");
     }
 }

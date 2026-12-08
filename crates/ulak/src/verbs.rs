@@ -404,6 +404,18 @@ pub fn compose(driver: &Driver, stack: &str, tail: &[&str]) -> Action {
     }
 }
 
+/// `B`: build what the stack builds, then up. Detached, as `u` is, so the
+/// task ends when the stack is up instead of following its logs.
+pub fn compose_rebuild(driver: &Driver, stack: &str) -> Action {
+    compose(driver, stack, &["up", "-d", "--build"])
+}
+
+/// `p`: pull every image the stack names, as `p` pulls one on Images.
+/// The running containers keep their old images until the next up.
+pub fn compose_pull(driver: &Driver, stack: &str) -> Action {
+    compose(driver, stack, &["pull"])
+}
+
 pub fn sync(driver: &Driver, stack: &str) -> Action {
     Action {
         title: format!("sync {stack}"),
@@ -869,6 +881,62 @@ mod tests {
         assert!(prune_volumes().confirm.is_some());
         assert!(prune_networks().confirm.is_some());
         assert!(prune_containers().confirm.is_some());
+        let d = Driver {
+            cwd: PathBuf::from("/repo"),
+            env: None,
+            compose: vec!["docker".into(), "compose".into()],
+            root: Vec::new(),
+        };
+        assert!(compose_rebuild(&d, "demo").confirm.is_none());
+        assert!(compose_pull(&d, "demo").confirm.is_none());
+    }
+
+    #[test]
+    fn rebuilding_a_stack_ups_it_detached_with_build_and_pulling_pulls_its_images() {
+        let driver = Driver {
+            cwd: PathBuf::from("/repo"),
+            env: Some(("ULAK_HOST", "box".into())),
+            compose: vec![
+                "docker".into(),
+                "compose".into(),
+                "-f".into(),
+                "/repo/compose.yaml".into(),
+            ],
+            root: vec!["-f".into(), "/repo/compose.yaml".into()],
+        };
+        let rebuild = compose_rebuild(&driver, "demo");
+        assert_eq!(rebuild.title, "compose up -d --build (demo)");
+        let Plan::Ulak(driven) = rebuild.plan else {
+            panic!("a rebuild must be Ulak itself, so the build context syncs first");
+        };
+        assert_eq!(
+            driven.args,
+            vec![
+                "docker",
+                "compose",
+                "-f",
+                "/repo/compose.yaml",
+                "up",
+                "-d",
+                "--build"
+            ],
+            "detached, or the task would follow the stack's logs and never end"
+        );
+        assert_eq!(driven.env, Some(("ULAK_HOST", "box".into())));
+        let pull = compose_pull(&driver, "demo");
+        assert_eq!(pull.title, "compose pull (demo)");
+        let Plan::Ulak(driven) = pull.plan else {
+            panic!("a pull must be Ulak itself");
+        };
+        assert_eq!(
+            driven.args,
+            vec!["docker", "compose", "-f", "/repo/compose.yaml", "pull"]
+        );
+        assert!(
+            pull.refresh.images,
+            "a pull changes the Images tab: {:?}",
+            pull.refresh
+        );
     }
 
     #[test]

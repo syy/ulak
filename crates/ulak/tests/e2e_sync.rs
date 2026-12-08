@@ -877,8 +877,21 @@ fn scenario_a_deletion_that_lands_mid_pull_stays_deleted(
     }
 }
 
+/// A dry run names what would go up and what would come home, and moves
+/// neither: the new local file stays off the server, the server-born file
+/// stays off this machine, and the server's digest cache is as it was.
 fn scenario_dry_run_touches_nothing(server: &TestServer, ws: &Workspace, remote_dir: &str) {
     ws.write("newfile.txt", "not-yet");
+    let born = "dry-run-server-born.txt";
+    assert!(
+        server
+            .ssh(&format!("printf made-there > {remote_dir}/{born}"))
+            .status
+            .success()
+    );
+    let cache = format!("{remote_dir}/../.baseline/fingerprints.json");
+    let cached = || server.ssh(&format!("cat {cache} 2>/dev/null")).stdout;
+    let before = cached();
     let out = ws
         .ulak(server)
         .args(["sync", "--dry-run"])
@@ -886,6 +899,11 @@ fn scenario_dry_run_touches_nothing(server: &TestServer, ws: &Workspace, remote_
         .success();
     let stderr = String::from_utf8_lossy(&out.get_output().stderr).to_string();
     assert!(stderr.contains("would sync"), "dry-run wording:\n{stderr}");
+    assert!(stderr.contains("+ newfile.txt"), "the upload:\n{stderr}");
+    assert!(
+        stderr.contains(&format!("< {born}")),
+        "the download:\n{stderr}"
+    );
     assert!(
         server
             .ssh(&format!("test ! -e {remote_dir}/newfile.txt"))
@@ -893,7 +911,18 @@ fn scenario_dry_run_touches_nothing(server: &TestServer, ws: &Workspace, remote_
             .success(),
         "dry-run must not touch the server"
     );
+    assert!(
+        !ws.project.join(born).exists(),
+        "dry-run must not bring a file home"
+    );
+    assert_eq!(cached(), before, "dry-run wrote the server's digest cache");
     std::fs::remove_file(ws.project.join("newfile.txt")).unwrap();
+    assert!(
+        server
+            .ssh(&format!("rm -f {remote_dir}/{born}"))
+            .status
+            .success()
+    );
 }
 
 /// A workspace on the server that this machine has no claim on is a

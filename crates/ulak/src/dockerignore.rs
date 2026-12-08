@@ -33,7 +33,8 @@
 //! **What this file may narrow, and what it may not touch.** A
 //! `.dockerignore` speaks for a BUILD. A path the stack needs for any
 //! other reason — a bind mount, a config, a secret, an env_file, a
-//! compose file — overrides it and travels. That is not a special case
+//! compose file, a `develop.watch` path another service's build would
+//! drop — overrides it and travels. That is not a special case
 //! invented here: a local bind mount does not consult `.dockerignore`
 //! either, so filtering one would make the user live something they do
 //! not live locally. Measured on a large monorepo: applying the ignore
@@ -133,21 +134,27 @@ impl BuildFilter {
             if let Some(df) = &ctx.dockerfile {
                 pinned.push(df.clone());
             }
-            let Some(file) = file else { continue };
+            // A context with no ignore file, or an empty one, still
+            // governs: docker sends all of it, and that is its vote when
+            // it sits inside another context whose file drops it — a
+            // named context `./libs` under a `.` that ignores `libs`, read
+            // by the same build. Left out, the outer file alone decided.
+            let source = file
+                .clone()
+                .unwrap_or_else(|| ctx.root.join(".dockerignore"));
             // Several services building from one root is the normal
             // shape; reading and matching that file once per service is
             // not.
             if governed
                 .iter()
-                .any(|g| g.root == ctx.root && g.patterns.source == file)
+                .any(|g| g.root == ctx.root && g.patterns.source == source)
             {
                 continue;
             }
-            let text = std::fs::read_to_string(&file).unwrap_or_default();
-            let patterns = Patterns::parse(&text, file);
-            if patterns.is_empty() {
-                continue;
-            }
+            let text = file
+                .map(|f| std::fs::read_to_string(f).unwrap_or_default())
+                .unwrap_or_default();
+            let patterns = Patterns::parse(&text, source);
             governed.push(Governed {
                 root: ctx.root.clone(),
                 patterns,
@@ -299,10 +306,6 @@ impl Patterns {
             has_negation,
             source,
         }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.rules.is_empty()
     }
 
     /// moby's `MatchesOrParentMatches`, rule for rule.
@@ -854,6 +857,31 @@ mod tests {
             f.verdict(&root.join("svc/junk"), false),
             Verdict::Drop { .. }
         ));
+    }
+
+    /// A context without an ignore file sends everything, and inside
+    /// another context that is the looser vote: `additional_contexts:
+    /// {libs: ./libs}` beside a root `.dockerignore` that drops `libs`
+    /// still needs every file under it.
+    #[test]
+    fn a_nested_context_without_an_ignore_file_keeps_what_the_outer_one_drops() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(root, ".dockerignore", "libs\nscratch\n");
+        write(root, "libs/util.rs", "x");
+        let f = BuildFilter::new(
+            &[
+                ctx(&root.to_string_lossy()),
+                ctx(&root.join("libs").to_string_lossy()),
+            ],
+            &[],
+        );
+        assert_eq!(f.verdict(&root.join("libs"), true), Verdict::Keep);
+        assert_eq!(f.verdict(&root.join("libs/util.rs"), false), Verdict::Keep);
+        assert!(
+            matches!(f.verdict(&root.join("scratch"), true), Verdict::Drop { .. }),
+            "outside the inner context the outer file still decides"
+        );
     }
 
     #[test]

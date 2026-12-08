@@ -59,6 +59,11 @@ expression: json
       "from": "default"
     },
     {
+      "key": "forward.remap",
+      "value": "(none)",
+      "from": "default"
+    },
+    {
       "key": "service.auto",
       "value": "true",
       "from": "default"

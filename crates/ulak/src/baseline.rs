@@ -3,7 +3,9 @@
 //! Times cannot distinguish an unsent edit from container output after a
 //! restart. Only content observed equal on both ends advances this record.
 //! A copy that moved away from the recorded common content is a conflict,
-//! never an invitation to choose the other copy. Divergence with no record
+//! never an invitation to choose the other copy; only a person names one
+//! (`resolve::Resolve`), and even then this record learns the choice only
+//! once both ends are observed equal. Divergence with no record
 //! at all is held by a pull, and a push follows `[sync] no_history`
 //! (`may_push`; config.rs says why the default sends). Records belong to
 //! destination AND anchor, like receipts. Two records ride along that are
@@ -25,9 +27,10 @@
 //! (hashcache.rs owns when a recorded digest may answer) and asks by
 //! difference: per-directory digests of the local fingerprints go up and
 //! only the directories that disagree come down, so a quiet restart
-//! receives almost nothing instead of a fingerprint for every file. The
-//! small post-transfer confirmations ask for a plain list, answered through
-//! the same caches under the same stamp rule. Only `remote` and `verdicts`
+//! receives almost nothing instead of a fingerprint for every file. A dry
+//! run's survey reads both caches and writes neither. The small
+//! post-transfer confirmations ask for a plain list, answered through the
+//! same caches under the same stamp rule. Only `remote` and `verdicts`
 //! pass no cache and hash every file they name; their callers (the warm
 //! path, deletion) ask about a few names. baseline.py refuses a python3
 //! older than 3.7 before it reads anything, so a failed comparison names
@@ -690,12 +693,15 @@ fn split(name: &str) -> (&str, &str) {
 
 /// The full survey: every local fingerprint, grouped by directory with a
 /// digest each, so the server answers only where the two ends disagree.
+/// `read_only` lets the server's digest cache answer without writing it,
+/// for a preview that must leave the server as it found it.
 pub fn survey_in_background(
     ssh: &crate::ssh::Ssh,
     root: &str,
     cache: &str,
     local: &Contents,
     local_dirs: &Contents,
+    read_only: bool,
     budget: &crate::proc::Budget,
 ) -> std::thread::JoinHandle<Result<Answer>> {
     let mut dirs: BTreeMap<&str, Vec<(&str, Option<&String>)>> = BTreeMap::new();
@@ -711,6 +717,7 @@ pub fn survey_in_background(
             }))
         }).collect::<serde_json::Map<String, serde_json::Value>>(),
         "dirmodes": local_dirs,
+        "read_only": read_only,
     });
     let mut command = remote_command(ssh, root, Some(cache));
     let payload = serde_json::to_vec(&request);
@@ -1185,6 +1192,26 @@ pub(crate) mod tests {
         std::fs::remove_file(dir.path().join("src/c")).unwrap();
         run(serde_json::json!({"dirs": {"src": {"names": ["a", "b"], "digest": ""}}}));
         assert_eq!(cached(), ["src/a", "src/b"], "a surveyed directory prunes");
+
+        // A preview's survey reads the cache and leaves it as it was, even
+        // when the directory it surveys has changed since.
+        let before = std::fs::read(&cache).unwrap();
+        std::fs::write(dir.path().join("src/d"), b"d").unwrap();
+        run(serde_json::json!({
+            "dirs": {"src": {"names": ["a", "b", "d"], "digest": ""}},
+            "read_only": true,
+        }));
+        assert_eq!(
+            std::fs::read(&cache).unwrap(),
+            before,
+            "a read-only survey wrote the cache"
+        );
+        // Only `true` asks for it; anything else is an ordinary survey.
+        run(serde_json::json!({
+            "dirs": {"src": {"names": ["a", "b", "d"], "digest": ""}},
+            "read_only": "yes",
+        }));
+        assert_eq!(cached(), ["src/a", "src/b", "src/d"]);
     }
 
     /// Restart and clock order must not turn independent remote work into
