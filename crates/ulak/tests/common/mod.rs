@@ -1317,20 +1317,25 @@ impl Drop for Service {
         // Ctrl-C in a real terminal signals the whole process group and
         // takes the tunnel children with it. A test's SIGKILL does not,
         // so the pid ledger the service keeps for exactly this case is
-        // what closes them here — the same file its own startup sweep
-        // reads.
+        // what closes them here — the same files its own startup sweep
+        // (`forward::sweep_orphans`) reads: `tunnels.pid` for the `-L`
+        // child, `reverse.pid` for the `[forward] reverse` children, one
+        // pid per line. Measured: without the second file a reverse
+        // scenario left its `ssh -N -R` running after the suite ended.
         if let Ok(entries) = std::fs::read_dir(&self.stacks) {
-            for pid_file in entries.flatten().map(|e| e.path().join("tunnels.pid")) {
-                let Ok(text) = std::fs::read_to_string(&pid_file) else {
-                    continue;
-                };
-                let _ = std::fs::remove_file(&pid_file);
-                if let Ok(pid) = text.trim().parse::<u32>() {
-                    let _ = Command::new("kill")
-                        .arg(pid.to_string())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
+            for dir in entries.flatten().map(|e| e.path()) {
+                for pid_file in [dir.join("tunnels.pid"), dir.join("reverse.pid")] {
+                    let Ok(text) = std::fs::read_to_string(&pid_file) else {
+                        continue;
+                    };
+                    let _ = std::fs::remove_file(&pid_file);
+                    for pid in text.lines().filter_map(|l| l.trim().parse::<u32>().ok()) {
+                        let _ = Command::new("kill")
+                            .arg(pid.to_string())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
                 }
             }
         }
