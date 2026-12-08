@@ -73,8 +73,13 @@ ULAK_PROFILE=gpu ulak status --json
   alone and keep the rest from the global file.
 - Only the **selected** profile applies, over every file. `--server-profile`
   outranks `ULAK_PROFILE`. Each `ULAK_*` variable and `--host` still
-  outrank the one key they set, so `ulak --server-profile gpu --host other sync`
-  reaches `other` with the rest of the `gpu` profile.
+  outrank the one key they set, so `ULAK_SYNC_MAX_DELETE=3 ulak --server-profile gpu sync`
+  reaches the `gpu` host with a budget of 3.
+- A profile's `sync` and `forward` settings belong to the server it names.
+  When `--host` or `ULAK_HOST` sends the command to a different server, a
+  typed `--server-profile` is refused with both servers, and a profile from
+  `ULAK_PROFILE` is ignored for that command. A profile without `host`
+  applies to any server.
 - A name no layer defines is refused, listing the profiles that exist.
   `ulak config` reports it instead and exits 1.
 - `ulak config` lists the defined profiles and the active one, and marks

@@ -38,8 +38,9 @@
 //! and `TunnelState::remote_port` carries the server's number to every
 //! report — set only when the two differ, so a stack nobody remapped is
 //! written and shown byte for byte as before. A tunnel set is identified
-//! by its `(local, remote)` pairs, so editing a remap is a different plan
-//! and the service rebuilds the set on its next config reload. A remap
+//! by its `(local, remote, service)` triples, so editing a remap is a
+//! different plan and the service rebuilds the set on its next config
+//! reload, as it does when a port changes owner. A remap
 //! never takes a local port from another service that publishes that
 //! number itself: the un-remapped publish keeps it and the remap is named
 //! as the thing to change. A remap naming a port the stack does not
@@ -55,7 +56,9 @@
 //! it runs, and it reads `server:<port>`. A bare `"8080"` takes the remap;
 //! `"18080:8080"` already chose its local port. An extra never takes a
 //! local port from a published one, and an extra identical to a publish
-//! is the same tunnel, kept once without a word.
+//! is the same tunnel, kept once without a word. An extra that would hand
+//! a `[forward] reverse` entry's server port straight back to that entry's
+//! local port is a loop, and the reverse entry is named and left out.
 //!
 //! **A reverse tunnel gets its own child, one per entry.** `[forward]
 //! reverse` asks the SERVER to listen (`ssh -R`), and nothing here can
@@ -142,7 +145,8 @@ pub struct Tunnel {
 /// What the compose model asks for, and everything worth saying about it.
 pub struct Plan {
     pub wanted: Vec<Tunnel>,
-    /// `[forward] reverse`, less any server port the stack publishes.
+    /// `[forward] reverse`, less any server port the stack publishes and
+    /// any entry that loops through an extra (`reverse_from_model`).
     pub reverse: Vec<ReversePort>,
     /// Said by the caller, once, when they change — the service runs for
     /// weeks and must not repeat itself every fifteen seconds.
@@ -162,7 +166,7 @@ pub fn plan(fp: &Footprint, doctor: &str, forward: &ForwardCfg) -> Result<Plan> 
     }
     let model = compose::parse_model(&fp.model_json)?;
     let (wanted, mut warnings) = tunnels_from_model(&model, &forward.remap, &forward.extra);
-    let (reverse, refused) = reverse_from_model(&model, &forward.reverse);
+    let (reverse, refused) = reverse_from_model(&model, &forward.reverse, &wanted);
     warnings.extend(refused);
     warnings.extend(public_exposure(&model));
     Ok(Plan {
@@ -333,11 +337,18 @@ impl Tunnels {
 
 /// `covers`' comparison, apart from the live set so it can be pinned
 /// without spawning ssh.
+///
+/// The service counts too, though ssh never sees it: `states` reports the
+/// live set's own names, so a publish removed beside an identical extra
+/// (or a port moved to another service) kept the old name — and the probe
+/// kept asking whether that service runs.
 fn same_ports<'a>(mine: impl Iterator<Item = &'a Tunnel>, wanted: &[Tunnel]) -> bool {
-    let mut mine: Vec<(u32, u32)> = mine.map(|t| (t.local_port, t.remote_port)).collect();
-    let mut theirs: Vec<(u32, u32)> = wanted
+    let mut mine: Vec<(u32, u32, &str)> = mine
+        .map(|t| (t.local_port, t.remote_port, t.service.as_str()))
+        .collect();
+    let mut theirs: Vec<(u32, u32, &str)> = wanted
         .iter()
-        .map(|t| (t.local_port, t.remote_port))
+        .map(|t| (t.local_port, t.remote_port, t.service.as_str()))
         .collect();
     mine.sort_unstable();
     theirs.sort_unstable();
@@ -865,9 +876,16 @@ pub fn tunnels_from_model(
 /// `[forward] reverse` less any server port the stack publishes itself:
 /// Docker already holds that port on the server, so the `-R` would be
 /// refused, and the published service is what the port means there.
+///
+/// Also less any entry that closes a loop with an extra in `tunnels` (the
+/// resolved set, so a bare extra's remap counts and an extra that lost its
+/// local port does not): `extra = ["18080:8080"]` beside `reverse =
+/// ["8080:18080"]` sends localhost:18080 to the server's 8080, which hands
+/// it back to localhost:18080, and every connection chases itself.
 pub fn reverse_from_model(
     model: &Model,
     reverse: &[ReversePort],
+    tunnels: &[Tunnel],
 ) -> (Vec<ReversePort>, Vec<String>) {
     if reverse.is_empty() {
         return (Vec::new(), Vec::new());
@@ -893,12 +911,21 @@ pub fn reverse_from_model(
     let mut kept = Vec::new();
     let mut warnings = Vec::new();
     for r in reverse {
-        match published.get(&u32::from(r.remote)) {
-            Some(service) => warnings.push(format!(
+        let (remote, local) = (u32::from(r.remote), u32::from(r.local));
+        if let Some(service) = published.get(&remote) {
+            warnings.push(format!(
                 "[forward] reverse wants server port {} (→ localhost:{}), which {service} publishes there — the server cannot bind it twice; give the reverse entry another server port",
                 r.remote, r.local
-            )),
-            None => kept.push(*r),
+            ));
+        } else if tunnels
+            .iter()
+            .any(|t| t.is_extra() && t.remote_port == remote && t.local_port == local)
+        {
+            warnings.push(format!(
+                "[forward] reverse {r} and [forward] extra {local}:{remote} form a loop (localhost:{local} → server:{remote} → localhost:{local}) — leaving the reverse entry out; give it another server port or drop one of the two"
+            ));
+        } else {
+            kept.push(*r);
         }
     }
     (kept, warnings)
@@ -1223,6 +1250,37 @@ mod tests {
         );
     }
 
+    /// The live set reports its own service names, so a set that keeps
+    /// every port but changes who owns one is a different set: a publish
+    /// removed beside an identical extra must stop reading as that
+    /// service's tunnel, and the probe must stop asking whether it runs.
+    #[test]
+    fn a_port_that_changes_owner_is_a_different_tunnel_set() {
+        let extra = |port| Tunnel {
+            service: String::new(),
+            ..tunnel(port)
+        };
+        // `tunnels_from_model` keeps the publish when an extra names it too.
+        let live = [tunnel(8080)];
+        let (now, _) = tunnels_from_model(
+            &model(r#"{"services": {}}"#),
+            &BTreeMap::new(),
+            &[ExtraPort {
+                local: None,
+                remote: 8080,
+            }],
+        );
+        assert_eq!(now, [extra(8080)]);
+        assert!(!same_ports(live.iter(), &now), "publish gone, extra kept");
+        assert!(!same_ports([extra(8080)].iter(), &live), "and back again");
+        let moved = Tunnel {
+            service: "api".into(),
+            ..tunnel(8080)
+        };
+        assert!(!same_ports(live.iter(), &[moved]), "another service");
+        assert!(same_ports(live.iter(), &[tunnel(8080)]));
+    }
+
     /// The report carries the server's number only when it differs, so
     /// a stack nobody remapped writes the same status it always did.
     #[test]
@@ -1365,7 +1423,8 @@ mod tests {
                 "dns": {"ports": [{"published": "9003", "protocol": "udp"}]}
             }}"#,
         );
-        let (kept, warnings) = reverse_from_model(&m, &[reverse(8001, 8001), reverse(9003, 9003)]);
+        let (kept, warnings) =
+            reverse_from_model(&m, &[reverse(8001, 8001), reverse(9003, 9003)], &[]);
         assert_eq!(
             kept,
             vec![reverse(9003, 9003)],
@@ -1377,7 +1436,57 @@ mod tests {
                 && warnings[0].contains("which web publishes there"),
             "{warnings:?}"
         );
-        assert_eq!(reverse_from_model(&m, &[]), (Vec::new(), Vec::new()));
+        assert_eq!(reverse_from_model(&m, &[], &[]), (Vec::new(), Vec::new()));
+    }
+
+    /// A reverse entry that hands an extra's server port straight back to
+    /// that extra's local port is a loop: dropped and named. The extra is
+    /// read as resolved, so a bare extra's remap counts; a reverse that
+    /// only shares one end with an extra is no loop and is kept.
+    #[test]
+    fn a_reverse_entry_that_loops_through_an_extra_is_dropped_and_named() {
+        let m = model(r#"{"services": {"web": {"ports": [{"published": "3000"}]}}}"#);
+        let extra = [
+            ExtraPort {
+                local: Some(18080),
+                remote: 8080,
+            },
+            ExtraPort {
+                local: None,
+                remote: 9000,
+            },
+        ];
+        let remap = BTreeMap::from([(9000, 19000)]);
+        let (tunnels, _) = tunnels_from_model(&m, &remap, &extra);
+        let wanted = [
+            reverse(8080, 18080),
+            reverse(9000, 19000),
+            reverse(8080, 18081),
+            reverse(9001, 18080),
+        ];
+        let (kept, warnings) = reverse_from_model(&m, &wanted, &tunnels);
+        assert_eq!(kept, vec![reverse(8080, 18081), reverse(9001, 18080)]);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with(
+                "[forward] reverse 8080:18080 and [forward] extra 18080:8080 form a loop (localhost:18080 → server:8080 → localhost:18080)"
+            ),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[1].contains("extra 19000:9000 form a loop"),
+            "the remapped bare extra: {warnings:?}"
+        );
+
+        // A published port's own tunnel is no extra: the publish rule
+        // names that one, once.
+        let (kept, warnings) = reverse_from_model(&m, &[reverse(3000, 3000)], &tunnels);
+        assert!(kept.is_empty());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("which web publishes there"),
+            "{warnings:?}"
+        );
     }
 
     /// The server end is spelled 127.0.0.1 every time — never empty,

@@ -28,6 +28,12 @@
 //!
 //! A profile is a bundle of standing answers chosen by name, not a route,
 //! so a variable or `--host` that names one key still wins that key. The
+//! one exception is a profile's host: its `sync` and `forward` settings
+//! belong to the server it names, so when `--host` or `ULAK_HOST` sends
+//! the command to ANOTHER server, a typed `--server-profile` is refused and
+//! an exported `ULAK_PROFILE` is set aside whole (`load_layers_with`), the
+//! way a declared stack's pin sets aside a profile naming another server
+//! (`load_layers_for_stack`). `ulak config` reports the layers as merged. The
 //! flag is not `--profile`, which is Docker Compose's root global and is
 //! already re-emitted in every rendered and declared invocation. A name no
 //! layer defines is kept in `Resolved::profile` and refused by
@@ -1557,7 +1563,35 @@ pub(crate) fn workspace_home(from: &Path) -> Option<PathBuf> {
 }
 
 fn load_layers(config_home: &Path, global: Option<&Path>) -> Result<Config> {
-    let resolved = resolve_layers(config_home, global)?;
+    load_layers_with(
+        config_home,
+        global,
+        &std::env::vars().collect(),
+        Typed {
+            host: host_flag(),
+            profile: profile_flag(),
+        },
+    )
+}
+
+/// `load_layers` with the environment and the typed flags as arguments.
+///
+/// `--host` and `ULAK_HOST` outrank a profile's host, and nothing else of
+/// the profile: so moving a profile that names a server onto ANOTHER one
+/// would lend that server's `sync` and `forward` settings to this one — a
+/// scratch box's `max_delete = "unlimited"` governing a sync to
+/// production. The rule `load_layers_for_stack` applies to a declared
+/// stack's pin applies to the final host here: a typed `--server-profile`
+/// is refused with both servers, and an exported `ULAK_PROFILE` is set
+/// aside, since a standing answer in a shell must not stop the command
+/// another layer aims elsewhere.
+fn load_layers_with(
+    config_home: &Path,
+    global: Option<&Path>,
+    env: &BTreeMap<String, String>,
+    typed: Typed<'_>,
+) -> Result<Config> {
+    let resolved = resolve_layers_with(config_home, global, env, typed)?;
     // Ordinary commands still refuse a file they cannot parse; only
     // `ulak config` is allowed to report one and carry on, because a
     // diagnostic that dies on the thing it diagnoses is a dead end.
@@ -1567,7 +1601,67 @@ fn load_layers(config_home: &Path, global: Option<&Path>) -> Result<Config> {
         }
     }
     refuse_missing_profile(&resolved)?;
-    Ok(resolved.config)
+    let Some(selected) = resolved.profile.as_ref().filter(|s| s.found) else {
+        return Ok(resolved.config);
+    };
+    let named = resolved
+        .config
+        .profiles
+        .get(&selected.name)
+        .and_then(ProfileCfg::host)
+        .map(str::trim);
+    let reached = resolved.config.host.as_deref().map(str::trim);
+    let Some(named) = named.filter(|named| Some(*named) != reached) else {
+        return Ok(resolved.config);
+    };
+    if matches!(selected.from, Source::Flag(_)) {
+        return Err(profile_moved(
+            &selected.name,
+            named,
+            reached.unwrap_or_default(),
+            &resolved.won.of("host"),
+        ));
+    }
+    resolve_without_profile(config_home, global, env, typed).map(|r| r.config)
+}
+
+/// A typed `--server-profile` whose server `--host` or `ULAK_HOST` moved
+/// to another one, in the words each was given as.
+fn profile_moved(name: &str, named: &str, reached: &str, mover: &Source) -> anyhow::Error {
+    let mover = match mover {
+        Source::Flag(flag) => format!("{flag} {}", crate::ssh::sh_quote(reached)),
+        Source::Env(var) => format!("{var}={}", crate::ssh::sh_quote(reached)),
+        _ => format!("the host {reached}"),
+    };
+    fail!("{PROFILE_FLAG_NAME} {name} names {named}, and {mover} sends this command to {reached}")
+        .now(format!(
+            "the profile's sync and forward settings belong to {named}; to use them there, drop {mover}"
+        ))
+        .now(format!(
+            "to reach {reached} with its own settings, drop {PROFILE_FLAG_NAME} {name}"
+        ))
+        .into_err()
+}
+
+/// The layers again with no profile selected: the variable is the only
+/// way one could still be selected, so it leaves the environment too.
+fn resolve_without_profile(
+    config_home: &Path,
+    global: Option<&Path>,
+    env: &BTreeMap<String, String>,
+    typed: Typed<'_>,
+) -> Result<Resolved> {
+    let mut without = env.clone();
+    without.remove(PROFILE_ENV);
+    resolve_layers_with(
+        config_home,
+        global,
+        &without,
+        Typed {
+            host: typed.host,
+            profile: None,
+        },
+    )
 }
 
 /// `load_layers` for a stack already declared on `destination`.
@@ -1628,20 +1722,7 @@ fn load_layers_for_stack_in(
     if names.is_none_or(|host| host.trim() == destination) {
         return Ok(resolved.config);
     }
-    // Resolved again with no profile at all: the variable is the only way
-    // one could still be selected, so it leaves the environment too.
-    let mut without = env.clone();
-    without.remove(PROFILE_ENV);
-    resolve_layers_with(
-        config_home,
-        global,
-        &without,
-        Typed {
-            host: typed.host,
-            profile: None,
-        },
-    )
-    .map(|r| r.config)
+    resolve_without_profile(config_home, global, env, typed).map(|r| r.config)
 }
 
 pub(crate) fn resolve_layers(config_home: &Path, global: Option<&Path>) -> Result<Resolved> {
@@ -2026,14 +2107,7 @@ fn load_layers_in(
     global: Option<&Path>,
     env: &BTreeMap<String, String>,
 ) -> Result<Config> {
-    let resolved = resolve_layers_in(config_home, global, env)?;
-    for layer in &resolved.layers {
-        if let LayerState::Broken(why) = &layer.state {
-            return Err(anyhow::anyhow!(why.clone()));
-        }
-    }
-    refuse_missing_profile(&resolved)?;
-    Ok(resolved.config)
+    load_layers_with(config_home, global, env, Typed::default())
 }
 
 /// One row per environment variable Ulak reads as configuration.
@@ -3041,8 +3115,73 @@ mod tests {
         assert_eq!(typed_host.won.of("host"), Source::Flag(HOST_FLAG_NAME));
         assert!(
             !typed_host.config.forward.auto,
-            "the rest of the profile holds"
+            "merged, the rest of the profile holds; whether a profile moved \
+             to another server may stand is `load_layers_with`'s question"
         );
+    }
+
+    /// `--host` and `ULAK_HOST` win a profile's host, but its sync and
+    /// forward settings belong to the server it names: moved onto another
+    /// server, a typed profile is refused with both servers as typed, and
+    /// an exported one is set aside whole, as for a declared stack.
+    #[test]
+    fn a_profile_moved_to_another_server_lends_it_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        write(
+            &home.join(PROJECT_CONFIG),
+            "host = \"dev\"\n[profiles.scratch]\nhost = \"scratch\"\n[profiles.scratch.sync]\nmax_delete = \"unlimited\"\n[profiles.scratch.forward]\nauto = false\n[profiles.quiet.forward]\nauto = false\n",
+        );
+        let load = |vars: &[(&str, &str)], host: Option<&str>, profile: Option<&str>| {
+            load_layers_with(home, None, &env(vars), Typed { host, profile })
+        };
+
+        // Not moved: the profile applies, and so it does when `--host` or
+        // the variable names its own server again.
+        for (vars, host) in [
+            (&[][..], None),
+            (&[][..], Some("scratch")),
+            (&[("ULAK_HOST", " scratch ")][..], None),
+        ] {
+            let got = load(vars, host, Some("scratch")).unwrap();
+            assert_eq!(got.sync.max_delete, DeleteBudget::Unlimited, "{vars:?}");
+            assert!(!got.forward.auto, "{vars:?}");
+        }
+
+        // Typed and moved: refused, in the words the mover was given in.
+        for (vars, host, mover) in [
+            (&[][..], Some("prod"), "--host prod"),
+            (&[("ULAK_HOST", "prod")][..], None, "ULAK_HOST=prod"),
+        ] {
+            let err = ui::flatten(&load(vars, host, Some("scratch")).unwrap_err());
+            assert!(
+                err.starts_with(&format!(
+                    "--server-profile scratch names scratch, and {mover} sends this command to prod — now: "
+                )),
+                "{err}"
+            );
+            assert!(err.contains(&format!("drop {mover}")), "{err}");
+            assert!(err.contains("drop --server-profile scratch"), "{err}");
+        }
+
+        // Exported and moved: set aside whole, the mover's host kept.
+        for (vars, host) in [
+            (&[(PROFILE_ENV, "scratch")][..], Some("prod")),
+            (&[(PROFILE_ENV, "scratch"), ("ULAK_HOST", "prod")][..], None),
+        ] {
+            let got = load(vars, host, None).unwrap();
+            assert_eq!(got.host.as_deref(), Some("prod"), "{vars:?}");
+            assert_eq!(got.sync.max_delete, DeleteBudget::Limit(25), "{vars:?}");
+            assert!(got.forward.auto, "{vars:?}");
+            assert_eq!(got.profile, None, "{vars:?}");
+        }
+
+        // A profile naming no server moves nowhere, typed or exported.
+        let got = load(&[("ULAK_HOST", "prod")], None, Some("quiet")).unwrap();
+        assert!(!got.forward.auto);
+        let got = load(&[(PROFILE_ENV, "quiet")], Some("prod"), None).unwrap();
+        assert!(!got.forward.auto);
+        assert_eq!(got.host.as_deref(), Some("prod"));
     }
 
     /// A profile no layer defines is refused by every command with the

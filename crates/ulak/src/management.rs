@@ -77,8 +77,10 @@
 //! itself was typed and is the one judged), and the flag travels with every
 //! rendered line — named ones included, since the name carries only the
 //! server and the profile also carries that server's sync and forward
-//! settings. Unlike `--host` it may sit beside the `ULAK_HOST` aim: the
-//! variable outranks the profile's host, so the aim still wins.
+//! settings. Unlike `--host` it may sit beside the `ULAK_HOST` aim: a
+//! typed profile that names another server than the declaration was
+//! refused already, so the aim and the profile agree on the server. A
+//! profile moved to another server lends it nothing (`config` header).
 //! `ULAK_PROFILE` is a standing answer like `ULAK_HOST`; a paste into the
 //! same shell reads it again, so it is never spelled out.
 
@@ -458,8 +460,10 @@ fn with_profile(line: String, typed_profile: Option<&str>) -> String {
 
 /// `aim_for` with the typed flags as an argument, so tests never set the
 /// process-wide ones. Never `--host` beside the aim: it outranks
-/// `ULAK_HOST`, so the flag would undo it. A profile may: the variable
-/// outranks the profile's host, and the profile keeps its other settings.
+/// `ULAK_HOST`, so the flag would undo it. A profile may: one naming
+/// another server than the declaration is refused before any line is
+/// rendered (`typed_host_disagrees`), so beside the aim it names the
+/// declared server or none, and keeps its other settings.
 fn aim_in(project: &Project, line: String, typed: config::Typed<'_>) -> String {
     let line = match (project.destination(), typed.host) {
         (Ok(destination), _) if destination.drift.is_some() => {
@@ -497,10 +501,12 @@ fn typed_host_disagrees(project: &Project, typed: config::Typed<'_>) -> Option<a
         (None, Some(name)) => (
             project.config.profiles.get(name)?.host()?,
             format!("{} {name}", config::PROFILE_FLAG_NAME),
+            // Not "override its host": its sync and forward settings
+            // belong to the server it names, so a profile moved to the
+            // pin is set aside (`config::load_layers_for_stack`).
             format!(
-                "drop {} or override its host: --host {}",
+                "drop {} {name}; its sync and forward settings belong to the server it names",
                 config::PROFILE_FLAG_NAME,
-                sh_quote(pinned)
             ),
         ),
         (None, None) => return None,
@@ -1708,8 +1714,9 @@ mod tests {
 
     /// A typed `--server-profile` rides along on every rendered line, right
     /// after `ulak`, the same way `--host` does — beside `--host` when both
-    /// were typed, and beside a drift aim too, because `ULAK_HOST` outranks
-    /// a profile's host while the profile still carries its other settings.
+    /// were typed, and beside a drift aim too, because a profile that
+    /// reaches a rendered line names the declared server or none, and
+    /// still carries its other settings.
     /// The spawn twin makes the same choice.
     #[test]
     fn a_typed_server_profile_travels_with_rendered_lines_even_beside_an_aim() {
@@ -1803,7 +1810,9 @@ mod tests {
             "{refused}"
         );
         assert!(
-            refused.contains("drop --server-profile or override its host: --host declared"),
+            refused.contains(
+                "to address the declared stack, drop --server-profile gpu; its sync and forward settings belong to the server it names"
+            ),
             "{refused}"
         );
         let both = config::Typed {

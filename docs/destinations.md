@@ -77,3 +77,5 @@ is refused:
 
 A copy onto the same volume is always refused, including when `--from` and
 `--to` are two names for one server: Ulak compares the Docker daemons' IDs.
+When either server does not report its ID, a copy that keeps the volume's name
+is refused too; `--to-name` still works.

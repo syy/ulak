@@ -215,8 +215,11 @@ sent to either one.
 
 `--server-profile <name>` (or `ULAK_PROFILE`) selects a named
 `[profiles.<name>]` server from any config file:
-`ulak --server-profile gpu docker compose up -d`. `--host` and each `ULAK_*`
-variable still win over the profile's matching settings. It is not Compose's
+`ulak --server-profile gpu docker compose up -d`. Each `ULAK_*` variable
+still wins over the profile's matching setting, but a profile is never
+carried to a server other than the one it names: with `--host` or
+`ULAK_HOST` aimed elsewhere, a typed profile is refused and an exported
+one is ignored. It is not Compose's
 `--profile`, which keeps its meaning. See
 [server profiles](https://github.com/syy/ulak/blob/main/docs/env.md#server-profiles).
 
@@ -383,7 +386,9 @@ container on a bridge network that resolves `host.docker.internal` reaches the
 bridge gateway, not the server's loopback, so it cannot use a reverse tunnel.
 `ulak status` shows `server:18000 → localhost:8000`; a port the server refuses
 (something there already listens) is reported and retried about once a minute. A
-reverse port the stack publishes itself is refused with the reason.
+reverse port the stack publishes itself is refused with the reason, and so is
+a reverse entry that would hand an `extra` entry's server port straight back to
+its local port, which is a loop.
 
 Both are lists: a later layer replaces the whole list, and `[]` clears it. The
 running service picks up an edit, and `forward.auto = false` turns them off
