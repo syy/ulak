@@ -252,19 +252,6 @@ pub enum Tty {
     Force,
 }
 
-/// A link to the server a daemon command addresses.
-///
-/// Deliberately built from a host selection and nothing else: a daemon
-/// command needs no Compose model and no workspace transfer. Object ids,
-/// labels and Go templates mean the same thing from any client, and may
-/// name resources that do not belong to the workspace at all.
-///
-/// Which host is the workspace's answer (`open`). Only a command that
-/// changes nothing on the server (`catalog::only_reads`) is also answered
-/// outside every workspace (`open_reading`), from the layers no checkout
-/// holds: one directory above a project whose `ulak.toml` names staging,
-/// the global config may name production, and `rm -f web` typed there
-/// must stay a refusal and not become production's.
 pub struct Remote {
     pub ssh: Ssh,
 }
@@ -274,7 +261,7 @@ impl Remote {
         Remote::to(&Workspace::locate()?.ssh_dest()?)
     }
 
-    /// `open` for a command that only reads: a server is all it needs.
+    // Only for `catalog::only_reads`: this server may belong to no workspace in this checkout.
     pub fn open_reading() -> Result<Remote> {
         Remote::to(&crate::config::server_dest()?)
     }

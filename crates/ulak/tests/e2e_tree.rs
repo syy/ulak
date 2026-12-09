@@ -477,16 +477,6 @@ fn every_daemon_listing_answers_from_the_remote_daemon() {
     ws.forget_on_server(&server);
 }
 
-/// A daemon command syncs nothing, so a server is all it needs: no
-/// `ulak.toml`, no workspace. Reported against 0.3.1 with `ULAK_HOST` set
-/// and no config file — `ulak docker compose ps` answered from the server
-/// while `ulak docker ps` beside it said "no Ulak workspace … run: ulak
-/// init", the one step a read-only checkout cannot take.
-///
-/// The other half is what must NOT follow from that: reaching the server
-/// mints no workspace namespace and leaves no workspace state, and a
-/// command that syncs files still refuses until a boundary says which
-/// bytes are its own.
 #[test]
 fn a_daemon_command_needs_a_server_and_no_workspace() {
     let Some(server) = TestServer::shared() else {
@@ -534,8 +524,6 @@ fn a_daemon_command_needs_a_server_and_no_workspace() {
         ws.workspace_ids()
     );
 
-    // A build carries its context, and nothing here says where that
-    // context's workspace begins. Refused before any ssh.
     let build = ws
         .ulak(&server)
         .env("ULAK_HOST", &server.alias)
@@ -549,8 +537,6 @@ fn a_daemon_command_needs_a_server_and_no_workspace() {
         build.status.code()
     );
 
-    // Nor does a command that changes the server go to one no workspace
-    // chose: the same `ULAK_HOST` that answers `version` must not remove.
     let remove = ws
         .ulak(&server)
         .env("ULAK_HOST", &server.alias)
@@ -564,7 +550,6 @@ fn a_daemon_command_needs_a_server_and_no_workspace() {
         remove.status.code()
     );
 
-    // No server named anywhere: still a refusal, now with both ways out.
     let nowhere = ws
         .ulak(&server)
         .env_remove("ULAK_HOST")
@@ -579,13 +564,6 @@ fn a_daemon_command_needs_a_server_and_no_workspace() {
     );
 }
 
-/// Docker's root shorthands and their nested spellings are ONE command —
-/// that is what the catalog's `alias_of` records, and the only proof of
-/// it that cannot rot is identical output for identical flags.
-///
-/// The pairs here are the read-only ones, so both spellings can run
-/// against the same state; the destructive pair gets its own test below
-/// because the first removal leaves the second nothing to do.
 #[test]
 fn a_root_shorthand_and_its_nested_spelling_are_one_command() {
     let Some(server) = TestServer::shared() else {

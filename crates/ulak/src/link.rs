@@ -1496,22 +1496,8 @@ mod tests {
                 Ok(got)
             }
         }
-        // The command ends with the terminal still holding its last output
-        // and the helper still waiting to send what came before: nothing is
-        // read here while it writes, and it writes until the terminal has
-        // taken nothing for half a second, then says how much went in. A
-        // stall called early only makes it write less; every byte counted
-        // is still owed. The reader must not be what decides when the
-        // command ends: reading 200 KB/s while `head | tr; echo END; touch
-        // done` ran, macOS (Darwin 25.6.0) had 4 to 9 KB unread once `done`
-        // existed, 26 to 47 ms of reading, and under load the answer came
-        // before `done` was seen, in 3 runs of 20.
-        //
-        // Measured on Linux, a helper that stopped reading the terminal at
-        // DRAIN lost the last 10 KB in one run of two. macOS cannot lose
-        // them that way: its kernel holds the command's exit until the
-        // terminal is read (`ps` shows it `E`, exiting, for all of the
-        // pause below), so DRAIN starts only once nothing is left.
+        // Nothing is read while the helper writes, so the reader's pace never decides when the
+        // command ends; every byte the helper counted is still owed.
         const FILL: &str = r#"
 import os, select, sys, time
 os.set_blocking(1, False)

@@ -450,8 +450,6 @@ pub fn status(globals: &[String], stack: Option<&str>, json: bool) -> Result<Exi
         }
         Stack::Unknown => {}
     }
-    // A refused deletion set used to leave the workspace quietly out of
-    // step. It says so now, every time, until it is done.
     if let Some((pending, why)) = crate::invocation::pending(&project.state_key(&dest)) {
         println!();
         let note = crate::sync::pending_note(pending, why, |tail| {

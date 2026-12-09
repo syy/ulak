@@ -477,9 +477,7 @@ pub fn sweep_orphans() -> usize {
                     swept += 1;
                 }
             }
-            // After the kills, not before: a sweep that is itself cut
-            // short (a stopping service has seconds) must leave the
-            // record for the next one to finish from.
+            // After the kills: a sweep cut short must leave the record for the next one.
             let _ = std::fs::remove_file(&path);
         }
     }

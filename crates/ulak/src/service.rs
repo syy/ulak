@@ -1,67 +1,3 @@
-//! The service: close the lid, open it in the morning, keep working.
-//!
-//! Four complaints, one structural hole: nothing in ulak owned a
-//! long-lived job, so nobody created the tunnels, nobody could kill
-//! them, and nobody noticed when they died. This module is the owner.
-//!
-//! **One process, one loop, and a main thread that never touches the
-//! network.** Its only blocking point is `recv_timeout(TICK)`. That
-//! single invariant is what makes the class launchd cannot see —
-//! "running, and wedged forever" — impossible to construct here: every
-//! byte that crosses the wire crosses it inside a worker, behind a
-//! deadline, and the loop that decides what happens next is never the
-//! thread waiting for it.
-//!
-//! **A polite stop closes what it opened.** SIGTERM and SIGINT arrive as
-//! one more message on that channel (`stop_on_signals`); the loop ends,
-//! every worker is hung up on and briefly waited for, and a worker that
-//! ends drops its stacks, which closes their tunnels. Only SIGKILL still
-//! leaves a tunnel behind, for the next start's `forward::sweep_orphans`.
-//! The exit is still the signal's (`128 + n`), never 0: the agent's unit
-//! revives every exit but a clean one (agent.rs), and a service someone
-//! killed by hand was not told to stay off.
-//!
-//! **One worker per destination.** Everything that reaches a server —
-//! probe, rsync, reconcile — serializes in that server's worker. That
-//! preserves the invariant `ssh -O exit` needs: no second job is in
-//! flight on the master we are about to retire.
-//!
-//! **One engine.** `sync.rs` owns both full reconciliation and its warm
-//! session selection. The service passes file paths rather than inventing
-//! another interpretation of ignores, ownership or deletion. Queued
-//! watcher notices are coalesced before choosing the next reconcile; each
-//! dirty bit stays set until the workspace lock is actually acquired.
-//! Watch pruning includes normalized protect roots as well as walk excludes:
-//! protected entries are intentionally absent from the walk's exclude list.
-//!
-//! **An edited `[sync]` reaches a running stack.** The fleet stamps each
-//! job's configuration layers on every catalog read and rebuilds a job
-//! whose layers changed — only once the change has stood still for a
-//! whole read, so a half-written file is never acted on — then asks the
-//! worker for a full reconcile under the new rules. A layer that no
-//! longer loads leaves the running job, and the rules it had, in place.
-//!
-//! **The clock is the only sensor.** Suspend, a wifi handover, a VPN
-//! drop and a server reboot are the same event — the connection is
-//! gone — and `SystemTime` is the only thing that sees all four.
-//! `Instant` on macOS is `CLOCK_UPTIME_RAW`: measured, it saw **0
-//! seconds of a 41-hour sleep**. So the wake signal is a wall-clock
-//! jump, and its answer is not "check whether the link survived" but
-//! "assume it did not". Nothing in the chain waits out a keepalive's
-//! 60 seconds or the OS's 75-second connect timeout.
-//!
-//! **A stack that is down is left alone.** No push, no pull, no tunnel,
-//! just a sparse unmultiplexed probe. The old idle tick cost 1.14 MB and
-//! ~2.9 s a round whether or not anything was running — about 1.6 GB a
-//! night for a stack nobody had started.
-//!
-//! **A project label is not workspace ownership.** Two clients can address
-//! the same Docker project name while their transported workspaces remain
-//! separate. Every live container's Compose config/working-directory labels
-//! must point into the job's workspace before the service syncs it or keeps
-//! its tunnels. The manifest proves who owns a directory; Docker's labels
-//! prove which directory the running stack actually uses. Both are required.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -98,10 +34,7 @@ const SILENT_PROBE_EVERY: Duration = Duration::from_secs(120);
 const IDLE_RECONCILE: Duration = Duration::from_secs(60);
 const LOCK_HELD_RETRY: Duration = Duration::from_secs(1);
 const RESOLVE_FAILED_RETRY: Duration = Duration::from_secs(15);
-/// How long a stopping service waits for its workers to end and close
-/// their tunnels. launchd sends SIGKILL five seconds after SIGTERM, and
-/// the fallback for a worker still busy (`forward::sweep_orphans`) needs
-/// the rest: a `ps` and a `kill` per recorded tunnel.
+// launchd SIGKILLs 5s after SIGTERM; the rest sweeps tunnels a busy worker still holds.
 const STOP_GRACE: Duration = Duration::from_secs(3);
 
 const AUDIT: &str = "service";
@@ -184,12 +117,7 @@ pub fn run(foreground: bool) -> Result<ExitCode> {
         fleet.keep_workers_alive();
     };
 
-    // A worker owns its tunnels, so they close when IT ends, not when this
-    // function returns: a process that exits under a live worker thread
-    // runs none of that thread's destructors. One inside a step — a
-    // transfer, or a probe of a server that does not answer — is not
-    // waited out past the grace; what it still holds is closed by the pid
-    // record, exactly as the next start's sweep would.
+    // Tunnels close only when their worker ends: exiting under a live thread runs no destructors.
     let busy = fleet.stop(STOP_GRACE);
     if busy > 0 {
         let swept = forward::sweep_orphans();
@@ -201,11 +129,7 @@ pub fn run(foreground: bool) -> Result<ExitCode> {
     Ok(signal_exit(stopped_by))
 }
 
-/// The exit of a service a signal stopped: the shell's `128 + n`, as if
-/// the signal had ended it. Never 0 — the agent's unit reads a clean exit
-/// as "you were told not to run" and leaves the service dead (agent.rs),
-/// which is `[service] auto = false`'s answer and not a `kill`'s. Before
-/// the signal was caught, launchd revived a killed service; it still must.
+// Never 0: the agent's unit revives every exit but a clean one (agent.rs).
 fn signal_exit(number: i32) -> ExitCode {
     ExitCode::from(u8::try_from(128 + number).unwrap_or(1))
 }
@@ -218,20 +142,8 @@ fn signal_name(number: i32) -> &'static str {
     }
 }
 
-/// SIGTERM and SIGINT become one more message on the loop's own channel.
-///
-/// Measured against a real server: `kill <pid>` of a foreground service
-/// left its `ssh -N -L` child running under pid 1, still holding the
-/// local port and still forwarding, until the next service start swept
-/// it. Nothing was registered, so the default action ended the process
-/// with no destructor run. (Ctrl-C at a terminal hid this: the terminal
-/// signals the whole foreground group, ssh included.)
-///
-/// A message and not a flag, so the loop wakes at once instead of at its
-/// next tick: launchd allows five seconds between SIGTERM and SIGKILL,
-/// and the workers get most of it (`STOP_GRACE`). SIGHUP is deliberately
-/// left alone — `nohup ulak service run --foreground` must keep meaning
-/// what it says.
+// Unhandled, `kill` skips destructors and orphans `ssh -N -L` under pid 1. SIGHUP stays
+// default so `nohup ulak service run --foreground` keeps meaning what it says.
 fn stop_on_signals(loop_tx: Sender<Signal>) -> Result<()> {
     use signal_hook::consts::{SIGINT, SIGTERM};
     let cannot = |e: std::io::Error| {
@@ -253,12 +165,7 @@ fn stop_on_signals(loop_tx: Sender<Signal>) -> Result<()> {
     Ok(())
 }
 
-/// Did the wall clock jump, and is it big enough to be a suspend?
-///
-/// `SystemTime` and nothing else. Measured: `Instant` on macOS is
-/// `CLOCK_UPTIME_RAW` and saw zero seconds of a 41-hour sleep, and on
-/// Linux the same type means the opposite — one portable sensor without
-/// reaching for libc, and this is it.
+// `Instant` on macOS is CLOCK_UPTIME_RAW and stands still during sleep; only wall time sees it.
 fn woke(last: &mut SystemTime) -> Option<bool> {
     let now = SystemTime::now();
     let jump = now.duration_since(*last).unwrap_or(Duration::ZERO);
@@ -277,7 +184,6 @@ enum Signal {
         dirs: Vec<PathBuf>,
         excluded: Vec<PathBuf>,
     },
-    /// SIGTERM or SIGINT, by number: end the loop and let the workers go.
     Stop(i32),
 }
 
@@ -502,11 +408,7 @@ impl Fleet {
         }
     }
 
-    /// Let every worker go, and wait up to `grace` for each to end.
-    /// Returns how many had not: a worker reads its channel between steps,
-    /// so one inside a transfer does not see the hang-up until that step
-    /// returns. A worker that ends drops its stacks, and a dropped stack
-    /// closes its tunnels and clears their pid record (`forward.rs`).
+    // A worker reads its channel only between steps, so one mid-transfer misses the hang-up.
     fn stop(self, grace: Duration) -> usize {
         let handles: Vec<std::thread::JoinHandle<()>> = self
             .workers
@@ -1314,15 +1216,6 @@ impl Dest {
     }
 }
 
-/// The stack's own trouble after a successful reconcile, in one note.
-///
-/// A conflict leads: it is a file whose edits reach neither end, and
-/// unlike a pending deletion nothing a later sync does on its own will
-/// settle it. `ulak sync` alone does not either — it holds the file again
-/// — so the next step names what settles it first. Both facts are kept
-/// when both hold; `note` is the one sentence `stack_complaint` repeats.
-/// What a pending deletion needs depends on why it was left, and
-/// `sync::pending_note` owns that sentence for `status` and `doctor` too.
 fn reconcile_trouble(
     conflicts: &[String],
     pending_deletions: usize,
@@ -1582,10 +1475,7 @@ fn ssh_trouble(dest: &str, stderr: &str) -> Option<String> {
             "the ssh agent would not sign for {dest} — the key it was holding is locked or gone. Add it again: ssh-add"
         ));
     }
-    // The banner first: a CHANGED key prints it and then the same last
-    // line an UNKNOWN host prints alone (both measured outputs are in the
-    // test beside this). One has a stale entry to remove; the other has
-    // no entry, and `ssh-keygen -R` would remove nothing.
+    // Banner first: a changed key also prints the unknown-host line after it.
     if said("REMOTE HOST IDENTIFICATION HAS CHANGED") {
         return Some(format!(
             "{dest} is presenting a different host key than the one in ~/.ssh/known_hosts, so Ulak will not connect. If you rebuilt that server on purpose: ssh-keygen -R {dest}"
@@ -1953,12 +1843,6 @@ mod tests {
         assert_eq!(woke(&mut last), None);
     }
 
-    /// A worker owns its stacks' tunnels, and a thread the process exits
-    /// under closes nothing — measured, a `kill` left `ssh -N -L` holding
-    /// the port under pid 1. So a stopping fleet hangs up on every worker
-    /// and waits for it: an idle one ends on the hang-up rather than at its
-    /// next five-second look, and one still inside a step is counted and
-    /// not waited out, because launchd's SIGKILL is five seconds away.
     #[test]
     fn a_stopping_fleet_ends_its_workers_and_counts_the_ones_still_busy() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1983,8 +1867,6 @@ mod tests {
             "an idle worker sleeps five ticks; the hang-up has to wake it"
         );
 
-        // A worker that is not reading its channel, as one inside a
-        // transfer is not.
         let mut fleet = Fleet::new(signals);
         let (tx, rx) = channel::<Nudge>();
         let (release, held) = channel::<()>();
@@ -2004,10 +1886,6 @@ mod tests {
         assert_eq!(fleet.stop(Duration::from_millis(100)), 1);
         drop(release);
 
-        // Pinned on the source, since the rest needs a signal and a
-        // server (e2e_service sends one): the handler is in place before
-        // the loop can open a tunnel, the stop message ends the loop, and
-        // the fleet is stopped by returning — never by exiting under it.
         let mine = include_str!("service.rs");
         let at = mine.find("\npub fn run(").expect("the service loop");
         let body = &mine[at..][..mine[at..].find("\n}\n").expect("it ends")];
@@ -2019,7 +1897,6 @@ mod tests {
         assert!(at("Ok(Signal::Stop(") < at("fleet.stop(STOP_GRACE)"));
         assert!(at("fleet.stop(STOP_GRACE)") < at("forward::sweep_orphans();\n        ui::warn"));
         assert!(!body.contains("process::exit"));
-        // A killed service is revived by its unit only on a failing exit.
         assert!(at("fleet.stop(STOP_GRACE)") < at("Ok(signal_exit(stopped_by))"));
         let failing = |n| format!("{:?}", signal_exit(n)) != format!("{:?}", ExitCode::SUCCESS);
         assert!(failing(signal_hook::consts::SIGTERM) && failing(signal_hook::consts::SIGINT));
@@ -2042,8 +1919,6 @@ mod tests {
             "and why the service could not just ask: {said}"
         );
 
-        // An ordinary unreachable server says nothing special, and must
-        // not be dressed up as an authentication problem.
         assert!(
             ssh_trouble(
                 "my-server",
@@ -2054,12 +1929,6 @@ mod tests {
         assert!(ssh_trouble("my-server", "").is_none());
     }
 
-    /// Measured with OpenSSH_10.3p1 against the test server, `BatchMode=yes`
-    /// and a scratch `UserKnownHostsFile`: an EMPTY file leaves one line of
-    /// stderr, and a file holding a different key for that address leaves
-    /// the banner and then the same line. A server with no entry has nothing
-    /// for `ssh-keygen -R` to remove, so it must not be told to; and neither
-    /// sentence may offer to stop checking host keys (ssh.rs refuses that).
     #[test]
     fn an_unknown_host_and_a_changed_host_key_each_get_their_own_next_step() {
         let unknown = "Host key verification failed.\n";
@@ -2080,7 +1949,6 @@ mod tests {
             "nothing is there to remove: {said}"
         );
 
-        // A rebuilt server is a different problem with a different fix.
         let said = ssh_trouble("my-server", changed).expect("a changed host key must be named");
         assert!(said.contains("different host key"), "{said}");
         assert!(said.contains("ssh-keygen -R my-server"), "{said}");
@@ -2125,9 +1993,6 @@ mod tests {
 
     const OVER: sync::Unapplied = sync::Unapplied::OverBudget;
 
-    /// A reconcile that held files is a success with trouble: the note
-    /// names the count, the first files and what settles them, and a
-    /// clean reconcile clears it.
     #[test]
     fn a_held_conflict_becomes_the_stacks_note_and_a_clean_reconcile_clears_it() {
         let conflicts: Vec<String> = ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs"]
@@ -2168,11 +2033,6 @@ mod tests {
         );
     }
 
-    /// Files the server kept are not over any budget, and a larger budget
-    /// runs the same removal to the same end: measured, the service named
-    /// `--max-delete=2` for two files the server's `rm` refused under a
-    /// budget of 25, and running it removed neither. The note says what
-    /// holds them and names steps that can end it, never the budget.
     #[test]
     fn files_the_server_kept_are_not_sent_to_the_deletion_budget() {
         let kept = reconcile_trouble(&[], 2, sync::Unapplied::Kept, root).unwrap();

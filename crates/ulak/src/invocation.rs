@@ -538,17 +538,7 @@ pub(crate) fn forget_workspace_destination(
     crate::intent::forget_workspace_destination(key, destination);
 }
 
-/// Deletions the workspace still owes: listed and not applied, either
-/// over budget or kept by the server (`sync::Unapplied`).
-///
-/// A branch switch produces hundreds at once, and the prototype answered
-/// by re-prompting on every save while the workspace drifted quietly.
-/// Recording the count lets `status` and `doctor` state the drift out
-/// loud, with the step that ends it — which differs by reason, so the
-/// reason is recorded too. The count stays a bare number in its own file,
-/// the only spelling an earlier ulak reads: two builds share this state
-/// while a service is being replaced, and a word beside the number read
-/// there as nothing pending at all.
+// The count stays a bare number: an earlier ulak sharing this state reads only that spelling.
 pub(crate) fn record_pending_deletions(
     key: &crate::config::WorkspaceStateKey,
     count: usize,
@@ -574,9 +564,7 @@ pub(crate) fn record_pending_deletions(
 }
 
 const PENDING: &str = "pending";
-/// Beside `PENDING` when the server kept the files, holding the count it
-/// speaks for: an earlier ulak rewrites the count alone, and a reason left
-/// over from a different count must not be believed.
+// Holds the count it speaks for: an earlier ulak rewrites `PENDING` alone.
 const PENDING_KEPT: &str = "pending-kept";
 
 fn parse_pending(count: &str, kept: Option<&str>) -> Option<(usize, crate::sync::Unapplied)> {
@@ -590,7 +578,6 @@ fn parse_pending(count: &str, kept: Option<&str>) -> Option<(usize, crate::sync:
     Some((count, why))
 }
 
-/// How many deletions are still owed, and why; `None` when none is.
 pub(crate) fn pending(
     key: &crate::config::WorkspaceStateKey,
 ) -> Option<(usize, crate::sync::Unapplied)> {
@@ -685,11 +672,6 @@ mod tests {
         forget_workspace(workspace.id());
     }
 
-    /// The pending marker says why the deletions were left, because the
-    /// way out differs: a budget is raised, a file the server kept is not.
-    /// The count itself stays the bare number every earlier ulak wrote and
-    /// reads; the reason sits beside it and counts only for that number.
-    /// Zero, or anything that is not a count, is nothing pending.
     #[test]
     fn the_pending_marker_remembers_why_the_deletions_were_left() {
         use crate::sync::Unapplied::{Kept, OverBudget};
@@ -716,28 +698,17 @@ mod tests {
 
         assert_eq!(parse_pending("7", None), Some((7, OverBudget)));
         assert_eq!(parse_pending("7\n", Some("7\n")), Some((7, Kept)));
-        // An earlier ulak rewrote the count and knows no reason file.
         assert_eq!(parse_pending("9", Some("7")), Some((9, OverBudget)));
         assert_eq!(parse_pending("0", Some("0")), None);
         assert_eq!(parse_pending("", Some("7")), None);
         assert_eq!(parse_pending("7 kept", None), None);
 
-        // And what an earlier ulak reads of ours is the count, whole.
         record_pending_deletions(&key, 2, Kept);
         let bare = std::fs::read_to_string(receipt_marker(&key, PENDING).unwrap()).unwrap();
         assert_eq!(bare.trim().parse::<usize>(), Ok(2));
         forget_workspace(workspace.id());
     }
 
-    /// The UUID claims the checkout's ownership of its remote copies, so
-    /// it outlives any single `clean` — but not ALL of them.
-    ///
-    /// The regression: narrowing `clean` to one destination's receipts
-    /// stopped it clearing the claim at all. `settle_uuid` only asks who
-    /// owns a workspace when nothing is recorded, so a checkout that had
-    /// cleaned its every server still carried a claim, and the next sync
-    /// into a deliberately shared namespace would adopt another machine's
-    /// workspace in silence instead of refusing an ambiguous owner.
     #[test]
     fn the_last_destination_cleaned_takes_the_checkout_claim_with_it() {
         let workspace = crate::config::WorkspaceKey::from_namespace(

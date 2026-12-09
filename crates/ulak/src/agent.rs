@@ -1,64 +1,3 @@
-//! The service becomes part of the system.
-//!
-//! Everything before this phase still asked for one command:
-//! `ulak service run --foreground`. A local bind mount asks for none,
-//! so neither may we — the goal sentence is "close the lid, open it in
-//! the morning, keep working, **without typing anything**", and the last
-//! word of it is what this module removes.
-//!
-//! **The switch lives in the FILE, not in the code.** The agent runs
-//! `ulak service run` without `--foreground`, and `service::run`'s
-//! first five lines exit 0 when `[service] auto = false`. So the plist
-//! must say `KeepAlive = {SuccessfulExit: false}` and the unit
-//! `Restart=on-failure`: a clean exit means "you were told not to run",
-//! and reviving it is the opposite of obeying. A service stopped by a
-//! signal therefore never exits 0 (`service::signal_exit`): a `kill` is
-//! not that switch. Measured, plain
-//! `KeepAlive = true` against launchd's 10-second minimum runtime is
-//! ~8 640 spawns a day for a service the user switched off.
-//!
-//! **The heartbeat answers two questions with one file.** "Is the
-//! service running?" and "is it the binary I just used?" are the same
-//! lookup, and neither `status.json` (one per Docker stack, written only while
-//! things go well) nor the process table (which cannot say which version
-//! it is) can answer them. A stale heartbeat beside a live pid is the
-//! one thing launchd structurally cannot see: running, and wedged.
-//!
-//! **A version mismatch is SAID, never acted on.** Restarting the
-//! service in the middle of somebody's `up` is worse than the mismatch.
-//! The user acts on it, when nothing is mid-flight. Every problem
-//! `health` reports still names `ulak service install` — the dashboard's
-//! `I` runs exactly the fix a problem names (`verbs::Install`), and
-//! install restarts too — while `ulak service restart` is the shorter
-//! command for a user who already knows the agent is right.
-//!
-//! **Restart never installs.** `restart` relaunches the agent that is
-//! already on disk and nothing else: with no agent it refuses and names
-//! `ulak service install`, the one command that writes a login item, and
-//! that line stays where the user typed it. It refuses with
-//! `[service] auto = false` too — the agent would start, obey the switch
-//! and exit 0, and "restarted" would be a lie — and when the agent names
-//! a binary that is gone, which only `install` can repoint. A restart
-//! runs the binary the agent NAMES, which after an in-place upgrade is
-//! the new one; when that is not the ulak being typed, it says so rather
-//! than quietly bringing an old build back. It is done only once the new
-//! process has beaten: a hand-run `service run --foreground` holds the
-//! service lock, the relaunched agent steps aside for it, and only the
-//! heartbeat can tell those two endings apart.
-//!
-//! **The log is read, never rotated, by `logs`.** The file belongs to
-//! launchd or systemd while the service runs (see `LOG_CAP`); `--follow`
-//! therefore watches for it being cut short or replaced — `install` and
-//! `restart` rotate it aside — and starts the new file from its top.
-//!
-//! **`status` reports and never acts.** Its next step comes from the
-//! same `relaunch` verdict `restart` refuses on, so it never suggests a
-//! restart that would refuse.
-//!
-//! Nothing here is a daemon of ours: `launchctl` and `systemctl` are
-//! ordinary subprocesses with visible argv, recorded like every other
-//! privileged step ulak takes.
-
 use std::fs::File;
 use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
@@ -195,20 +134,8 @@ fn plist(exe: &Path, log: &Path) -> String {
     )
 }
 
-/// The systemd user unit.
-///
-/// `Restart=on-failure` is the same decision as the plist's dictionary.
-/// A service a signal stopped exits `128 + n` (`service::signal_exit`),
-/// and systemd has two readers of that number. Measured on systemd 259
-/// (Ubuntu 26.04) without the two lines below: `kill` revived the service
-/// after `RestartSec`, as wanted, but `systemctl --user stop` left the
-/// unit `failed` with `status=143`. `SuccessExitStatus` makes those exits
-/// a clean stop, and `RestartForceExitStatus` keeps the revival a clean
-/// exit would otherwise lose; a manual stop is never restarted either way.
-/// `KillMode=control-group` is the one that matters on the way out: the
-/// tunnels are children of this process, and stopping the service while
-/// leaving local ports pointing at a server nobody maintains is exactly
-/// the orphan class this phase exists to close.
+// systemd counts a signal's 128+n exit as a failed `stop`; SuccessExitStatus makes it clean,
+// and RestartForceExitStatus keeps the revival after a `kill`.
 fn systemd_unit(exe: &Path, log: &Path) -> String {
     format!(
         "[Unit]\n\
@@ -303,8 +230,6 @@ pub fn install(start: bool) -> Result<ExitCode> {
     }
 
     let mut started_now = true;
-    // Whether anything will start the agent later: lingering is only
-    // worth a word for a unit systemd actually took.
     let mut at_login = true;
     if start {
         match load(kind, &path, "ulak service install") {
@@ -312,12 +237,7 @@ pub fn install(start: bool) -> Result<ExitCode> {
                 ui::ok("the service is running, and it will come back by itself after a reboot")
             }
             Err(refused) => {
-                // The unit is written and valid; the system just would
-                // not take it right now. Deleting it would make the next
-                // command try again and fail again — forever, since this
-                // also runs automatically — and leaving it in place means
-                // the login after the next reboot picks it up anyway,
-                // wherever the system reads it then (`NotLoaded::at_login`).
+                // Keep the written unit: deleting it would make every automatic retry fail again.
                 started_now = false;
                 at_login = refused.at_login;
                 ui::render_error(&refused.error);
@@ -325,8 +245,6 @@ pub fn install(start: bool) -> Result<ExitCode> {
             }
         }
     } else {
-        // `--no-start` calls neither `launchctl` nor `systemctl`, so what
-        // happens at the next login is whatever the files already say.
         at_login = match kind {
             Kind::Launchd => true,
             Kind::Systemd => enable_link(&path).is_some_and(|l| l.symlink_metadata().is_ok()),
@@ -334,8 +252,6 @@ pub fn install(start: bool) -> Result<ExitCode> {
         ui::info(&not_started_note(kind, at_login));
     }
     if kind == Kind::Systemd && at_login {
-        // Without it a user unit dies at logout and does not return until
-        // the next login — which is most of "survives a reboot" gone.
         ui::dim("so it survives a logout too, run once: loginctl enable-linger $USER");
     }
     ui::dim(&format!("what it says goes to {}", log.display()));
@@ -349,13 +265,6 @@ pub fn install(start: bool) -> Result<ExitCode> {
     })
 }
 
-/// Hand the unit to the system — starting it, or replacing the process
-/// that runs it. `retry` is the command the user typed, which is the one
-/// worth retrying.
-///
-/// `bootout` first because `bootstrap` refuses a label that is already
-/// loaded, and both `install` and `restart` must replace a running
-/// service.
 fn load(kind: Kind, path: &Path, retry: &str) -> std::result::Result<(), NotLoaded> {
     match kind {
         Kind::Launchd => {
@@ -390,9 +299,7 @@ fn load(kind: Kind, path: &Path, retry: &str) -> std::result::Result<(), NotLoad
         }
         Kind::Systemd => {
             run_tool("systemctl", &["--user", "daemon-reload"]);
-            // `enable --now` leaves an already-running unit alone, so a
-            // re-install after an upgrade kept the OLD binary running.
-            // `restart` starts a stopped unit and replaces a running one.
+            // `enable --now` leaves a running unit on the old binary; `restart` replaces it.
             for (step, enabled) in [("enable", false), ("restart", true)] {
                 let out = run_tool("systemctl", &["--user", step, UNIT]);
                 if !out.ok {
@@ -404,33 +311,17 @@ fn load(kind: Kind, path: &Path, retry: &str) -> std::result::Result<(), NotLoad
     Ok(())
 }
 
-/// A unit the system would not take, and what that leaves behind.
 struct NotLoaded {
     error: anyhow::Error,
-    /// Whether the system starts the agent at the next login regardless.
-    /// launchd loads every plist in LaunchAgents then; systemd starts only
-    /// a unit `enable` linked, so a refused `enable` leaves a file that
-    /// nothing will ever start.
     at_login: bool,
 }
 
-/// Did `systemctl --user` fail because this login has no systemd user
-/// session to talk to — a container, a CI job, a shell opened with `su`?
-///
-/// Measured on systemd 259 (Ubuntu), with neither variable set:
-/// `env -u XDG_RUNTIME_DIR -u DBUS_SESSION_BUS_ADDRESS systemctl --user
-/// enable x.service` exits 1 saying `Failed to connect to user scope bus
-/// via local transport: $DBUS_SESSION_BUS_ADDRESS and $XDG_RUNTIME_DIR not
-/// defined`. Other releases were not measured, so the match is the part
-/// of that sentence that names the failure and not its transport. A
-/// `systemctl` that is not there at all is the same answer.
+// systemd 259 with no user session: "Failed to connect to user scope bus via local transport".
 fn no_user_session(say: &str) -> bool {
     (say.contains("Failed to connect to") && say.contains("bus"))
         || say.starts_with("systemctl could not be run")
 }
 
-/// Why systemd did not take the unit, with the step that fits the reason:
-/// a unit file is only worth checking when a user session read it.
 fn systemd_refusal(say: &str, enabled: bool, path: &Path, retry: &str) -> NotLoaded {
     let error = if no_user_session(say) {
         fail!("this login has no systemd user session to hand the unit to: {say}")
@@ -452,9 +343,6 @@ fn systemd_refusal(say: &str, enabled: bool, path: &Path, retry: &str) -> NotLoa
     }
 }
 
-/// What `install` says once the unit is written and the system would not
-/// load it. Apart from the printing, so both endings are pinned on a
-/// machine that only ever sees one of them.
 fn not_loaded_note(at_login: bool) -> &'static str {
     if at_login {
         "the agent is in place and will start at your next login"
@@ -463,17 +351,10 @@ fn not_loaded_note(at_login: bool) -> &'static str {
     }
 }
 
-/// Where `systemctl --user enable` links a unit that says
-/// `WantedBy=default.target` (`unit_text`): beside the unit, which is how
-/// an earlier install's `enable` is seen without asking systemd.
 fn enable_link(unit: &Path) -> Option<PathBuf> {
     Some(unit.parent()?.join("default.target.wants").join(UNIT))
 }
 
-/// What `install --no-start` says. It only writes the file, so the
-/// promise follows from who reads that file at a login: launchd loads
-/// every plist in LaunchAgents, systemd starts a unit only once `enable`
-/// has linked it — which a first `--no-start` never did.
 fn not_started_note(kind: Kind, at_login: bool) -> String {
     match (kind, at_login) {
         (Kind::Launchd, _) => "not started now — it will start at your next login".into(),
@@ -487,9 +368,6 @@ fn not_started_note(kind: Kind, at_login: bool) -> String {
     }
 }
 
-/// How long to let launchd finish letting go of a label. Generous, and
-/// it costs nothing in the normal case: the first probe usually already
-/// says the job is gone.
 const BOOTOUT_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn wait_until_gone(label: &str) -> bool {
@@ -1289,24 +1167,8 @@ pub fn status(json: bool) -> Result<ExitCode> {
 
 const STARTERS: &[&str] = &["up", "start", "restart", "create"];
 
-/// The one sentence about a dead service, in one place: two call paths
-/// say it (`stack_complaint` before a command, `stack_complaint_after`
-/// once a declaration held), and two copies would drift the way
-/// `service::STACK_DOWN`'s doc already paid to learn.
 const NO_SERVICE: &str = "you left this stack up, but no ulak service is running — nothing is syncing and no ports are forwarded.";
 
-/// `NO_SERVICE` with the step that fits who is reading it.
-///
-/// `ensure` installs only from a terminal, so an agent, a CI job or a
-/// script with no agent on disk was being sent to the one command this
-/// product declines to run for it — on every compose command. Its step is
-/// the hand-run service, or the switch that says none is wanted. Where an
-/// agent is already written, `install` restarts it whoever is asking —
-/// but a unit on disk is also what an `install` systemd refused leaves
-/// behind (`not_loaded_note`), so without a terminal that step never
-/// stands alone: the hand-run service is named beside it.
-///
-/// Pure, with both facts handed in, for the reason `service_word` is.
 fn no_service_note(terminal: bool, installed: bool) -> String {
     match (terminal, installed) {
         (true, _) => format!("{NO_SERVICE} Start it: ulak service install"),
@@ -1510,8 +1372,6 @@ mod tests {
             "Restart=always would revive a service told not to run:\n{unit}"
         );
         assert!(!unit.contains("Restart=always"));
-        // A signal's exit is a clean stop to `systemctl stop` and still a
-        // revival to a `kill`; both lines name the same two exits.
         for line in [
             "SuccessExitStatus=130 143",
             "RestartForceExitStatus=130 143",
@@ -1919,19 +1779,10 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
     }
 
-    /// `install` writes the unit before it asks the system to load it, and
-    /// what it promises afterwards has to follow from what the system did.
-    /// A unit `systemctl --user enable` never linked is started by nothing,
-    /// at this login or the next — and with no user session to talk to, the
-    /// file is not what needs checking. A unit that was enabled and only
-    /// failed to start does come back at the next login, as a launchd
-    /// agent always does.
     #[test]
     fn a_unit_systemd_never_enabled_is_not_promised_to_start_at_the_next_login() {
         let path = Path::new("/home/x/.config/systemd/user/ulak.service");
-        // systemd 259, neither XDG_RUNTIME_DIR nor DBUS_SESSION_BUS_ADDRESS.
         let no_bus = "Failed to connect to user scope bus via local transport: $DBUS_SESSION_BUS_ADDRESS and $XDG_RUNTIME_DIR not defined (consider using --machine=<user>@.host --user to connect to bus of other user)";
-        // What `run_tool` says when the binary is not there at all.
         let no_systemctl = "systemctl could not be run (No such file or directory (os error 2))";
         for say in [no_bus, no_systemctl] {
             let refused = systemd_refusal(say, false, path, "ulak service install");
@@ -1948,14 +1799,11 @@ mod tests {
             assert!(note.contains("ulak service run --foreground"), "{note}");
         }
 
-        // A unit systemd read and rejected is a file worth checking, and
-        // still one nothing will start.
         let rejected = systemd_refusal("Failed to enable unit: Invalid argument", false, path, "x");
         let said = ui::flatten(&rejected.error);
         assert!(said.contains("systemd-analyze --user verify"), "{said}");
         assert!(not_loaded_note(rejected.at_login).contains("nothing will start it"));
 
-        // Enabled, and only the start failed: the next login picks it up.
         let enabled = systemd_refusal("Job for ulak.service failed", true, path, "x");
         assert_eq!(
             not_loaded_note(enabled.at_login),
@@ -1963,10 +1811,6 @@ mod tests {
         );
     }
 
-    /// `install --no-start` runs no `systemctl`, so it has enabled nothing:
-    /// on systemd the unit starts at the next login only when an earlier
-    /// install's `enable` link is already there, and otherwise the note
-    /// names the command that makes it so. launchd reads the plist itself.
     #[test]
     fn a_unit_written_without_starting_is_promised_at_the_next_login_only_where_something_will_start_it()
      {
@@ -1996,8 +1840,6 @@ mod tests {
         );
         assert!(!enabled.contains("systemctl"), "{enabled}");
 
-        // The link `enable` makes sits beside the unit, under whichever
-        // config home the unit was written to.
         assert_eq!(
             enable_link(Path::new("/home/x/.config/systemd/user/ulak.service")),
             Some(PathBuf::from(
@@ -2006,12 +1848,6 @@ mod tests {
         );
     }
 
-    /// With nobody at a terminal `ensure` installs nothing, so a dead
-    /// service must not send an agent or a CI job to `install` on every
-    /// compose command: its step is the hand-run service, or the switch.
-    /// An agent already on disk is restarted by `install` whoever asks,
-    /// but a unit systemd refused is on disk too, so a script is never
-    /// left with `install` alone.
     #[test]
     fn a_dead_service_sends_a_script_to_the_hand_run_service_and_a_person_to_install() {
         let scripted = no_service_note(false, false);
@@ -2042,9 +1878,6 @@ mod tests {
         );
     }
 
-    /// No log yet says why, and the step depends on whether an agent is
-    /// there to start — never running a service by hand, which prints
-    /// to its own terminal and would leave the file absent.
     #[test]
     fn a_missing_log_says_what_writes_it_and_how_to_start_that() {
         let path = Path::new("/state/service/service.log");
