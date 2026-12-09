@@ -215,6 +215,9 @@
 //! Deletion budget: the doomed set is known exactly and up front, so
 //! within budget it is applied, and over budget it is either confirmed
 //! (a terminal) or reported and left pending (the background daemon).
+//! A file the removal round itself leaves on the server is pending too,
+//! for a reason no budget answers; the count is recorded with its reason
+//! (`Unapplied`) and `pending_note` names the way out of each.
 //! Human retry commands are rendered from the same `Project` the transfer
 //! used. The first explicit sync can fail before Desired exists; dropping a
 //! nonstandard `-f`, or dropping `--dry-run`, would make its way out either
@@ -274,6 +277,8 @@ pub struct SyncReport {
     /// has — recorded so status and doctor can say so instead of letting
     /// it drift quietly.
     pub pending_deletions: usize,
+    /// Why they were not applied; it says nothing while the count is zero.
+    pub pending_why: Unapplied,
     /// Files held because both ends moved since the content they last
     /// agreed on (or have none on record under `no_history = "hold"`),
     /// or because the server moved under a send: both copies kept and
@@ -281,6 +286,74 @@ pub struct SyncReport {
     /// successful reconcile, so without this the service reported
     /// nothing and the conflict lived only in its log.
     pub conflicts: Vec<String>,
+}
+
+/// Why a deletion a sync listed is still on the server. The two have
+/// nothing in common but the count, and opposite ways out.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Unapplied {
+    /// More rows than the deletion budget allows, so no removal was tried:
+    /// raising the budget for one sync applies them.
+    #[default]
+    OverBudget,
+    /// The removal round ran and the server still holds the file
+    /// (`removal::Removal::kept_files`): its `rm` was refused, a parent
+    /// became a symlink after the judgement, or the receipt never came
+    /// back. The budget was never in the way, so a larger one runs the
+    /// same round to the same end.
+    Kept,
+}
+
+/// The sentence about deletions still on the server, and its way out.
+pub struct PendingNote {
+    pub fact: String,
+    /// The whole next step, as a person reads it.
+    pub next: String,
+    /// The first command of that step alone, for a report's `fix`.
+    pub command: String,
+}
+
+/// What the service, `status` and `doctor` say about `count` deletions a
+/// sync listed and left, in one place so the three cannot name different
+/// steps. Measured against a real server: with two files its `rm` refused
+/// under a budget of 25, all three named `--max-delete=2`, and running it
+/// listed the two, removed neither and left the warning standing.
+///
+/// A kept file has no command that clears it from here. The dry run names
+/// it; then either the server lets go of it and an ordinary sync removes
+/// it, or it is the server's to keep and `[sync] protect` says so, which
+/// takes it out of every doomed set (`doomed_files`).
+pub fn pending_note(
+    count: usize,
+    why: Unapplied,
+    root_command: impl Fn(&[&str]) -> String,
+) -> PendingNote {
+    match why {
+        Unapplied::OverBudget => {
+            let budget = format!("--max-delete={count}");
+            let command = root_command(&["sync", &budget]);
+            PendingNote {
+                fact: format!(
+                    "{count} file(s) the project no longer has are still on the server (over the deletion budget)"
+                ),
+                next: format!("clear them when ready: {command}"),
+                command,
+            }
+        }
+        Unapplied::Kept => {
+            let command = root_command(&["sync", "--dry-run"]);
+            let sync = root_command(&["sync"]);
+            PendingNote {
+                fact: format!(
+                    "{count} file(s) the project no longer has are still on the server, which did not confirm removing them (the deletion budget is not what holds them)"
+                ),
+                next: format!(
+                    "list them: {command}   then make them removable there (permissions, an immutable flag, a read-only mount) and run: {sync}   or leave them there for good with [sync] protect"
+                ),
+                command,
+            }
+        }
+    }
 }
 
 /// A successfully reconciled selection, held only by the service that
@@ -292,6 +365,7 @@ pub struct Session {
     observed: std::collections::BTreeMap<PathBuf, crate::selection::Stamp>,
     ledger: Option<crate::selection::Stamp>,
     pending_deletions: usize,
+    pending_why: Unapplied,
     /// The last full survey's conflicts, kept current by the warm turns
     /// that see a path settle or diverge (`settle_conflicts`).
     conflicts: std::collections::BTreeSet<String>,
@@ -458,6 +532,7 @@ pub fn reconcile_changes(
                 session.observed.extend(changed);
                 let mut report = render_events(&events, opts.quiet);
                 report.pending_deletions = session.pending_deletions;
+                report.pending_why = session.pending_why;
                 // Continuous typing must not starve unrelated server output.
                 // At most one bounded reverse batch follows each local batch.
                 let reverse = pull_changes(project, fp, ssh, opts, session)?;
@@ -551,6 +626,7 @@ pub fn reconcile_changes(
         observed,
         ledger: ledger_stamp(&state),
         pending_deletions: report.pending_deletions,
+        pending_why: report.pending_why,
         conflicts: report.conflicts.iter().cloned().collect(),
         children,
         owned,
@@ -765,6 +841,7 @@ fn reconcile_structure(
             forget_removed(&mut common, &removal.files)?;
             report.deleted = removal.count;
             report.pending_deletions = removal.kept_files;
+            report.pending_why = Unapplied::Kept;
         }
     }
     session.observed.retain(|p, _| !within(p));
@@ -780,7 +857,12 @@ fn reconcile_structure(
     session.plan = plan;
     session.common = Some(common);
     session.pending_deletions = report.pending_deletions;
-    crate::invocation::record_pending_deletions(&state, report.pending_deletions);
+    session.pending_why = report.pending_why;
+    crate::invocation::record_pending_deletions(
+        &state,
+        report.pending_deletions,
+        report.pending_why,
+    );
     let sent: Vec<PathBuf> = selected
         .iter()
         .filter_map(|raw| std::str::from_utf8(raw).ok())
@@ -876,6 +958,7 @@ fn pull_changes(
     }
     let mut report = SyncReport {
         pending_deletions: session.pending_deletions,
+        pending_why: session.pending_why,
         conflicts: session.conflicts.iter().cloned().collect(),
         ..SyncReport::default()
     };
@@ -2069,7 +2152,7 @@ fn push(
     )?;
     doomed_dirs = spare_dirs_above(doomed_dirs, &copies);
     if doomed.is_empty() && doomed_dirs.is_empty() {
-        crate::invocation::record_pending_deletions(&state, 0);
+        crate::invocation::record_pending_deletions(&state, 0, Unapplied::default());
         summarize(&report, opts.quiet, false, budget);
         return Ok(report);
     }
@@ -2081,12 +2164,21 @@ fn push(
         // lets the next sync name them again.
         if opts.over_budget == OverBudget::Report {
             report.pending_deletions = doomed.len();
-            crate::invocation::record_pending_deletions(&state, doomed.len());
+            report.pending_why = Unapplied::OverBudget;
+            crate::invocation::record_pending_deletions(
+                &state,
+                doomed.len(),
+                Unapplied::OverBudget,
+            );
             summarize(&report, opts.quiet, false, budget);
             return Ok(report);
         }
         if !confirm_deletions(&doomed, budget)? {
-            crate::invocation::record_pending_deletions(&state, doomed.len());
+            crate::invocation::record_pending_deletions(
+                &state,
+                doomed.len(),
+                Unapplied::OverBudget,
+            );
             let review = crate::management::root_command(project, &["sync", "--dry-run"]);
             let budget_arg = format!("--max-delete={}", doomed.len());
             let delete = crate::management::root_command(project, &["sync", &budget_arg]);
@@ -2141,9 +2233,11 @@ fn push(
     // apply, and the number is the only way `status` and `doctor` learn
     // of it. Writing 0 here said "clean" while the workspace held files
     // the project had deleted — for good, since every later sync lists
-    // them again and reports the same zero.
+    // them again and reports the same zero. The budget let these through
+    // and the server kept them, and the record says which (`Unapplied`).
     report.pending_deletions = removal.kept_files;
-    crate::invocation::record_pending_deletions(&state, removal.kept_files);
+    report.pending_why = Unapplied::Kept;
+    crate::invocation::record_pending_deletions(&state, removal.kept_files, Unapplied::Kept);
     Ok(report)
 }
 
@@ -6611,6 +6705,78 @@ mod tests {
         assert_eq!(std::fs::read(&lp).unwrap(), b"my edit");
     }
 
+    /// The step named for pending deletions has to be one that can end
+    /// them. Over budget, that is the budget for one sync. Kept by the
+    /// server, no budget ever stood in the way: the command a report
+    /// offers as its `fix` lists the files, and the sentence says what
+    /// lets a sync remove them or leaves them there on purpose.
+    #[test]
+    fn a_pending_deletion_names_the_budget_only_when_the_budget_left_it() {
+        let root = |tail: &[&str]| format!("ulak {} shop", tail.join(" "));
+
+        let over = pending_note(30, Unapplied::OverBudget, root);
+        assert!(
+            over.fact.contains("(over the deletion budget)"),
+            "{}",
+            over.fact
+        );
+        assert_eq!(over.command, "ulak sync --max-delete=30 shop");
+        assert!(over.next.ends_with(&over.command), "{}", over.next);
+
+        let kept = pending_note(2, Unapplied::Kept, root);
+        assert!(kept.fact.starts_with("2 file(s) the project no longer has"));
+        assert!(
+            kept.fact.contains("did not confirm removing them"),
+            "{}",
+            kept.fact
+        );
+        assert_eq!(kept.command, "ulak sync --dry-run shop");
+        for said in [&kept.fact, &kept.next, &kept.command] {
+            assert!(!said.contains("--max-delete"), "{said}");
+            assert!(!said.contains("(over the deletion budget)"), "{said}");
+        }
+        assert!(kept.next.contains("run: ulak sync shop"), "{}", kept.next);
+        assert!(kept.next.contains("[sync] protect"), "{}", kept.next);
+    }
+
+    /// A removal round reports why its files are still there, in the
+    /// report the service reads and in the record `status` reads: both
+    /// removal sites and the over-budget door are pinned on the source,
+    /// since each needs a server to reach.
+    #[test]
+    fn every_site_that_leaves_a_deletion_pending_says_why() {
+        let mine = include_str!("sync.rs");
+        let code = &mine[..mine.find("\n#[cfg(test)]").expect("the tests")];
+        let body_of = |head: &str| {
+            let at = code.find(head).expect(head);
+            &code[at..][..code[at..].find("\n}\n").expect("it ends")]
+        };
+        let push = body_of("\nfn push(");
+        assert!(push.contains("report.pending_why = Unapplied::OverBudget;"));
+        assert!(
+            push.contains("record_pending_deletions(&state, removal.kept_files, Unapplied::Kept)")
+        );
+        let at = |needle: &str| {
+            push.find(needle)
+                .unwrap_or_else(|| panic!("lost `{needle}`"))
+        };
+        assert!(
+            at("report.pending_deletions = removal.kept_files;")
+                < at("report.pending_why = Unapplied::Kept;")
+        );
+        let warm = body_of("\nfn reconcile_structure(");
+        assert!(warm.contains("report.pending_why = Unapplied::Kept;"));
+        assert!(warm.contains("session.pending_why = report.pending_why;"));
+        // A warm turn repeats what the session last learned, reason included.
+        assert_eq!(
+            code.matches("pending_why: session.pending_why").count()
+                + code
+                    .matches("report.pending_why = session.pending_why")
+                    .count(),
+            2
+        );
+    }
+
     /// The quiet warm turn — no local change, no server notice — is the
     /// tick the service runs most. It must keep reporting what the last
     /// survey held, or the note would clear itself on the next tick while
@@ -6625,6 +6791,7 @@ mod tests {
         let mut session = Session {
             conflicts: held.clone(),
             pending_deletions: 2,
+            pending_why: Unapplied::Kept,
             ..Session::default()
         };
         let report = pull_changes(
@@ -6642,6 +6809,7 @@ mod tests {
         .expect("nothing to exchange, so nothing to reach the server for");
         assert_eq!(report.conflicts, ["a.rs", "web/b.ts"]);
         assert_eq!(report.pending_deletions, 2);
+        assert_eq!(report.pending_why, Unapplied::Kept, "with their reason");
         assert_eq!(session.conflicts, held, "the session keeps them too");
     }
 

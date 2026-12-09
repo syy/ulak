@@ -312,7 +312,10 @@ of the content both ends last agreed on. Namespace and UUID do not replace it:
 
 Non-interactive runs do not install the background service automatically.
 Run `ulak service run --foreground` when the agent needs continuous sync and
-port forwarding.
+port forwarding, and stop it with SIGTERM or SIGINT: it closes its tunnels
+before it exits, so the forwarded ports are free again. With a stack left up
+and no service running, a compose command names that same command; set
+`ULAK_SERVICE_AUTO=false` when no service is wanted.
 
 ### Machine-readable output
 

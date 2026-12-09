@@ -36,7 +36,9 @@ ulak doctor
 ulak docker compose up -d
 ```
 
-`my-server` can be an SSH alias, a hostname, or `user@hostname`.
+`my-server` can be an SSH alias, a hostname, or `user@hostname`. An
+`ssh://` URI is refused; for a server on another port, give it a `Host`
+entry with `Port` in `~/.ssh/config` and use that alias.
 
 By default, the first ordinary command in a terminal also installs a local
 background service for live sync and port forwarding. See
@@ -157,6 +159,14 @@ ulak docker compose -f compose.yaml -f compose.dev.yaml -p my-app up -d
 Run `ulak docker --help` or see the
 [Docker command map](https://github.com/syy/ulak/blob/main/docs/docker-commands.md).
 Commands that Ulak cannot route safely are refused.
+
+Commands that only read the server, such as `ps`, `images`, `logs`, `inspect`
+and `version`, need only a server: with `--host`, `ULAK_HOST`, a server profile
+or a host in the global config they work in any directory. Everything that
+changes the server or synchronizes files (`rm`, `stop`, `exec`, `build`, `run`
+and the rest) needs a local workspace: a directory with `ulak.toml` or
+`ulak.local.toml` in or above it, which
+`ulak init` creates.
 
 ### Project scripts that call `docker`
 
@@ -311,6 +321,9 @@ auto = false
 | `ulak service status [--json]` | Show whether the service is installed and running, its pid, log, stacks, and what to run when it is not. |
 | `ulak service logs [-n N] [-f]` | Print the last N lines (default 50) of the service log; `-f` follows it. |
 | `ulak service uninstall` | Stop and remove the installed service. |
+
+`run --foreground` stops on Ctrl-C, SIGINT or SIGTERM and closes its tunnels
+before it exits.
 
 `restart` installs nothing: without an installed service, or with
 `auto = false`, it says which command to run instead. It runs the binary the

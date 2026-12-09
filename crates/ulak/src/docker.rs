@@ -105,7 +105,11 @@ pub fn dispatch(globals: &[String], argv: Vec<OsString>) -> Result<ExitCode> {
         // dispatch walks through is still shut.
         Route::Daemon | Route::Stream => {
             reject_compose_globals(globals, &branch)?;
-            let remote = Remote::open()?;
+            let remote = if catalog::only_reads(resolved.entry) {
+                Remote::open_reading()?
+            } else {
+                Remote::open()?
+            };
             status_code(remote.docker_with_stdin(
                 &resolved.argv,
                 None,
@@ -405,13 +409,19 @@ pub enum Tty {
     Force,
 }
 
-/// A link to the workspace's server.
+/// A link to the server a daemon command addresses.
 ///
-/// Deliberately built from `Workspace::locate` and nothing else: a
-/// daemon command needs the workspace's host selection, never a Compose
-/// model or a workspace transfer. Object ids, labels and Go templates
-/// mean the same thing from any client, and may name resources that do
-/// not belong to the workspace at all.
+/// Deliberately built from a host selection and nothing else: a daemon
+/// command needs no Compose model and no workspace transfer. Object ids,
+/// labels and Go templates mean the same thing from any client, and may
+/// name resources that do not belong to the workspace at all.
+///
+/// Which host is the workspace's answer (`open`). Only a command that
+/// changes nothing on the server (`catalog::only_reads`) is also answered
+/// outside every workspace (`open_reading`), from the layers no checkout
+/// holds: one directory above a project whose `ulak.toml` names staging,
+/// the global config may name production, and `rm -f web` typed there
+/// must stay a refusal and not become production's.
 pub struct Remote {
     pub ssh: Ssh,
 }
@@ -419,6 +429,11 @@ pub struct Remote {
 impl Remote {
     pub fn open() -> Result<Remote> {
         Remote::to(&Workspace::locate()?.ssh_dest()?)
+    }
+
+    /// `open` for a command that only reads: a server is all it needs.
+    pub fn open_reading() -> Result<Remote> {
+        Remote::to(&crate::config::server_dest()?)
     }
 
     pub fn to(dest: &str) -> Result<Remote> {

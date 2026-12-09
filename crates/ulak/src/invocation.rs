@@ -757,28 +757,69 @@ pub(crate) fn forget_workspace_destination(
     crate::intent::forget_workspace_destination(key, destination);
 }
 
-/// Deletions the workspace still owes: listed, over budget, not applied.
+/// Deletions the workspace still owes: listed and not applied, either
+/// over budget or kept by the server (`sync::Unapplied`).
 ///
 /// A branch switch produces hundreds at once, and the prototype answered
 /// by re-prompting on every save while the workspace drifted quietly.
 /// Recording the count lets `status` and `doctor` state the drift out
-/// loud, with the one command that ends it.
-pub(crate) fn record_pending_deletions(key: &crate::config::WorkspaceStateKey, count: usize) {
-    let Some(path) = writable_receipt_marker(key, "pending") else {
+/// loud, with the step that ends it — which differs by reason, so the
+/// reason is recorded too. The count stays a bare number in its own file,
+/// the only spelling an earlier ulak reads: two builds share this state
+/// while a service is being replaced, and a word beside the number read
+/// there as nothing pending at all.
+pub(crate) fn record_pending_deletions(
+    key: &crate::config::WorkspaceStateKey,
+    count: usize,
+    why: crate::sync::Unapplied,
+) {
+    let (Some(path), Some(kept)) = (
+        writable_receipt_marker(key, PENDING),
+        writable_receipt_marker(key, PENDING_KEPT),
+    ) else {
         return;
     };
+    if count == 0 || why == crate::sync::Unapplied::OverBudget {
+        let _ = std::fs::remove_file(&kept);
+    }
     if count == 0 {
         let _ = std::fs::remove_file(path);
         return;
     }
+    if why == crate::sync::Unapplied::Kept {
+        let _ = write_private(&kept, count.to_string().as_bytes());
+    }
     let _ = write_private(&path, count.to_string().as_bytes());
 }
 
+const PENDING: &str = "pending";
+/// Beside `PENDING` when the server kept the files, holding the count it
+/// speaks for: an earlier ulak rewrites the count alone, and a reason left
+/// over from a different count must not be believed.
+const PENDING_KEPT: &str = "pending-kept";
+
+fn parse_pending(count: &str, kept: Option<&str>) -> Option<(usize, crate::sync::Unapplied)> {
+    let number = |text: &str| text.trim().parse::<usize>().ok();
+    let count = number(count).filter(|&count| count > 0)?;
+    let why = if kept.and_then(number) == Some(count) {
+        crate::sync::Unapplied::Kept
+    } else {
+        crate::sync::Unapplied::OverBudget
+    };
+    Some((count, why))
+}
+
+/// How many deletions are still owed, and why; `None` when none is.
+pub(crate) fn pending(
+    key: &crate::config::WorkspaceStateKey,
+) -> Option<(usize, crate::sync::Unapplied)> {
+    let count = std::fs::read_to_string(receipt_marker(key, PENDING)?).ok()?;
+    let kept = receipt_marker(key, PENDING_KEPT).and_then(|p| std::fs::read_to_string(p).ok());
+    parse_pending(&count, kept.as_deref())
+}
+
 pub(crate) fn pending_deletions(key: &crate::config::WorkspaceStateKey) -> usize {
-    receipt_marker(key, "pending")
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|t| t.trim().parse().ok())
-        .unwrap_or(0)
+    pending(key).map_or(0, |(count, _)| count)
 }
 
 // ─── which machine owns this workspace ─────────────────────────────────
@@ -894,7 +935,7 @@ mod tests {
         forget_workspace(workspace.id());
 
         mark_synced(&a);
-        record_pending_deletions(&a, 7);
+        record_pending_deletions(&a, 7, crate::sync::Unapplied::OverBudget);
 
         assert!(ever_synced(&a));
         assert!(!ever_synced(&b));
@@ -902,13 +943,57 @@ mod tests {
         assert_eq!(pending_deletions(&b), 0);
 
         mark_synced(&b);
-        record_pending_deletions(&b, 3);
+        record_pending_deletions(&b, 3, crate::sync::Unapplied::OverBudget);
         forget_workspace_destination(&a, "server-a");
         assert!(!ever_synced(&a));
         assert_eq!(pending_deletions(&a), 0);
         assert!(ever_synced(&b));
         assert_eq!(pending_deletions(&b), 3);
 
+        forget_workspace(workspace.id());
+    }
+
+    /// The pending marker says why the deletions were left, because the
+    /// way out differs: a budget is raised, a file the server kept is not.
+    /// The count itself stays the bare number every earlier ulak wrote and
+    /// reads; the reason sits beside it and counts only for that number.
+    /// Zero, or anything that is not a count, is nothing pending.
+    #[test]
+    fn the_pending_marker_remembers_why_the_deletions_were_left() {
+        use crate::sync::Unapplied::{Kept, OverBudget};
+        let workspace = crate::config::WorkspaceKey::from_namespace(
+            "pending-why-tests",
+            Path::new("/same/checkout/compose.yaml"),
+        )
+        .unwrap();
+        let key = workspace.state_key("server-a");
+        forget_workspace(workspace.id());
+        assert_eq!(pending(&key), None);
+
+        record_pending_deletions(&key, 2, Kept);
+        assert_eq!(pending(&key), Some((2, Kept)));
+        assert_eq!(pending_deletions(&key), 2);
+
+        record_pending_deletions(&key, 40, OverBudget);
+        assert_eq!(pending(&key), Some((40, OverBudget)));
+
+        record_pending_deletions(&key, 0, Kept);
+        assert_eq!(pending(&key), None);
+        assert_eq!(pending_deletions(&key), 0);
+        forget_workspace(workspace.id());
+
+        assert_eq!(parse_pending("7", None), Some((7, OverBudget)));
+        assert_eq!(parse_pending("7\n", Some("7\n")), Some((7, Kept)));
+        // An earlier ulak rewrote the count and knows no reason file.
+        assert_eq!(parse_pending("9", Some("7")), Some((9, OverBudget)));
+        assert_eq!(parse_pending("0", Some("0")), None);
+        assert_eq!(parse_pending("", Some("7")), None);
+        assert_eq!(parse_pending("7 kept", None), None);
+
+        // And what an earlier ulak reads of ours is the count, whole.
+        record_pending_deletions(&key, 2, Kept);
+        let bare = std::fs::read_to_string(receipt_marker(&key, PENDING).unwrap()).unwrap();
+        assert_eq!(bare.trim().parse::<usize>(), Ok(2));
         forget_workspace(workspace.id());
     }
 

@@ -16,12 +16,51 @@
 //! and O_APPEND only orders whole writes, so two records once arrived
 //! interleaved and the trail stopped being JSONL. The lock covers this
 //! process; the single write is what covers a second one.
+//!
+//! A trail is bounded: past `CAP` it is renamed aside to
+//! `commands.jsonl.1`, replacing the previous one, and the next record
+//! starts a fresh file, so a trail keeps its newest `CAP` to 2×`CAP`
+//! bytes. Nothing else ever trimmed it — `clean` and `clean --prune`
+//! leave the trail alone, and `service install` rotates the service LOG,
+//! a different file. Measured on a macOS client, with no fault involved:
+//! a service watching one live stack records its 15-second probe
+//! (1 149 bytes) and nothing else while idle, which is 4 records and
+//! 4.6 kB a minute, 6.6 MB a day; the trail of an installed 0.3.1 service
+//! held 300 995 records after 66 days, 95 % of them `ssh` records of that
+//! size, in 410 MB.
+//!
+//! Renamed aside, never rewritten in place. The service, an interactive
+//! command and the agent's installer append to the same trails from
+//! different processes, and one of them can be between its `open` and
+//! its `write` when another rotates. Its record then lands in the file
+//! that was just renamed, which is kept; "copy the tail to a temporary
+//! file and rename it over" would hand that write to an unlinked inode.
+//! Two processes must not both rotate, or the second replaces the `.1`
+//! the first just made with a nearly empty file: `commands.jsonl.lock`
+//! serialises them and the size is read again under it. `land` covers
+//! the one case renaming alone does not.
 
 use std::io::Write;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 static CONTEXT: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
 static WRITER: Mutex<()> = Mutex::new(());
+
+/// Where a trail is rotated, so one that is being written to settles at
+/// no more than twice this, plus a record. Chosen from the measured
+/// rates: at the header's 6.6 MB a day it is two and a half days of a
+/// service watching one live stack, so that trail always reaches back
+/// between two and a half and five days; and it is some three hundred
+/// `compose up`s of a workspace trail (32 to 52 kB each, measured on a
+/// 33-file project).
+///
+/// A trail that was already larger when this arrived is renamed whole
+/// by its next record and only goes at the rotation after that, a cap
+/// of records later. One that nothing appends to again is never
+/// touched: only a writer rotates.
+const CAP: u64 = 16 * 1024 * 1024;
 
 /// Bind the audit log to a workspace (by path-hash). Called once after
 /// project discovery; recording is a no-op before that.
@@ -65,7 +104,7 @@ pub fn record_command_in(
     append(&path, kind, &argv_of(cmd), exit);
 }
 
-fn append(path: &std::path::Path, kind: &str, argv: &[String], exit: Option<i32>) {
+fn append(path: &Path, kind: &str, argv: &[String], exit: Option<i32>) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
@@ -79,20 +118,110 @@ fn append(path: &std::path::Path, kind: &str, argv: &[String], exit: Option<i32>
         "argv": argv.iter().map(|a| redact(a)).collect::<Vec<_>>(),
         "exit": exit,
     });
+    append_line(path, &format!("{entry}\n"), CAP);
+}
+
+/// One record, in one `write`, into a trail that is rotated past `cap`.
+fn append_line(path: &Path, line: &str, cap: u64) {
     // The trail names hosts and paths — keep it private.
-    let dir = path.parent().unwrap();
+    let Some(dir) = path.parent() else {
+        return;
+    };
     let _ = crate::invocation::private_dir(dir);
-    let line = format!("{entry}\n");
     let _guard = WRITER
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Ok(mut f) = std::fs::OpenOptions::new()
+    write_record(path, line, cap);
+}
+
+/// What one process does to a trail, with nothing shared but the files:
+/// everything below has to hold between two of these that know nothing
+/// of each other.
+fn write_record(path: &Path, line: &str, cap: u64) {
+    let Ok(file) = open_trail(path) else {
+        return;
+    };
+    if land(file, path, line) > cap {
+        rotate(path, cap);
+    }
+}
+
+/// Not `invocation::write_private`, which truncates: this file is only
+/// ever appended to. The mode is the same one, and like there it only
+/// applies when the file is created — `land` repairs a trail that an
+/// older ulak left at 0644.
+fn open_trail(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
         .create(true)
         .append(true)
+        .mode(0o600)
         .open(path)
-    {
-        let _ = f.write_all(line.as_bytes());
+}
+
+/// Write `line` through `file` and answer how long that file now is.
+///
+/// `file` may have been opened before another process rotated. Once is
+/// harmless: the record lands in `commands.jsonl.1`. Twice is not — the
+/// file this handle names has then been REPLACED as `.1` and is linked
+/// nowhere, so the write succeeds and the record is gone. The link count
+/// says so, and the record is written again to whatever the path names
+/// now. That takes a writer stalled between its `open` and its `write`
+/// while others fill a whole further `cap`, which a suspended process is;
+/// the answer costs no extra call, because the size is asked for anyway.
+fn land(mut file: std::fs::File, path: &Path, line: &str) -> u64 {
+    // Twice is enough: a handle opened HERE is written to at once.
+    for _ in 0..2 {
+        if file.write_all(line.as_bytes()).is_err() {
+            return 0;
+        }
+        let Ok(meta) = file.metadata() else {
+            return 0;
+        };
+        if meta.mode() & 0o077 != 0 {
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        if meta.nlink() > 0 {
+            return meta.len();
+        }
+        match open_trail(path) {
+            Ok(current) => file = current,
+            Err(_) => return 0,
+        }
     }
+    0
+}
+
+/// `commands.jsonl` → `commands.jsonl.1`, `commands.jsonl.lock`.
+fn beside(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Rename a trail that has outgrown `cap` aside, unless another process
+/// is doing so or has just done it.
+///
+/// Never waits: a rotation that cannot have the lock is somebody else's
+/// rotation, and the next record asks again. The size is read from the
+/// PATH under the lock rather than taken from the caller, whose handle
+/// may name the file that was already renamed.
+fn rotate(path: &Path, cap: u64) {
+    let Ok(lock) = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(beside(path, ".lock"))
+    else {
+        return;
+    };
+    if lock.try_lock().is_err() {
+        return;
+    }
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > cap) {
+        let _ = std::fs::rename(path, beside(path, ".1"));
+    }
+    let _ = lock.unlock();
 }
 
 /// Record a std::process::Command (program + args) after it ran.
@@ -232,6 +361,138 @@ mod tests {
                 .unwrap_or_else(|e| panic!("a trail line is not one record: {e}: {line}"));
             assert_eq!(row["argv"].as_array().map(Vec::len), Some(40));
         }
+    }
+
+    fn numbered(i: usize) -> String {
+        format!("{{\"n\":{i},\"pad\":\"{}\"}}\n", "x".repeat(80))
+    }
+
+    /// Every `n` a trail file holds, in order. Panics on a line that is
+    /// not one whole record.
+    fn numbers_in(path: &Path) -> Vec<u64> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| {
+                let row: serde_json::Value = serde_json::from_str(line)
+                    .unwrap_or_else(|e| panic!("a trail line is not one record: {e}: {line}"));
+                row["n"].as_u64().expect("a numbered record")
+            })
+            .collect()
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().mode() & 0o777
+    }
+
+    /// The bound itself, and which end survives it: 2 000 records of
+    /// ~100 bytes through a 10 kB cap leave the newest ones, unbroken,
+    /// in at most two caps and one record of disk.
+    #[test]
+    fn a_trail_past_its_cap_keeps_only_its_newest_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("commands.jsonl");
+        let cap = 10_000;
+        for i in 0..2_000 {
+            append_line(&path, &numbered(i), cap);
+        }
+        let old = beside(&path, ".1");
+        let held = std::fs::metadata(&path).unwrap().len() + std::fs::metadata(&old).unwrap().len();
+        assert!(
+            held <= 2 * cap + numbered(0).len() as u64,
+            "{held} bytes kept under a {cap}-byte cap"
+        );
+        assert!(held >= cap, "rotation threw away more than it had to");
+        let mut kept = numbers_in(&old);
+        kept.extend(numbers_in(&path));
+        let first = kept[0];
+        assert_eq!(
+            kept,
+            (first..2_000).collect::<Vec<_>>(),
+            "what is kept must be the unbroken newest end of what was written"
+        );
+        // Private, all three: the trail names hosts and paths.
+        for file in [path.clone(), old, beside(&path, ".lock")] {
+            assert_eq!(mode_of(&file), 0o600, "{}", file.display());
+        }
+    }
+
+    /// The service and an interactive command, as two processes are: no
+    /// shared mutex (`write_record`, not `append_line`), each with its
+    /// own handle on the lock. Together they write one and a half caps,
+    /// so exactly one rotation is due and NOTHING may be discarded —
+    /// every record has to be in one of the two files, once. Two
+    /// rotations racing (the second renaming a nearly empty file over
+    /// the first one's `.1`) is what loses records here.
+    #[test]
+    fn two_writers_rotating_at_once_lose_and_repeat_no_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("commands.jsonl");
+        let (writers, each) = (4, 600);
+        let total = writers * each;
+        let cap = (total * numbered(0).len() * 2 / 3) as u64;
+        std::thread::scope(|scope| {
+            for w in 0..writers {
+                let path = &path;
+                scope.spawn(move || {
+                    for i in 0..each {
+                        write_record(path, &numbered(w * each + i), cap);
+                    }
+                });
+            }
+        });
+        let old = beside(&path, ".1");
+        assert!(old.exists(), "one and a half caps must have rotated once");
+        let mut seen = numbers_in(&old);
+        seen.extend(numbers_in(&path));
+        seen.sort_unstable();
+        assert_eq!(seen, (0..total as u64).collect::<Vec<_>>());
+        assert_eq!(mode_of(&path), 0o600);
+        assert_eq!(mode_of(&old), 0o600);
+    }
+
+    /// A writer that opened the trail and was then held up. One rotation
+    /// later its record belongs in `.1`, where the file it opened now
+    /// lives. Two rotations later that file is linked nowhere, and a
+    /// write into it would succeed and vanish.
+    #[test]
+    fn a_record_written_through_a_handle_that_was_rotated_away_still_lands() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("commands.jsonl");
+        let old = beside(&path, ".1");
+        let rotate_by_hand = |n: usize| {
+            std::fs::rename(&path, &old).unwrap();
+            append_line(&path, &numbered(n), u64::MAX);
+        };
+
+        append_line(&path, &numbered(0), u64::MAX);
+        let stalled = open_trail(&path).unwrap();
+        rotate_by_hand(1);
+        land(stalled, &path, &numbered(2));
+        assert_eq!(numbers_in(&old), [0, 2]);
+        assert_eq!(numbers_in(&path), [1]);
+
+        let stalled = open_trail(&path).unwrap();
+        rotate_by_hand(3);
+        rotate_by_hand(4);
+        land(stalled, &path, &numbered(5));
+        assert_eq!(numbers_in(&old), [3]);
+        assert_eq!(numbers_in(&path), [4, 5]);
+    }
+
+    /// Before rotation the trail was created with the process umask —
+    /// 0644 inside a 0700 directory. The next record fixes the file an
+    /// older ulak left behind rather than only new ones.
+    #[test]
+    fn a_trail_an_older_ulak_left_readable_becomes_private_on_the_next_record() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("commands.jsonl");
+        std::fs::write(&path, numbered(0)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        append_line(&path, &numbered(1), u64::MAX);
+        assert_eq!(mode_of(&path), 0o600);
+        assert_eq!(numbers_in(&path), [0, 1]);
     }
 
     /// The exact text one `docker …` argv leaves on disk. A value only

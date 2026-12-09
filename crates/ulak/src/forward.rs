@@ -710,12 +710,15 @@ pub fn sweep_orphans() -> usize {
             let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
             };
-            let _ = std::fs::remove_file(&path);
             for pid in recorded_pids(&text) {
                 if is_our_tunnel(pid) && kill(pid) {
                     swept += 1;
                 }
             }
+            // After the kills, not before: a sweep that is itself cut
+            // short (a stopping service has seconds) must leave the
+            // record for the next one to finish from.
+            let _ = std::fs::remove_file(&path);
         }
     }
     swept
