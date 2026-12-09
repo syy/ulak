@@ -391,7 +391,13 @@ pub fn install(start: bool) -> Result<ExitCode> {
             }
         }
     } else {
-        ui::info("not started now — it will start at your next login");
+        // `--no-start` calls neither `launchctl` nor `systemctl`, so what
+        // happens at the next login is whatever the files already say.
+        at_login = match kind {
+            Kind::Launchd => true,
+            Kind::Systemd => enable_link(&path).is_some_and(|l| l.symlink_metadata().is_ok()),
+        };
+        ui::info(&not_started_note(kind, at_login));
     }
     if kind == Kind::Systemd && at_login {
         // Without it a user unit dies at logout and does not return until
@@ -526,6 +532,30 @@ fn not_loaded_note(at_login: bool) -> &'static str {
         "the agent is in place and will start at your next login"
     } else {
         "the unit is written, but systemd did not enable it, so nothing will start it — not now and not at your next login. Until a login session can enable it, run the service by hand: ulak service run --foreground"
+    }
+}
+
+/// Where `systemctl --user enable` links a unit that says
+/// `WantedBy=default.target` (`unit_text`): beside the unit, which is how
+/// an earlier install's `enable` is seen without asking systemd.
+fn enable_link(unit: &Path) -> Option<PathBuf> {
+    Some(unit.parent()?.join("default.target.wants").join(UNIT))
+}
+
+/// What `install --no-start` says. It only writes the file, so the
+/// promise follows from who reads that file at a login: launchd loads
+/// every plist in LaunchAgents, systemd starts a unit only once `enable`
+/// has linked it — which a first `--no-start` never did.
+fn not_started_note(kind: Kind, at_login: bool) -> String {
+    match (kind, at_login) {
+        (Kind::Launchd, _) => "not started now — it will start at your next login".into(),
+        (Kind::Systemd, true) => {
+            "not started now — the unit is already enabled, so it will start at your next login"
+                .into()
+        }
+        (Kind::Systemd, false) => format!(
+            "not started now, and not enabled: --no-start only writes the unit, so nothing will start it at your next login either. Enable it without starting it: systemctl --user daemon-reload && systemctl --user enable {UNIT} (or enable and start it now: ulak service install)"
+        ),
     }
 }
 
@@ -2367,6 +2397,49 @@ mod tests {
         assert_eq!(
             not_loaded_note(enabled.at_login),
             "the agent is in place and will start at your next login"
+        );
+    }
+
+    /// `install --no-start` runs no `systemctl`, so it has enabled nothing:
+    /// on systemd the unit starts at the next login only when an earlier
+    /// install's `enable` link is already there, and otherwise the note
+    /// names the command that makes it so. launchd reads the plist itself.
+    #[test]
+    fn a_unit_written_without_starting_is_promised_at_the_next_login_only_where_something_will_start_it()
+     {
+        let launchd = not_started_note(Kind::Launchd, true);
+        assert_eq!(
+            launchd,
+            "not started now — it will start at your next login"
+        );
+
+        let written = not_started_note(Kind::Systemd, false);
+        assert!(
+            !written.contains("will start at your next login"),
+            "{written}"
+        );
+        assert!(written.contains("nothing will start it"), "{written}");
+        assert!(
+            written.contains("systemctl --user enable ulak.service"),
+            "{written}"
+        );
+        assert!(written.contains("ulak service install"), "{written}");
+
+        let enabled = not_started_note(Kind::Systemd, true);
+        assert!(enabled.contains("already enabled"), "{enabled}");
+        assert!(
+            enabled.contains("will start at your next login"),
+            "{enabled}"
+        );
+        assert!(!enabled.contains("systemctl"), "{enabled}");
+
+        // The link `enable` makes sits beside the unit, under whichever
+        // config home the unit was written to.
+        assert_eq!(
+            enable_link(Path::new("/home/x/.config/systemd/user/ulak.service")),
+            Some(PathBuf::from(
+                "/home/x/.config/systemd/user/default.target.wants/ulak.service"
+            ))
         );
     }
 
