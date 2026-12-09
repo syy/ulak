@@ -33,3 +33,7 @@ pr-run-mode = "skip"
 # the openrsync problem README tells macOS users to solve by hand.
 [dist.dependencies.homebrew]
 rsync = { stage = ["run"] }
+
+# GitHub retired the macos-14 runner dist 0.32 picks for Apple Silicon.
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
