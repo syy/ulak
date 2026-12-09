@@ -179,6 +179,18 @@ checking is **never** relaxed, in any mode; pin the key with
 ordinary multi-line value, or a single line with literal `\n`. A missing
 final newline is restored.
 
+### One SSH connection per server
+
+Commands share one SSH connection per server. Each one runs as a channel of
+that connection through a helper that Ulak starts on the server for it, so
+parallel commands do not run into sshd's `MaxSessions` limit, and a command
+whose caller is stopped stops on the server too. Commands get the environment,
+groups and forwarded agent of that connection's login. A new helper takes over
+every ten minutes, and as soon as the account gains a group, so other changes
+to the login environment reach commands within ten minutes. If the server does
+not allow unix-socket forwarding (`AllowStreamLocalForwarding`), commands use
+ordinary SSH sessions instead; `ulak doctor` shows which one is in use.
+
 ## AI coding agents (Claude Code, Codex, sandboxed runners)
 
 An agent's shell has no terminal, so Ulak never prompts it. Instead, every

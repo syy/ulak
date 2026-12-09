@@ -76,8 +76,9 @@ Compute each answer once, in its owner:
 
 ## Data safety
 
-These are review invariants. Read the owning modules before changing sync,
-including performance changes.
+These are review invariants; [docs/sync-design.md](docs/sync-design.md) gives
+the reasoning behind the sync rules. Read it and the owning modules before
+changing sync, including performance changes.
 
 - Never use `rsync --delete`. Remote deletion needs a ledger claim and local
   absence; use explicit removal or the channel's guarded unlink with receipts.
@@ -183,6 +184,18 @@ Do not add comments by default. Rely on clear names, small functions, and tests.
   invariant, ordering trap, `unsafe` precondition (`// SAFETY:` in `dirfd.rs`),
   external tool quirk, or functional doc (`clap` `///` in `cli.rs`). Keep each
   note to 1-2 lines.
+
+## Documentation
+
+The code is the reference; read it to learn how something works.
+
+- `docs/` never restates what the code shows: no flags, names, defaults, control
+  flow or case lists. Anything that can drift will drift.
+- A contributor page holds only reasoning and traps the code cannot show. Before
+  adding a paragraph, ask what someone would get wrong without it; if reading the
+  code answers that, leave it out.
+- When a decision changes, rewrite or remove the text. Do not append another
+  account of the new behaviour.
 
 ## Commits and environment
 
