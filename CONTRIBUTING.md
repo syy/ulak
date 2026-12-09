@@ -7,7 +7,8 @@ Open an issue before a large change. For a vulnerability, see
 
 [`AGENTS.md`](AGENTS.md) is the project guide. It names the module that owns
 each decision and lists the rules a patch is reviewed against. Read the owning
-module's `//!` header before changing what it decides.
+module before changing what it decides, and the
+[sync design notes](docs/sync-design.md) before changing sync.
 
 ## Development setup
 

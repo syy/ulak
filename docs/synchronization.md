@@ -2,6 +2,8 @@
 
 For installation and everyday commands, see the [README](../README.md).
 This guide covers conflicts, deletion decisions and transfer limitations.
+Contributors: the reasoning behind these rules is in the
+[sync design notes](sync-design.md).
 
 ## Selection and transfer
 
