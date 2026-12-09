@@ -249,6 +249,13 @@ fn plist(exe: &Path, log: &Path) -> String {
 /// The systemd user unit.
 ///
 /// `Restart=on-failure` is the same decision as the plist's dictionary.
+/// A service a signal stopped exits `128 + n` (`service::signal_exit`),
+/// and systemd has two readers of that number. Measured on systemd 259
+/// (Ubuntu 26.04) without the two lines below: `kill` revived the service
+/// after `RestartSec`, as wanted, but `systemctl --user stop` left the
+/// unit `failed` with `status=143`. `SuccessExitStatus` makes those exits
+/// a clean stop, and `RestartForceExitStatus` keeps the revival a clean
+/// exit would otherwise lose; a manual stop is never restarted either way.
 /// `KillMode=control-group` is the one that matters on the way out: the
 /// tunnels are children of this process, and stopping the service while
 /// leaving local ports pointing at a server nobody maintains is exactly
@@ -264,6 +271,8 @@ fn systemd_unit(exe: &Path, log: &Path) -> String {
          Type=simple\n\
          ExecStart={exe} service run\n\
          Restart=on-failure\n\
+         SuccessExitStatus=130 143\n\
+         RestartForceExitStatus=130 143\n\
          RestartSec=5\n\
          KillMode=control-group\n\
          TimeoutStopSec=5\n\
@@ -1877,6 +1886,14 @@ mod tests {
             "Restart=always would revive a service told not to run:\n{unit}"
         );
         assert!(!unit.contains("Restart=always"));
+        // A signal's exit is a clean stop to `systemctl stop` and still a
+        // revival to a `kill`; both lines name the same two exits.
+        for line in [
+            "SuccessExitStatus=130 143",
+            "RestartForceExitStatus=130 143",
+        ] {
+            assert!(unit.contains(line), "{unit}");
+        }
     }
 
     #[test]
