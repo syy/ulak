@@ -22,6 +22,7 @@ impl Preview {
             deleted: self.delete.len(),
             pulled: self.pull.len(),
             pending_deletions: 0,
+            pending_why: crate::sync::Unapplied::default(),
             conflicts: self.conflicts.clone(),
         }
     }

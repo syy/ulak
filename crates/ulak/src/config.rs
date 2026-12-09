@@ -1,5 +1,111 @@
-//! Global, project and local TOML layers merged per field; lists and `[forward] remap` replace.
-//! Precedence: `--host` > `ULAK_*` > selected profile > local > project > global.
+//! Three-layer TOML configuration, merged by hand (~no framework):
+//!
+//!   1. global    ~/.config/ulak/config.toml — machine defaults
+//!   2. project   <root>/ulak.toml           — project settings
+//!   3. local     <root>/ulak.local.toml     — optional local overrides
+//!
+//! Later layers override earlier ones, field by field. Above the files sit
+//! the `ULAK_*` variables (`ENV_VARS`), and above those, for `host` alone,
+//! the root `--host` flag (`host_flag`):
+//!
+//!   --host  >  ULAK_HOST  >  ulak.local.toml  >  ulak.toml  >  global
+//!
+//! The flag is typed for one command, so it outranks every standing answer,
+//! the way Docker's own flags outrank its environment. It is validated by the
+//! same rule as every other host (`ssh_dest_rule`), refused in its own words,
+//! and reported by `ulak config` as won by `--host`. It is still a layer of
+//! the cascade, not a route: a declared stack's pin outranks it as it
+//! outranks a `host` edit, and `management::adopt` refuses the pair when they
+//! disagree rather than silently addressing the other server.
+//!
+//! A `[profiles.<name>]` table is a named server: a host and the few
+//! settings that belong to one (`RawProfile`). Profiles merge field by
+//! field across the three files like every other key, and one is applied
+//! only when `--server-profile` or `ULAK_PROFILE` selects it
+//! (`select_profile`), as a layer over the files and under the variables:
+//!
+//!   --host  >  ULAK_*  >  selected profile  >  local  >  project  >  global
+//!
+//! A profile is a bundle of standing answers chosen by name, not a route,
+//! so a variable or `--host` that names one key still wins that key. The
+//! one exception is a profile's host: its `sync` and `forward` settings
+//! belong to the server it names, so when `--host` or `ULAK_HOST` sends
+//! the command to ANOTHER server, a typed `--server-profile` is refused and
+//! an exported `ULAK_PROFILE` is set aside whole (`load_layers_with`), the
+//! way a declared stack's pin sets aside a profile naming another server
+//! (`load_layers_for_stack`). `ulak config` reports the layers as merged. The
+//! flag is not `--profile`, which is Docker Compose's root global and is
+//! already re-emitted in every rendered and declared invocation. A name no
+//! layer defines is kept in `Resolved::profile` and refused by
+//! `load_layers` with the names that exist; `ulak config` reports it. The
+//! background service reads files alone, so no profile applies there.
+//!
+//! Lists replace
+//! (they do not append) — "sonraki katman ezer". The `[forward] remap`
+//! table follows the same rule: a layer that sets it replaces the whole
+//! map, so a checkout's `ulak.local.toml` can clear a project's remap with
+//! `remap = {}` instead of inheriting entries it cannot see. `[forward]
+//! extra` and `[forward] reverse` are lists and replace the same way.
+//!
+//! The two port lists share one spelling, `BIND:TARGET` — the number you
+//! connect to first, the number it reaches second, the order `ssh -L`,
+//! `ssh -R` and Docker's `ports:` already use. So `extra` reads
+//! `LOCAL:SERVER` and `reverse` reads `SERVER:LOCAL`, and a bare `PORT`
+//! means the same number on both ends. `remap` is a table keyed by the
+//! server's port, which is why `ULAK_FORWARD_REMAP` reads `SERVER:LOCAL`
+//! even for the direction `extra` spells `LOCAL:SERVER`.
+//!
+//! GLOBAL means this LAYER — the file that belongs to this machine rather
+//! than to a checkout. Docker's own globals, the argv words typed before a
+//! subcommand (`-f`, `-p`, `--project-directory`), keep that name in
+//! `invocation` and `cli` and are a different thing entirely. The two never
+//! share an identifier: this concept is always spelled `global_config_*`
+//! or carries the layer label, and the argv one is always plain `globals`.
+//! The layer was called "personal" until the word appeared in user-facing
+//! output beside `init`'s own "your global config" — one thing had two
+//! names, and the file is the machine's, not a person's.
+//!
+//! The merged `[workspace] namespace` is resolved here too. When none is
+//! configured, one stable client namespace is minted under the local state
+//! root. It belongs to transported bytes only: Docker's project identity
+//! remains Docker's own answer and is never prefixed with this value.
+//!
+//! A lifecycle consumer is the one exception to asking current inputs what a
+//! project is called: the background service and Ulak's root management
+//! commands may already name a declared stack. `pin_existing_stack` records
+//! that historical `StackPin` — the daemon AND the Compose identity — beside
+//! the merged config, never over it, and `compose_model_project_name` is the
+//! single answer footprint resolution uses for `-p` and its cache key.
+//! Ordinary Docker invocations and undeclared foreground commands have no
+//! historical pin, so Compose's own `.env` / top-level `name:` / directory
+//! cascade remains authoritative.
+//!
+//! `Project::destination()` is where the pin and the cascade meet, and it is
+//! the only place. The pin wins — a `host` edit must not move a running
+//! stack's background job to another daemon — but the answer it displaced
+//! travels with it as `DestinationDrift`. The pin used to be written INTO
+//! `config.host`, and a checkout whose server had been destroyed and replaced
+//! then had two answers with no way to say so: `ulak config` printed the new
+//! host while `doctor`, `status`, `sync` and `clean` in the same directory
+//! timed out against the old one. Routing reads `dest`; reports read `drift`
+//! and name both servers.
+//!
+//! `host` is the one answer that needs no checkout: the global file, a
+//! selected profile, the variables and `--host` can all give it. So a
+//! daemon command that only reads (`catalog::only_reads`) is answered
+//! outside every workspace too (`server_dest`), and nothing that names a
+//! remote workspace — the namespace, a `WorkspaceKey` — is derived there
+//! from the directory someone happens to stand in. Everything that
+//! changes the server, and every route that syncs, still requires the
+//! boundary: a host from a layer above the checkout is not a project's
+//! choice of where to remove things
+//! (`Workspace::locate`).
+//!
+//! The project and local layers live at the config home itself
+//! (`<root>/ulak.toml`, `<root>/ulak.local.toml`). A file under
+//! `<root>/.config/` is where Ulak's own global template once said they
+//! lived, and this Ulak never reads it; `misplaced_layers` names such files
+//! so `ulak config` can say that an edit there changes nothing.
 
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
@@ -822,6 +928,13 @@ fn automatic_namespace_in(state_root: &Path) -> Result<String> {
     Ok(namespace)
 }
 
+/// A configured local working area, independent of Compose.
+///
+/// The nearest ulak config is the boundary.  It is enough to answer
+/// which server Docker daemon commands target; Compose adds its
+/// invocation only when the `docker compose` branch is entered. A command
+/// that syncs nothing does not need the boundary at all (`server_dest`);
+/// one that syncs needs this root to say which bytes are its own.
 #[derive(Debug, Clone)]
 pub struct Workspace {
     pub cwd: PathBuf,
@@ -833,26 +946,13 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn locate() -> Result<Workspace> {
-        let cwd = std::env::current_dir()
-            .context("cannot read current directory")?
-            .canonicalize()
-            .context("cannot canonicalize current directory")?;
-        let root = workspace_home(&cwd).ok_or_else(|| {
-            fail!(
-                "no Ulak workspace in {} or any parent directory",
-                cwd.display()
-            )
-            .now("run: ulak init <ssh-host>")
-            .into_err()
-        })?;
+        let cwd = canonical_cwd()?;
+        let root = workspace_home(&cwd).ok_or_else(|| no_workspace(&cwd).into_err())?;
         Self::load(cwd, root, global_config_path().as_deref())
     }
 
     pub fn for_init() -> Result<Workspace> {
-        let cwd = std::env::current_dir()
-            .context("cannot read current directory")?
-            .canonicalize()
-            .context("cannot canonicalize current directory")?;
+        let cwd = canonical_cwd()?;
         let root = workspace_home(&cwd).unwrap_or_else(|| cwd.clone());
         Self::load(cwd, root, global_config_path().as_deref())
     }
@@ -904,6 +1004,88 @@ impl Workspace {
     }
 }
 
+fn canonical_cwd() -> Result<PathBuf> {
+    std::env::current_dir()
+        .context("cannot read current directory")?
+        .canonicalize()
+        .context("cannot canonicalize current directory")
+}
+
+/// The refusal for a command that needs a workspace where there is none.
+fn no_workspace(cwd: &Path) -> ui::Fail {
+    fail!(
+        "no Ulak workspace in {} or any parent directory",
+        cwd.display()
+    )
+    .now("run: ulak init <ssh-host>")
+}
+
+/// Where the commands typed outside every workspace are recorded. No
+/// checkout is involved, so a workspace's trail would be nobody's; they get
+/// one of their own, as `ulak volume copy` and the service do.
+const OUTSIDE_TRAIL: &str = "docker";
+
+/// The server a daemon command that only reads addresses, from wherever
+/// it is typed (`docker::Remote::open_reading`).
+///
+/// Inside a workspace this is the workspace's own answer, loaded exactly as
+/// `Workspace::locate` loads it. Outside one it used to be a refusal, with
+/// `ulak init` as the only way out — so `ULAK_HOST`, `--host` and a host in
+/// the global config, none of which a checkout has to hold, reached
+/// `docker compose` in a directory and not `docker ps` beside it, and a
+/// read-only checkout could not take the advice at all.
+///
+/// Only the host is answered there. Nothing that names a remote workspace
+/// is derived from the directory someone happens to stand in: no namespace
+/// is minted and no `WorkspaceKey` exists, which is why the routes that
+/// sync (`build`, `bake`, `run`, `create`, the policy commands) and the
+/// commands that change the server still ask `Workspace::locate`.
+pub fn server_dest() -> Result<String> {
+    let cwd = canonical_cwd()?;
+    let global = global_config_path();
+    if let Some(root) = workspace_home(&cwd) {
+        return Workspace::load(cwd, root, global.as_deref())?.ssh_dest();
+    }
+    let dest = dest_outside_in(
+        &cwd,
+        global.as_deref(),
+        &std::env::vars().collect(),
+        Typed {
+            host: host_flag(),
+            profile: profile_flag(),
+        },
+    )?;
+    crate::audit::set_context(OUTSIDE_TRAIL);
+    Ok(dest)
+}
+
+/// `server_dest` for a `cwd` no workspace contains, with the layers as
+/// arguments. The project and local files are absent there by definition,
+/// so what is left of the cascade is the global file, a selected profile,
+/// the variables and `--host`.
+fn dest_outside_in(
+    cwd: &Path,
+    global: Option<&Path>,
+    env: &BTreeMap<String, String>,
+    typed: Typed<'_>,
+) -> Result<String> {
+    let config = load_layers_with(cwd, global, env, typed)?;
+    if config.host.is_none() {
+        let mut err = no_workspace(cwd);
+        if let Some(var) = env_var_for("host") {
+            err = err.now(format!(
+                "or name the server for this run: {var}=<ssh-host>, or ulak {HOST_FLAG_NAME} <ssh-host> docker …"
+            ));
+        }
+        return Err(err.into_err());
+    }
+    ssh_dest(&config)
+}
+
+/// The daemon and the Compose project one declared stack already addresses.
+///
+/// Historical facts recorded when `up` declared the stack, not questions
+/// current config or a changed Compose `name:` may answer again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StackPin {
     pub(crate) destination: String,
@@ -1389,14 +1571,19 @@ pub(crate) fn validate_host_flag(raw: &str) -> Result<String> {
 
 pub(crate) fn validate_dest_flag(flag: &str, raw: &str) -> Result<String> {
     ssh_dest_rule(raw).map_err(|why| {
-        fail!(
+        let mut err = fail!(
             "{flag} {} is not an SSH destination: {why}",
-            shown_value(raw)
+            shown_value(&without_password(raw))
         )
         .now(format!(
             "pass one SSH destination: an alias, hostname, or user@hostname, e.g. {flag} me@dev-box"
-        ))
-        .into_err()
+        ));
+        if why == DestRefusal::Uri {
+            for step in uri_steps(raw) {
+                err = err.now(step);
+            }
+        }
+        err.into_err()
     })
 }
 
@@ -1899,6 +2086,17 @@ pub(crate) fn validate_ssh_dest(raw_host: &str) -> Result<String> {
         DestRefusal::Invalid => fail!("the configured SSH host is not a valid destination")
             .now("use one SSH destination: an alias, hostname, or user@hostname")
             .into_err(),
+        DestRefusal::Uri => {
+            let mut err = fail!(
+                "the configured SSH host is a URI, not an SSH destination: `{}`",
+                without_password(raw_host.trim())
+            )
+            .now("use one SSH destination: an alias, hostname, or user@hostname");
+            for step in uri_steps(raw_host) {
+                err = err.now(step);
+            }
+            err.into_err()
+        }
     })
 }
 
@@ -1906,6 +2104,8 @@ pub(crate) fn validate_ssh_dest(raw_host: &str) -> Result<String> {
 pub(crate) enum DestRefusal {
     Empty,
     Invalid,
+    /// `scheme://…`, the spelling `DOCKER_HOST=ssh://user@host` teaches.
+    Uri,
 }
 
 impl std::fmt::Display for DestRefusal {
@@ -1915,10 +2115,31 @@ impl std::fmt::Display for DestRefusal {
             DestRefusal::Invalid => {
                 "it would reach ssh or rsync as an option, or is not one destination"
             }
+            DestRefusal::Uri => "it is a URI, which ssh reads as a server and rsync as a path",
         })
     }
 }
 
+/// The one rule a host must pass, wherever it was written: `validate_ssh_dest`
+/// for config layers and `init`, `validate_dest_flag` for `--host` and
+/// `ulak volume copy`'s `--from`/`--to`.
+///
+/// A `scheme://` host is refused because the two tools it reaches read it
+/// differently. OpenSSH 10.3p1 takes `ssh://[user@]host[:port]` as a
+/// destination: `ssh ssh://dev@127.0.0.1:2222 true` answers `connect to host
+/// 127.0.0.1 port 2222`, so `doctor` reported such a host ready. rsync 3.5.1
+/// splits the same word at its first colon: `rsync -e <logger> src/
+/// 'ssh://dev@127.0.0.1:2222:.ulak/x/'` asks the transport for host `ssh`
+/// and path `//dev@127.0.0.1:2222:.ulak/x/`. That ssh rides the control
+/// socket already open to the real server, so the receiver starts there
+/// with an absolute path: `rsync: [Receiver] mkdir "//<host>:.ulak/…" failed`
+/// (`[Receiver=3.5.2]`, the server's rsync), from the first Compose command.
+///
+/// Refused, not translated to `user@host`: the destination's exact bytes
+/// name the control socket (`Ssh::control_path`), partition sync receipts
+/// (`WorkspaceKey::state_key`) and are compared with a declared stack's pin
+/// (`drift_of`), so two spellings of one server would be two destinations.
+/// And a port has no place in `user@host` at all.
 fn ssh_dest_rule(raw_host: &str) -> std::result::Result<String, DestRefusal> {
     let host = raw_host.trim();
     if host.is_empty() {
@@ -1935,7 +2156,88 @@ fn ssh_dest_rule(raw_host: &str) -> std::result::Result<String, DestRefusal> {
     {
         return Err(DestRefusal::Invalid);
     }
+    if host.contains("://") {
+        return Err(DestRefusal::Uri);
+    }
     Ok(host.to_string())
+}
+
+/// The next steps for a host refused as `DestRefusal::Uri`, as far as the
+/// URI itself can say them.
+///
+/// Only an `ssh://` URI names an SSH server, so only that one is respelled;
+/// `tcp://` and the rest name a Docker endpoint Ulak does not speak to. The
+/// respelling is offered only when it passes the rule it is offered under.
+/// A URI as a refusal may repeat it: `ssh://me:secret@box` with the secret
+/// gone. The refusal goes to a terminal, a CI log and the service's log,
+/// and none of them is a place for a password someone typed by mistake.
+fn without_password(raw: &str) -> String {
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return raw.to_string();
+    };
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let Some((userinfo, target)) = authority.rsplit_once('@') else {
+        return raw.to_string();
+    };
+    match userinfo.split_once(':') {
+        Some((user, _)) => format!("{scheme}://{user}:<password>@{target}{path}"),
+        None => raw.to_string(),
+    }
+}
+
+fn uri_steps(raw_host: &str) -> Vec<String> {
+    let host = raw_host.trim();
+    let Some((scheme, rest)) = host.split_once("://") else {
+        return Vec::new();
+    };
+    if !scheme.eq_ignore_ascii_case("ssh") {
+        return vec![format!(
+            "Ulak reaches a server over SSH only, never {scheme}://"
+        )];
+    }
+    let authority = rest.split('/').next().unwrap_or_default();
+    let (userinfo, target) = authority
+        .rsplit_once('@')
+        .map_or((None, authority), |(user, target)| (Some(user), target));
+    // `user:password`: the password is neither repeated nor respelled — a
+    // colon in the user is where rsync would cut the word (see the rule).
+    let (user, password) = match userinfo.map(|info| info.split_once(':')) {
+        Some(Some((user, _))) => (Some(user), true),
+        _ => (userinfo, false),
+    };
+    let mut steps = Vec::new();
+    if password {
+        steps.push(
+            "a password cannot ride in the host either: Ulak signs in with an SSH key or agent"
+                .to_string(),
+        );
+    }
+    let (name, port) = target
+        .rsplit_once(':')
+        .map_or((target, None), |(name, port)| (name, Some(port)));
+    // An IPv6 literal is not respelled: rsync 3.5.1 reads a destination
+    // starting `::1:` as daemon syntax and asks the transport for an empty
+    // host, so a bare address is no better than the URI was.
+    if name.contains(':') || name.contains('[') {
+        return steps;
+    }
+    let port = port.filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+    let plain = match user {
+        Some(user) => format!("{user}@{name}"),
+        None => name.to_string(),
+    };
+    if ssh_dest_rule(&plain).is_err() || plain.contains(':') {
+        return steps;
+    }
+    let Some(port) = port else {
+        steps.push(format!("drop the scheme: {plain}"));
+        return steps;
+    };
+    let user_line = user.map(|u| format!(", User {u}")).unwrap_or_default();
+    steps.push(format!(
+        "a port cannot ride in the host: in ~/.ssh/config add `Host <alias>` with HostName {name}{user_line}, Port {port}, then use <alias>"
+    ));
+    steps
 }
 
 fn read_layer(path: &Path) -> Result<Option<RawLayer>> {
@@ -2663,6 +2965,293 @@ mod tests {
         );
     }
 
+    /// Reported against 0.3.1 with `ULAK_HOST=ssh://dev@127.0.0.1:2222`:
+    /// OpenSSH connected, so `doctor` said the server was ready, and the
+    /// first Compose command then died inside rsync, which had read the
+    /// same word as host `ssh` and a path at the server's root. The layers
+    /// a host can be written in all reach the one rule, so each is driven
+    /// here rather than the rule alone.
+    #[test]
+    fn a_uri_is_refused_as_a_host_in_every_layer_that_can_name_one() {
+        const URI: &str = "ssh://dev@127.0.0.1:2222";
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let refused = |config: Config, layer: &str| {
+            let err = ui::flatten(&ssh_dest(&config).expect_err(layer));
+            assert!(
+                err.starts_with(&format!(
+                    "the configured SSH host is a URI, not an SSH destination: `{URI}`"
+                )),
+                "{layer}: {err}"
+            );
+            assert!(
+                err.contains("HostName 127.0.0.1, User dev, Port 2222"),
+                "{layer}: {err}"
+            );
+        };
+
+        let global = home.join("global.toml");
+        write(&global, &format!("host = \"{URI}\"\n"));
+        refused(
+            load_layers_in(home, Some(&global), &BTreeMap::new()).unwrap(),
+            "global",
+        );
+        for file in [PROJECT_CONFIG, LOCAL_CONFIG] {
+            let dir = home.join(format!("only-{file}"));
+            write(&dir.join(file), &format!("host = \"{URI}\"\n"));
+            refused(load_layers_in(&dir, None, &BTreeMap::new()).unwrap(), file);
+        }
+        refused(
+            load_layers_in(home, None, &env(&[("ULAK_HOST", URI)])).unwrap(),
+            "ULAK_HOST",
+        );
+        let profiled = home.join("profiled");
+        write(
+            &profiled.join(PROJECT_CONFIG),
+            &format!("host = \"plain-box\"\n[profiles.gpu]\nhost = \"{URI}\"\n"),
+        );
+        refused(
+            load_layers_in(&profiled, None, &env(&[(PROFILE_ENV, "gpu")])).unwrap(),
+            "ULAK_PROFILE",
+        );
+        refused(
+            load_layers_with(
+                &profiled,
+                None,
+                &BTreeMap::new(),
+                Typed {
+                    host: None,
+                    profile: Some("gpu"),
+                },
+            )
+            .unwrap(),
+            "--server-profile",
+        );
+        // The same file with no profile selected still reaches its server.
+        assert_eq!(
+            ssh_dest(&load_layers_in(&profiled, None, &BTreeMap::new()).unwrap()).unwrap(),
+            "plain-box"
+        );
+
+        // `ulak init <host>` and a recorded declaration's destination.
+        assert!(validate_ssh_dest(URI).is_err());
+        // `--host`, and `ulak volume copy --from/--to`, in the flag's words.
+        for flag in [HOST_FLAG_NAME, "--from", "--to"] {
+            let err = ui::flatten(&validate_dest_flag(flag, URI).unwrap_err());
+            assert!(
+                err.starts_with(&format!(
+                    "{flag} `{URI}` is not an SSH destination: it is a URI"
+                )),
+                "{err}"
+            );
+            assert!(!err.contains("configured"), "{err}");
+            assert!(err.contains("Port 2222"), "{err}");
+        }
+    }
+
+    /// `ssh://me:secret@box` was refused in words that printed the secret
+    /// back and offered `me:secret@box`, which rsync cuts at that colon
+    /// exactly as it cut the URI. The refusal names the user and the
+    /// server, never the password, in both of its wordings.
+    #[test]
+    fn a_password_in_a_uri_is_neither_repeated_nor_offered_back() {
+        for uri in ["ssh://me:s3cret@box", "ssh://me:s3cret@box:2222/x"] {
+            let configured = ui::flatten(&validate_ssh_dest(uri).unwrap_err());
+            let flagged = ui::flatten(&validate_dest_flag(HOST_FLAG_NAME, uri).unwrap_err());
+            for said in [configured, flagged] {
+                assert!(!said.contains("s3cret"), "{said}");
+                assert!(said.contains("ssh://me:<password>@box"), "{said}");
+                assert!(said.contains("SSH key or agent"), "{said}");
+                assert!(!said.contains("me:s") && !said.contains(": me:"), "{said}");
+            }
+        }
+        let plain = ui::flatten(&validate_ssh_dest("ssh://me:s3cret@box").unwrap_err());
+        assert!(plain.contains("drop the scheme: me@box"), "{plain}");
+        // Nothing to hide leaves the word as typed.
+        assert_eq!(without_password("ssh://me@box:22"), "ssh://me@box:22");
+        assert_eq!(without_password("me@box"), "me@box");
+    }
+
+    /// Reported against 0.3.1: with `ULAK_HOST` set and no `ulak.toml`,
+    /// `ulak docker compose ps` reached the server and `ulak docker ps` in
+    /// the same directory answered "no Ulak workspace … run: ulak init".
+    /// Every layer that needs no checkout answers the host, in the same
+    /// order as inside one.
+    #[test]
+    fn a_command_that_syncs_nothing_finds_its_server_without_a_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("anywhere");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let global = tmp.path().join("global.toml");
+        write(
+            &global,
+            "host = \"global-box\"\n[profiles.gpu]\nhost = \"gpu-box\"\n",
+        );
+        let none = BTreeMap::new();
+        let typed = |host, profile| Typed { host, profile };
+        let dest = |global: Option<&Path>, env: &BTreeMap<String, String>, typed: Typed<'_>| {
+            dest_outside_in(&cwd, global, env, typed).unwrap()
+        };
+
+        assert_eq!(dest(Some(&global), &none, typed(None, None)), "global-box");
+        assert_eq!(
+            dest(
+                Some(&global),
+                &env(&[(PROFILE_ENV, "gpu")]),
+                typed(None, None)
+            ),
+            "gpu-box"
+        );
+        assert_eq!(
+            dest(Some(&global), &none, typed(None, Some("gpu"))),
+            "gpu-box"
+        );
+        assert_eq!(
+            dest(
+                None,
+                &env(&[("ULAK_HOST", "me@env-box")]),
+                typed(None, None)
+            ),
+            "me@env-box"
+        );
+        assert_eq!(
+            dest(
+                Some(&global),
+                &env(&[("ULAK_HOST", "me@env-box")]),
+                typed(Some("typed-box"), None)
+            ),
+            "typed-box"
+        );
+    }
+
+    /// Reaching a server without a workspace relaxes nothing else: no host
+    /// is still a refusal, now with the step a read-only checkout can
+    /// take, and a host that is there obeys the rule every host does.
+    #[test]
+    fn outside_a_workspace_a_missing_or_unusable_host_is_still_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("anywhere");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let refusal = |global: Option<&Path>, env: &BTreeMap<String, String>, typed: Typed<'_>| {
+            ui::flatten(&dest_outside_in(&cwd, global, env, typed).unwrap_err())
+        };
+
+        let said = refusal(None, &BTreeMap::new(), Typed::default());
+        assert!(
+            said.starts_with(&format!(
+                "no Ulak workspace in {} or any parent directory",
+                cwd.display()
+            )),
+            "{said}"
+        );
+        assert!(said.contains("ulak init <ssh-host>"), "{said}");
+        assert!(said.contains("ULAK_HOST=<ssh-host>"), "{said}");
+        assert!(said.contains("ulak --host <ssh-host> docker"), "{said}");
+
+        for (host, why) in [
+            ("-oProxyCommand=x", "not a valid destination"),
+            (
+                "ssh://dev@127.0.0.1:2222",
+                "is a URI, not an SSH destination",
+            ),
+        ] {
+            let said = refusal(None, &env(&[("ULAK_HOST", host)]), Typed::default());
+            assert!(said.contains(why), "{host:?}: {said}");
+        }
+
+        // A profile nobody defined, and a global file that does not parse.
+        let said = refusal(
+            None,
+            &BTreeMap::new(),
+            Typed {
+                host: Some("typed-box"),
+                profile: Some("gpu"),
+            },
+        );
+        assert!(said.contains("names no server profile"), "{said}");
+        let global = tmp.path().join("global.toml");
+        write(&global, "host = \n");
+        let said = refusal(
+            Some(&global),
+            &env(&[("ULAK_HOST", "env-box")]),
+            Typed::default(),
+        );
+        assert!(said.contains("is not valid Ulak TOML"), "{said}");
+    }
+
+    /// The refusal is for the scheme, not for anything that merely holds a
+    /// colon or a slash: every spelling here reached OpenSSH and rsync as
+    /// one destination before the rule existed and still must.
+    #[test]
+    fn only_a_scheme_makes_a_host_a_uri() {
+        for good in [
+            "dev-box",
+            "me@dev-box",
+            "deploy@10.0.0.1",
+            "host.example.com",
+            "ssh",
+            "ssh-box",
+            "me@ssh",
+        ] {
+            assert_eq!(ssh_dest_rule(good).as_deref(), Ok(good), "{good:?}");
+        }
+        for uri in [
+            "ssh://dev-box",
+            "ssh://me@dev-box",
+            "ssh://me@dev-box:22",
+            "SSH://dev-box",
+            "tcp://10.0.0.1:2375",
+            "unix:///var/run/docker.sock",
+            "https://example.com",
+            " ssh://dev-box ",
+        ] {
+            assert_eq!(ssh_dest_rule(uri), Err(DestRefusal::Uri), "{uri:?}");
+        }
+        // An option stays an option, whatever follows it.
+        assert_eq!(
+            ssh_dest_rule("-oProxyCommand=ssh://x"),
+            Err(DestRefusal::Invalid)
+        );
+    }
+
+    /// The next step is the destination the URI named, when it named one —
+    /// and never a respelling the rule itself would refuse.
+    #[test]
+    fn a_refused_uri_is_answered_with_the_destination_it_named() {
+        let one = |raw: &str| uri_steps(raw).join(" | ");
+        assert_eq!(one("ssh://dev-box"), "drop the scheme: dev-box");
+        assert_eq!(one("ssh://me@dev-box"), "drop the scheme: me@dev-box");
+        assert_eq!(one("SSH://me@dev-box/"), "drop the scheme: me@dev-box");
+        assert_eq!(
+            one("ssh://dev@127.0.0.1:2222"),
+            "a port cannot ride in the host: in ~/.ssh/config add `Host <alias>` with HostName 127.0.0.1, User dev, Port 2222, then use <alias>"
+        );
+        assert_eq!(
+            one("tcp://10.0.0.1:2375"),
+            "Ulak reaches a server over SSH only, never tcp://"
+        );
+        // Nothing to respell: no server, an option, and an IPv6 literal,
+        // which rsync would read as its daemon syntax.
+        for nothing in [
+            "ssh://",
+            "ssh://-oProxyCommand=x",
+            "ssh://me@",
+            "ssh://::1:22",
+            "ssh://[::1]",
+            "ssh://me@[::1]:2222/path",
+        ] {
+            assert!(
+                uri_steps(nothing).is_empty(),
+                "{nothing:?}: {}",
+                one(nothing)
+            );
+        }
+    }
+
+    /// CI writes `ULAK_HOST=${MAYBE_UNSET}` constantly. The predictable
+    /// answer to the blank that produces is "the layer below still wins",
+    /// not "the host is the empty string", which would then be refused as
+    /// an invalid destination.
     #[test]
     fn an_empty_variable_is_an_unset_one() {
         let tmp = tempfile::tempdir().unwrap();

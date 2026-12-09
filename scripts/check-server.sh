@@ -135,6 +135,14 @@ fi
 
 if [ -r /proc/meminfo ]; then
   mem_kb=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)
+  # A server that is itself a container reads its HOST's meminfo; what it
+  # may use is the cgroup v2 limit ("max", or no file at all, when there
+  # is none). `ulak doctor` reports the smaller of the two the same way.
+  mem_limit=$(cat /sys/fs/cgroup/memory.max 2>/dev/null)
+  case "$mem_limit" in
+    ''|*[!0-9]*) ;;
+    *) [ $((mem_limit / 1024)) -lt "$mem_kb" ] && mem_kb=$((mem_limit / 1024)) ;;
+  esac
   mem_gb=$((mem_kb / 1024 / 1024))
   if [ "$mem_gb" -lt 2 ]; then
     warn "memory" "${mem_gb} GB — enough for small stacks, probably not for more"

@@ -179,21 +179,20 @@ fn run_compose(mut project: Project, r: &mut Report) -> Result<ExitCode> {
     // Before the push, because the push writes the manifest and the manifest carries the identity.
     project.adopt(&mut footprint);
     let (_, deletions_pending) = sync::push_no_delete(&project, &footprint, &ssh)?;
-    let recorded = crate::invocation::pending_deletions(&project.state_key(&dest));
-    if recorded > 0 {
-        let budget = format!("--max-delete={recorded}");
-        let sync = crate::management::root_command(&project, &["sync", &budget]);
-        ui::warn(&format!(
-            "{recorded} file(s) the project no longer has are still on the server — clear them: {sync}"
-        ));
+    if let Some((recorded, why)) = crate::invocation::pending(&project.state_key(&dest)) {
+        let note = sync::pending_note(recorded, why, |tail| {
+            crate::management::root_command(&project, tail)
+        });
+        ui::warn(&format!("{} — {}", note.fact, note.next));
         r.finding_fix(
             Verdict::Fail,
             "stale files",
-            &format!("{recorded} file(s) the project no longer has are still on the server"),
-            Some(sync.clone()),
+            &note.fact,
+            Some(note.command.clone()),
         );
         r.problems.push(format!(
-            "the workspace carries {recorded} stale file(s) — now: {sync}"
+            "the workspace carries {recorded} stale file(s) — now: {}",
+            note.command
         ));
     } else if deletions_pending {
         let sync = crate::management::root_command(&project, &["sync"]);
@@ -1062,7 +1061,8 @@ fn fetch_facts(ssh: &Ssh) -> Result<Facts> {
          echo '==ULAK:daemon=='; docker info >/dev/null 2>&1 && echo OK || echo FAIL\n\
          echo '==ULAK:compose=='; docker compose version 2>/dev/null\n\
          echo '==ULAK:disk=='; df -Pk \"$HOME\" 2>/dev/null | tail -1\n\
-         echo '==ULAK:mem=='; grep MemTotal /proc/meminfo 2>/dev/null\n",
+         echo '==ULAK:mem=='; grep MemTotal /proc/meminfo 2>/dev/null\n\
+         echo '==ULAK:memlimit=='; cat /sys/fs/cgroup/memory.max 2>/dev/null\n",
         python = python_probe()
     );
     let out = ssh.run_script(&script)?;
@@ -1092,7 +1092,7 @@ fn fetch_facts(ssh: &Ssh) -> Result<Facts> {
         daemon_ok: get("daemon").trim() == "OK",
         compose: get("compose").trim().to_string(),
         disk_free_gb: parse_df_avail_gb(&get("disk")),
-        mem_gb: parse_meminfo_gb(&get("mem")),
+        mem_gb: usable_mem_gb(&get("mem"), &get("memlimit")),
     })
 }
 
@@ -1126,8 +1126,32 @@ fn parse_df_avail_gb(df_line: &str) -> Option<u64> {
     Some(kb / (1024 * 1024))
 }
 
-fn parse_meminfo_gb(line: &str) -> Option<f64> {
-    let kb: f64 = line.split_whitespace().nth(1)?.parse().ok()?;
+/// The memory the server can use: the smaller of what the machine has
+/// and what its cgroup allows.
+///
+/// A server that is itself a container reads its HOST's `/proc/meminfo`.
+/// Measured on Docker 29.6.2, cgroup v2, with
+/// `docker run --rm -m 2g busybox sh -c 'cat /sys/fs/cgroup/memory.max;
+/// grep MemTotal /proc/meminfo'`: `2147483648`, then
+/// `MemTotal: 7931960 kB` — a 2 GiB server reported as 7.6G. Without
+/// `-m` the file says `max`, and on the host itself, where
+/// `/sys/fs/cgroup` is the root cgroup, it does not exist; both read
+/// here as no limit. A cgroup v1 server keeps its limit elsewhere and is
+/// still reported from meminfo.
+fn usable_mem_gb(meminfo: &str, cgroup_max: &str) -> Option<f64> {
+    let host: Option<f64> = meminfo
+        .split_whitespace()
+        .nth(1)
+        .and_then(|kb| kb.parse().ok());
+    let limit = cgroup_max
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(|bytes| bytes as f64 / 1024.0);
+    let kb = match (host, limit) {
+        (Some(host), Some(limit)) => host.min(limit),
+        (host, limit) => host.or(limit)?,
+    };
     Some((kb / (1024.0 * 1024.0) * 10.0).round() / 10.0)
 }
 
@@ -1688,7 +1712,26 @@ mod tests {
             parse_df_avail_gb("/dev/sda1  78587584  2402024  73826328  4% /"),
             Some(70)
         );
-        assert_eq!(parse_meminfo_gb("MemTotal:  8123456 kB"), Some(7.7));
+        assert_eq!(usable_mem_gb("MemTotal:  8123456 kB", ""), Some(7.7));
+    }
+
+    /// A server that is a container sees its host's meminfo; its own
+    /// limit is in `memory.max`. The smaller of the two is what a stack
+    /// can use, and everything that is not a number is no limit at all.
+    #[test]
+    fn a_cgroup_memory_limit_below_the_host_total_is_the_memory_reported() {
+        let host = "MemTotal:        7931960 kB\n";
+        // What `docker run -m 2g` leaves in /sys/fs/cgroup/memory.max.
+        assert_eq!(usable_mem_gb(host, "2147483648\n"), Some(2.0));
+        // No limit set, and the root cgroup, which has no such file.
+        assert_eq!(usable_mem_gb(host, "max\n"), Some(7.6));
+        assert_eq!(usable_mem_gb(host, ""), Some(7.6));
+        // A limit the machine cannot honour anyway is not the answer.
+        assert_eq!(usable_mem_gb(host, "17179869184\n"), Some(7.6));
+        // No meminfo at all: the limit is still worth saying, and with
+        // neither there is nothing to say.
+        assert_eq!(usable_mem_gb("", "2147483648\n"), Some(2.0));
+        assert_eq!(usable_mem_gb("", "max\n"), None);
     }
 
     #[test]

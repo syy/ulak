@@ -752,6 +752,37 @@ impl Workspace {
         std::fs::write(p, contents).unwrap();
     }
 
+    /// How many records the SERVICE's audit trail gained between two
+    /// wall-clock instants, by each record's own `ts_ms`.
+    ///
+    /// By timestamp and not as a difference of line counts: the product
+    /// rotates a trail that has grown past its cap (`audit::CAP`) to
+    /// `commands.jsonl.1`, and a rotation inside the window would turn a
+    /// difference of lengths into nonsense. Both files are read for the
+    /// same reason.
+    pub fn service_records_between(&self, from_ms: u64, to_ms: u64) -> usize {
+        let dir = self.home.join(".local/state/ulak/service");
+        ["commands.jsonl.1", "commands.jsonl"]
+            .iter()
+            .filter_map(|name| std::fs::read_to_string(dir.join(name)).ok())
+            .flat_map(|text| {
+                text.lines()
+                    .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+                    .filter_map(|entry| entry["ts_ms"].as_u64())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|at| (from_ms..=to_ms).contains(at))
+            .count()
+    }
+
+    /// Every rsync the SERVICE ran, in order, as "direction + whether the
+    /// name was held back" — read from the audit trail the product keeps
+    /// anyway, so a diagnosis needs no test seam in the product.
+    ///
+    /// A path that will not leave the server is always one of two
+    /// stories, and only the ORDER of the legs tells them apart: a push
+    /// that recreates it, or a pull that carries it home. `dn`/`up` plus
+    /// the hold rule that was (or was not) in force answers both.
     pub fn rsync_trail(&self, needle: &str) -> String {
         let trail = self.home.join(".local/state/ulak/service/commands.jsonl");
         let Ok(text) = std::fs::read_to_string(&trail) else {
@@ -922,6 +953,59 @@ impl Service {
     pub fn said(&self) -> String {
         std::fs::read_to_string(&self.log).unwrap_or_default()
     }
+
+    /// The pids the service has recorded for its tunnel children: the
+    /// `tunnels.pid` and `reverse.pid` files its own sweep reads.
+    pub fn tunnel_pids(&self) -> Vec<u32> {
+        let mut pids = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&self.stacks) {
+            for dir in entries.flatten().map(|e| e.path()) {
+                for pid_file in [dir.join("tunnels.pid"), dir.join("reverse.pid")] {
+                    if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                        pids.extend(text.lines().filter_map(|l| l.trim().parse::<u32>().ok()));
+                    }
+                }
+            }
+        }
+        pids
+    }
+
+    /// `kill -<signal> <pid>`, to the service ALONE, then its exit. A
+    /// terminal's Ctrl-C signals the whole foreground group and takes the
+    /// tunnel children with it; a signal aimed at one pid is what `kill`,
+    /// launchd and systemd send, and what a tunnel has to survive nothing
+    /// of. Panics if the service has not ended within `secs`.
+    pub fn signal_and_wait(&mut self, signal: &str, secs: u64) -> std::process::ExitStatus {
+        let sent = Command::new("kill")
+            .arg(format!("-{signal}"))
+            .arg(self.child.id().to_string())
+            .status()
+            .expect("kill is needed to signal the service: it ships with every Unix");
+        assert!(sent.success(), "kill -{signal} could not reach the service");
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        loop {
+            if let Some(status) = self.child.try_wait().expect("wait for the service") {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the service was still running {secs}s after SIG{signal}:\n{}",
+                self.said()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// Is a process with this pid still there? `kill -0` asks without
+/// signalling.
+pub fn pid_alive(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 impl Drop for Service {

@@ -450,15 +450,15 @@ pub fn status(globals: &[String], stack: Option<&str>, json: bool) -> Result<Exi
         }
         Stack::Unknown => {}
     }
-    let pending = crate::invocation::pending_deletions(&project.state_key(&dest));
-    if pending > 0 {
+    // A refused deletion set used to leave the workspace quietly out of
+    // step. It says so now, every time, until it is done.
+    if let Some((pending, why)) = crate::invocation::pending(&project.state_key(&dest)) {
         println!();
-        ui::warn(&format!(
-            "{pending} file(s) the project no longer has are still on the server"
-        ));
-        let budget = format!("--max-delete={pending}");
-        let sync = crate::management::root_command(&project, &["sync", &budget]);
-        ui::dim(&format!("clear them: {sync}"));
+        let note = crate::sync::pending_note(pending, why, |tail| {
+            crate::management::root_command(&project, tail)
+        });
+        ui::warn(&note.fact);
+        ui::dim(&note.next);
     }
     if let Some(gb) = probe.disk_free_gb {
         if gb < 10 {

@@ -1,3 +1,228 @@
+//! The sync engine: one selection policy, bulk rsync and small-file streaming.
+//!
+//! Neighbouring modules own the parts this engine calls but does not
+//! decide: resolve.rs (the copy a person chose), preview.rs (the dry
+//! run's decisions and report), workspace.rs (the server directory's
+//! identity and layout), inventory.rs (the server's file listing),
+//! removal.rs (the removal script and its receipt) and rsync.rs (the
+//! local binary, its floor, its itemized output and its failures).
+//!
+//! Profile: one rsync from the ANCHOR with --delay-updates
+//! --partial-dir. Bulk pushes and existing-file pulls use the literal
+//! excludes from walk.rs; creation pulls select unclaimed leaves through
+//! selection.rs. Protect and footprint rules apply to both pull passes.
+//!
+//! Rule order is the whole design (rsync takes the FIRST match):
+//!   0. partials  — rsync's own half-written blobs, ours to exclude
+//!   1. held back — paths the pull must not carry home (see pull_back)
+//!   2. protect   — server-owned data: never sent, never deleted
+//!   3. ignores   — [sync] exclude/.dockerignore, expanded to literal paths
+//!   4. footprint — the only paths allowed to travel, plus their parents
+//!   5. `- *`     — everything else, which rsync then never descends into
+//!
+//! Rule 5 is what makes a small stack inside a multi-gigabyte monorepo
+//! cost a 3 MB scan. Rule 3 beating rule 4 is deliberate: pushing an
+//! excluded `./data` over a live database is the worse of the two
+//! failures, and doctor reports any footprint path the ignores swallowed.
+//!
+//! The workspace runs BOTH ways, because a local bind mount does: your
+//! edits go up, and whatever the container writes comes back down. The
+//! one thing that is not symmetric is deletion — see ledger.rs. rsync
+//! therefore never carries `--delete` here; the doomed set is computed
+//! locally from the ledger and removed by an explicit, visible `rm`
+//! (and, for the directories it leaves behind, an explicit `rmdir`).
+//!
+//! One sync sees ONE footprint, and several of them share a workspace:
+//! `docker build .` and `docker run -v ./app:/app` hash the same root.
+//! So a sync only ever tells the ledger two things — what it put there,
+//! and what the server confirmed it lost — and never that the rest of the
+//! workspace stopped existing, which it has no way of knowing.
+//!
+//! It says those two things to ONE DESTINATION'S ledger. Every receipt
+//! this engine writes — the ever-synced mark, the pending-deletion
+//! counter and the ledger itself — is keyed by workspace
+//! AND ssh destination (`config::WorkspaceStateKey`), because the same
+//! checkout syncing to two servers has two independent remote copies:
+//! server A confirming a deletion says nothing about the file still
+//! sitting on server B, and retiring B's claim on A's receipt is what
+//! makes B's next pull carry that file home as if the server had made it.
+//! The `WorkspaceLock` stays checkout-wide on purpose — both destinations
+//! still pull into the same local tree, and that race is a different one.
+//! `ledger.rs` owns the retirement rules themselves.
+//!
+//! The two directions share the profile, and the way DOWN departs from
+//! it in one measured way: it is TWO passes, because a remote file the
+//! ledger claims and one it does not have opposite rights here — the
+//! first may be updated but never created, the second may be created
+//! freely. `--existing` and `--ignore-existing` are how rsync is told
+//! which is which, and rsync answers the existence question at the
+//! instant of transfer, which is the only instant whose answer is true.
+//! See `pull_back` for the deletions that were lost before it did.
+//! The updating pass also carries `--update`, so an edit in flight
+//! always beats the server's copy; the creating one has nothing to
+//! overwrite and does not need it. Both carry `--prune-empty-dirs`, so
+//! the pull can never plant a directory that ulak — which deletes
+//! nothing local — could not take back.
+//!
+//! Do not give the existing-file pass the entire tree via --files-from.
+//! rsync 3.5.0 builds an implied include list for a remote sender and
+//! checks each received name against it (flist.c: recv_file_entry).
+//! Reproduce with tens of thousands of unchanged files: rsync -rltpz
+//! --from0 --no-recursive --files-from=- --update --existing
+//! --prune-empty-dirs host:tree/ tree/, feeding every leaf on stdin.
+//! Sampling the receiver lands in check_filter/rule_matches; ordinary
+//! recursive traversal avoids this all-pairs check. --existing supplies
+//! the receiving-side safety, so enumerating local leaves adds cost
+//! without adding that guarantee.
+//!
+//! Warm sessions retain the selected local paths and their inode, size,
+//! mode, nanosecond mtime and ctime. Watcher notices carry paths; unchanged
+//! observations cost no transfer. Small regular files use the persistent
+//! stream.rs channel — replaces of known leaves, and for bounded structural
+//! change (new or removed leaves under known directories, which walk.rs
+//! rescans alone and `rescanned_plan` splices into the last full plan)
+//! creates and guarded unlinks in the same exchange, with the ledger
+//! claiming before the exchange and retiring on its receipt. Large files,
+//! unknown ancestors and failed batches use the checksum-selected rsync
+//! path and the removal script. A file a save moves while the channel
+//! reads it does not (`stream::NotAdded::Moving`): rsync would upload
+//! whichever version it read, no record would name it, and every later
+//! sync would hold the file as the server's edit. The warm path defers it
+//! to the next turn (`Session::deferred`), a structural batch steps aside
+//! to the full reconcile, and the full push reads it again a few times
+//! and then holds it for the next sync (`add_settled`). Only an
+//! acknowledged batch updates the pre-transfer observations. One exchange
+//! is one round trip; stream.rs owns why that beats an rsync.
+//! Directory or rule changes, restarts, ledger writes and missed events require a full
+//! reconcile. With a healthy remote index, the idle deadline audits local
+//! metadata on a background thread instead of blocking saves behind a full
+//! rsync. observer.rs audits remote metadata independently too. Missing
+//! capabilities and invalidated indexes retain full reconciliation.
+//! Content ancestors live in baseline.rs, independently of the warm index.
+//! Full pushes hold differing remote edits, pulls hold differing local edits;
+//! divergence with no agreed content is held by a pull and follows
+//! `[sync] no_history` on a push (`baseline::may_push`). Warm streaming checks
+//! the expected remote ancestor before replacement. Metadata is a scheduling
+//! hint, never permission to overwrite a different remote version.
+//! Snapshots precede transfers:
+//! a save made during one remains different and must be sent again.
+//! A missed watcher event or restart leaves such a save to the next full
+//! survey, which compares content rather than seconds; no push window or
+//! catch-up pass is kept, because a content survey needs neither.
+//!
+//! A full reconcile is ONE survey: one walk, and one fingerprint of every
+//! selected leaf on each end, read through the digest caches hashcache.rs
+//! governs. The survey is also the transfer selection. rsync is handed
+//! exactly the differing names — under `--checksum`, so a same-size save
+//! in the same second cannot hide — plus the synced directories missing
+//! or re-moded on the server, and traverses the tree only when more than
+//! `EXACT_PASS_LIMIT` leaves differ. A restart used to hash both ends
+//! twice and run two `--checksum` traversals; one survey now feeds push
+//! and pull. The push folds what it confirmed back into the survey, so
+//! the pull reads nothing a second time.
+//! The server's file inventory for the creating pull is listed while this
+//! machine hashes; the server's fingerprints come after the local hashing,
+//! because they are asked for by difference against its digests
+//! (`Survey::take`). Synced directories are surveyed too, so a push names
+//! only the ones missing or re-moded; and the previous transfer leases are
+//! retired in the round trip that prepares the workspace. The differing
+//! leaves themselves, when small and under existing directories, go over
+//! the persistent channel too — creates and guarded replaces up, reads
+//! landed under the survey's stamps down — and the channel then stays
+//! open for the warm session. A quiet restart is therefore one survey and
+//! no rsync; a busy one is one exchange each way.
+//! A PUSH batch the helper refuses applied nothing, and what happens next
+//! is decided by the reason, never by handing the same selection to rsync:
+//! `RSYNC_CAN` names the limits of the channel that rsync covers, every
+//! other reason is the server having moved since the survey and holds the
+//! leaf as a conflict (`split_refusal`). A refused pull read falls back to
+//! the `--existing` / `--ignore-existing` passes by design: a read writes
+//! nothing on the server, and those passes decide at the instant of
+//! writing, as the channel's landing does. The ledger claims before the
+//! exchange, and `fresh_claims` says which of those claims to retire when
+//! a refusal proves nothing was applied — a claim on a server-born file is
+//! a licence to delete it later. A LOST receipt proves nothing either
+//! way, so the claims stand beside the sent content, recorded as
+//! unconfirmed before every exchange on both paths
+//! (`unconfirmed_sends`, `baseline::State::unconfirmed`); before a claimed row is
+//! deleted, `never_landed` compares that record with the server's copy
+//! and retires the claim instead when the send never arrived. A replace
+//! of a claimed leaf is recorded only once its receipt is lost, and only
+//! when the name has agreed content (`attempted`): an acknowledged save
+//! writes no extra state, and a claim with no agreed content stays the
+//! ledger's word rather than turning into a send that never landed.
+//!
+//! A held conflict is a successful reconcile, so it is reported as data,
+//! not only as a warning: `SyncReport::conflicts` names every leaf the
+//! push held with neither copy chosen (`conflicts_among`) or held for a
+//! refusal. A warm session keeps the last full survey's list, adds what a
+//! watcher notice finds diverged and drops what a guarded send or an
+//! equal notice settles (`settle_conflicts`); only those prove it.
+//!
+//! A person settles a held conflict by naming the copy to keep
+//! (`ulak sync --keep-local/--keep-remote`); resolve.rs owns judging the
+//! names and taking the chosen side, through this module's one push and
+//! its channel.
+//!
+//! A claimed row deleted here whose server copy changed since the last
+//! agreed content (`moved_on_the_server`) is not deleted and does not stop
+//! the sync: the server's edit wins. A server copy ulak itself sent
+//! without a receipt is not such a change. `retire_moved` marks the file
+//! as returning (`baseline::State::returning`), retires the claim and
+//! names the file, and every other deletion goes ahead. Whichever pull
+//! lands the file next claims it again and ends the return
+//! (`claim_returned`): this sync's, the `pull_back` after a passthrough,
+//! build or run, or the service's `pull_changes`. A second local deletion
+//! is then judged like any other. The mark is durable because that pull
+//! is often a later command's. Handed from push to pull in memory it
+//! reached only `ulak sync`, and under `ulak docker compose` the file came
+//! home unclaimed, so each later deletion of it was silently undone. Every
+//! claim a push makes ends a return too, and so does a pull that sees the
+//! server without the file (`returns_the_server_lost`);
+//! `baseline::State::returning` lists what else does.
+//!
+//! The judgements read the server and delete nothing, so `push` makes
+//! them before the budget counts the rows (`judge_doomed`). It makes them
+//! again right before the removal when a person confirmed an over-budget
+//! list: the prompt has no time limit, and the removal script's `rm -f`
+//! checks nothing. One request reads every doomed row (`read_doomed`), and
+//! baseline.py answers each with its copy or with why it cannot be judged
+//! (`baseline::Copies`), so no row stops the others. A row whose path the
+//! server restructured, with a parent that is no longer a real directory
+//! or a leaf that is neither a regular file nor a symlink, stays on the
+//! server, untracked from then on (`retire_restructured`): ulak does not
+//! delete through such a path. A row that cannot be read right now, such
+//! as a file being written or one the SSH user may not read, keeps its
+//! claim and is judged again by the next sync (`hold_unreadable`); the
+//! claim keeps it out of the pull's creating pass. Neither stops the sync,
+//! and no directory row above either kind is removed that round
+//! (`spare_dirs_above`). The removal script keeps any row with a symlink
+//! on its way as well (`removal::removal_script`). A read the helper
+//! never answers is an SSH failure like any other. A dry run makes the
+//! same split without retiring anything (`preview::preview_deletions`).
+//! A `[sync] protect` path is never doomed, even when it was claimed
+//! before it was protected (`doomed_files`).
+//! A removal the server confirms leaves no agreed content behind
+//! (`forget_removed`). The warm path's rsync fallback reads its doomed
+//! rows after its upload, right before the removal, and steps aside to the
+//! full reconcile for a row the server changed, whether that read or the
+//! helper's refused unlink finds it.
+//!
+//! A dry run is the same survey with nothing written (`Survey::read`,
+//! `dry_run`); preview.rs decides and words what the real sync would do
+//! over it, with the selections and judgements above, and retires nothing.
+//!
+//! Deletion budget: the doomed set is known exactly and up front, so
+//! within budget it is applied, and over budget it is either confirmed
+//! (a terminal) or reported and left pending (the background daemon).
+//! A file the removal round itself leaves on the server is pending too,
+//! for a reason no budget answers; the count is recorded with its reason
+//! (`Unapplied`) and `pending_note` names the way out of each.
+//! Human retry commands are rendered from the same `Project` the transfer
+//! used. The first explicit sync can fail before Desired exists; dropping a
+//! nonstandard `-f`, or dropping `--dry-run`, would make its way out either
+//! unusable or unexpectedly mutating.
+
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::Command;
@@ -37,15 +262,97 @@ pub struct SyncReport {
     pub deleted: usize,
     pub pulled: usize,
     pub pending_deletions: usize,
+    /// Why they were not applied; it says nothing while the count is zero.
+    pub pending_why: Unapplied,
+    /// Files held because both ends moved since the content they last
+    /// agreed on (or have none on record under `no_history = "hold"`),
+    /// or because the server moved under a send: both copies kept and
+    /// neither chosen. Sorted and deduplicated. A held file is still a
+    /// successful reconcile, so without this the service reported
+    /// nothing and the conflict lived only in its log.
     pub conflicts: Vec<String>,
 }
 
+/// Why a deletion a sync listed is still on the server. The two have
+/// nothing in common but the count, and opposite ways out.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Unapplied {
+    /// More rows than the deletion budget allows, so no removal was tried:
+    /// raising the budget for one sync applies them.
+    #[default]
+    OverBudget,
+    /// The removal round ran and the server still holds the file
+    /// (`removal::Removal::kept_files`): its `rm` was refused, a parent
+    /// became a symlink after the judgement, or the receipt never came
+    /// back. The budget was never in the way, so a larger one runs the
+    /// same round to the same end.
+    Kept,
+}
+
+/// The sentence about deletions still on the server, and its way out.
+pub struct PendingNote {
+    pub fact: String,
+    /// The whole next step, as a person reads it.
+    pub next: String,
+    /// The first command of that step alone, for a report's `fix`.
+    pub command: String,
+}
+
+/// What the service, `status` and `doctor` say about `count` deletions a
+/// sync listed and left, in one place so the three cannot name different
+/// steps. Measured against a real server: with two files its `rm` refused
+/// under a budget of 25, all three named `--max-delete=2`, and running it
+/// listed the two, removed neither and left the warning standing.
+///
+/// A kept file has no command that clears it from here. The dry run names
+/// it; then either the server lets go of it and an ordinary sync removes
+/// it, or it is the server's to keep and `[sync] protect` says so, which
+/// takes it out of every doomed set (`doomed_files`).
+pub fn pending_note(
+    count: usize,
+    why: Unapplied,
+    root_command: impl Fn(&[&str]) -> String,
+) -> PendingNote {
+    match why {
+        Unapplied::OverBudget => {
+            let budget = format!("--max-delete={count}");
+            let command = root_command(&["sync", &budget]);
+            PendingNote {
+                fact: format!(
+                    "{count} file(s) the project no longer has are still on the server (over the deletion budget)"
+                ),
+                next: format!("clear them when ready: {command}"),
+                command,
+            }
+        }
+        Unapplied::Kept => {
+            let command = root_command(&["sync", "--dry-run"]);
+            let sync = root_command(&["sync"]);
+            PendingNote {
+                fact: format!(
+                    "{count} file(s) the project no longer has are still on the server, which did not confirm removing them (the deletion budget is not what holds them)"
+                ),
+                next: format!(
+                    "list them: {command}   then make them removable there (permissions, an immutable flag, a read-only mount) and run: {sync}   or leave them there for good with [sync] protect"
+                ),
+                command,
+            }
+        }
+    }
+}
+
+/// A successfully reconciled selection, held only by the service that
+/// observed it. No cache on disk is trusted after a restart. A foreground
+/// writer changes the ledger stamp and invalidates the selection too.
 #[derive(Default)]
 pub struct Session {
     signature: String,
     observed: std::collections::BTreeMap<PathBuf, crate::selection::Stamp>,
     ledger: Option<crate::selection::Stamp>,
     pending_deletions: usize,
+    pending_why: Unapplied,
+    /// The last full survey's conflicts, kept current by the warm turns
+    /// that see a path settle or diverge (`settle_conflicts`).
     conflicts: std::collections::BTreeSet<String>,
     children: std::collections::BTreeMap<PathBuf, std::collections::BTreeSet<std::ffi::OsString>>,
     owned: std::collections::BTreeSet<PathBuf>,
@@ -193,6 +500,9 @@ pub fn reconcile_changes(
                 session.observed.extend(changed);
                 let mut report = render_events(&events, opts.quiet);
                 report.pending_deletions = session.pending_deletions;
+                report.pending_why = session.pending_why;
+                // Continuous typing must not starve unrelated server output.
+                // At most one bounded reverse batch follows each local batch.
                 let reverse = pull_changes(project, fp, ssh, opts, session)?;
                 report.pulled += reverse.pulled;
                 report.conflicts = reverse.conflicts;
@@ -277,6 +587,7 @@ pub fn reconcile_changes(
         observed,
         ledger: ledger_stamp(&state),
         pending_deletions: report.pending_deletions,
+        pending_why: report.pending_why,
         conflicts: report.conflicts.iter().cloned().collect(),
         children,
         owned,
@@ -468,6 +779,7 @@ fn reconcile_structure(
             forget_removed(&mut common, &removal.files)?;
             report.deleted = removal.count;
             report.pending_deletions = removal.kept_files;
+            report.pending_why = Unapplied::Kept;
         }
     }
     session.observed.retain(|p, _| !within(p));
@@ -483,7 +795,12 @@ fn reconcile_structure(
     session.plan = plan;
     session.common = Some(common);
     session.pending_deletions = report.pending_deletions;
-    crate::invocation::record_pending_deletions(&state, report.pending_deletions);
+    session.pending_why = report.pending_why;
+    crate::invocation::record_pending_deletions(
+        &state,
+        report.pending_deletions,
+        report.pending_why,
+    );
     let sent: Vec<PathBuf> = selected
         .iter()
         .filter_map(|raw| std::str::from_utf8(raw).ok())
@@ -568,6 +885,7 @@ fn pull_changes(
     }
     let mut report = SyncReport {
         pending_deletions: session.pending_deletions,
+        pending_why: session.pending_why,
         conflicts: session.conflicts.iter().cloned().collect(),
         ..SyncReport::default()
     };
@@ -1544,7 +1862,7 @@ fn push(
     )?;
     doomed_dirs = spare_dirs_above(doomed_dirs, &copies);
     if doomed.is_empty() && doomed_dirs.is_empty() {
-        crate::invocation::record_pending_deletions(&state, 0);
+        crate::invocation::record_pending_deletions(&state, 0, Unapplied::default());
         summarize(&report, opts.quiet, false, budget);
         return Ok(report);
     }
@@ -1552,12 +1870,21 @@ fn push(
     if !budget.allows(doomed.len()) {
         if opts.over_budget == OverBudget::Report {
             report.pending_deletions = doomed.len();
-            crate::invocation::record_pending_deletions(&state, doomed.len());
+            report.pending_why = Unapplied::OverBudget;
+            crate::invocation::record_pending_deletions(
+                &state,
+                doomed.len(),
+                Unapplied::OverBudget,
+            );
             summarize(&report, opts.quiet, false, budget);
             return Ok(report);
         }
         if !confirm_deletions(&doomed, budget)? {
-            crate::invocation::record_pending_deletions(&state, doomed.len());
+            crate::invocation::record_pending_deletions(
+                &state,
+                doomed.len(),
+                Unapplied::OverBudget,
+            );
             let review = crate::management::root_command(project, &["sync", "--dry-run"]);
             let budget_arg = format!("--max-delete={}", doomed.len());
             let delete = crate::management::root_command(project, &["sync", &budget_arg]);
@@ -1599,8 +1926,15 @@ fn push(
     summarize(&report, opts.quiet, false, budget);
     // Only what the server really lost is unclaimed: a refused `rmdir` leaves its directory.
     ledger::store(&state, &fp.anchor, &[], &removal.files, &removal.dirs);
+    // What the server KEPT is a deletion this sync listed and did not
+    // apply, and the number is the only way `status` and `doctor` learn
+    // of it. Writing 0 here said "clean" while the workspace held files
+    // the project had deleted — for good, since every later sync lists
+    // them again and reports the same zero. The budget let these through
+    // and the server kept them, and the record says which (`Unapplied`).
     report.pending_deletions = removal.kept_files;
-    crate::invocation::record_pending_deletions(&state, removal.kept_files);
+    report.pending_why = Unapplied::Kept;
+    crate::invocation::record_pending_deletions(&state, removal.kept_files, Unapplied::Kept);
     Ok(report)
 }
 
@@ -5173,6 +5507,82 @@ mod tests {
         assert_eq!(std::fs::read(&lp).unwrap(), b"my edit");
     }
 
+    /// The step named for pending deletions has to be one that can end
+    /// them. Over budget, that is the budget for one sync. Kept by the
+    /// server, no budget ever stood in the way: the command a report
+    /// offers as its `fix` lists the files, and the sentence says what
+    /// lets a sync remove them or leaves them there on purpose.
+    #[test]
+    fn a_pending_deletion_names_the_budget_only_when_the_budget_left_it() {
+        let root = |tail: &[&str]| format!("ulak {} shop", tail.join(" "));
+
+        let over = pending_note(30, Unapplied::OverBudget, root);
+        assert!(
+            over.fact.contains("(over the deletion budget)"),
+            "{}",
+            over.fact
+        );
+        assert_eq!(over.command, "ulak sync --max-delete=30 shop");
+        assert!(over.next.ends_with(&over.command), "{}", over.next);
+
+        let kept = pending_note(2, Unapplied::Kept, root);
+        assert!(kept.fact.starts_with("2 file(s) the project no longer has"));
+        assert!(
+            kept.fact.contains("did not confirm removing them"),
+            "{}",
+            kept.fact
+        );
+        assert_eq!(kept.command, "ulak sync --dry-run shop");
+        for said in [&kept.fact, &kept.next, &kept.command] {
+            assert!(!said.contains("--max-delete"), "{said}");
+            assert!(!said.contains("(over the deletion budget)"), "{said}");
+        }
+        assert!(kept.next.contains("run: ulak sync shop"), "{}", kept.next);
+        assert!(kept.next.contains("[sync] protect"), "{}", kept.next);
+    }
+
+    /// A removal round reports why its files are still there, in the
+    /// report the service reads and in the record `status` reads: both
+    /// removal sites and the over-budget door are pinned on the source,
+    /// since each needs a server to reach.
+    #[test]
+    fn every_site_that_leaves_a_deletion_pending_says_why() {
+        let mine = include_str!("sync.rs");
+        let code = &mine[..mine.find("\n#[cfg(test)]").expect("the tests")];
+        let body_of = |head: &str| {
+            let at = code.find(head).expect(head);
+            &code[at..][..code[at..].find("\n}\n").expect("it ends")]
+        };
+        let push = body_of("\nfn push(");
+        assert!(push.contains("report.pending_why = Unapplied::OverBudget;"));
+        assert!(
+            push.contains("record_pending_deletions(&state, removal.kept_files, Unapplied::Kept)")
+        );
+        let at = |needle: &str| {
+            push.find(needle)
+                .unwrap_or_else(|| panic!("lost `{needle}`"))
+        };
+        assert!(
+            at("report.pending_deletions = removal.kept_files;")
+                < at("report.pending_why = Unapplied::Kept;")
+        );
+        let warm = body_of("\nfn reconcile_structure(");
+        assert!(warm.contains("report.pending_why = Unapplied::Kept;"));
+        assert!(warm.contains("session.pending_why = report.pending_why;"));
+        // A warm turn repeats what the session last learned, reason included.
+        assert_eq!(
+            code.matches("pending_why: session.pending_why").count()
+                + code
+                    .matches("report.pending_why = session.pending_why")
+                    .count(),
+            2
+        );
+    }
+
+    /// The quiet warm turn — no local change, no server notice — is the
+    /// tick the service runs most. It must keep reporting what the last
+    /// survey held, or the note would clear itself on the next tick while
+    /// both copies still differ.
     #[test]
     fn a_quiet_warm_turn_keeps_reporting_the_held_conflicts() {
         let local = tempfile::tempdir().unwrap();
@@ -5183,6 +5593,7 @@ mod tests {
         let mut session = Session {
             conflicts: held.clone(),
             pending_deletions: 2,
+            pending_why: Unapplied::Kept,
             ..Session::default()
         };
         let report = pull_changes(
@@ -5200,6 +5611,7 @@ mod tests {
         .expect("nothing to exchange, so nothing to reach the server for");
         assert_eq!(report.conflicts, ["a.rs", "web/b.ts"]);
         assert_eq!(report.pending_deletions, 2);
+        assert_eq!(report.pending_why, Unapplied::Kept, "with their reason");
         assert_eq!(session.conflicts, held, "the session keeps them too");
     }
 

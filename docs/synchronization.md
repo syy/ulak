@@ -113,6 +113,12 @@ Ulak treats deletion as a separate operation from synchronization.
   Ulak sent it is never deleted.
 - More than 25 remote deletions require confirmation by default. Change the
   limit with `sync.max_delete` or `--max-delete`.
+- A deletion the server itself refuses, for example for the file's
+  permissions, an immutable flag or a read-only mount, leaves the file there.
+  `ulak status`, `ulak doctor` and the service report the count and say that
+  the limit is not the reason; a larger `--max-delete` changes nothing.
+  `ulak sync --dry-run` lists the files. Make them removable on the server and
+  sync again, or add them to `[sync] protect` to leave them there.
 
 Each client and checkout gets its own remote workspace. Ulak locks the
 workspace during changes and refuses if two clients claim the same workspace.
