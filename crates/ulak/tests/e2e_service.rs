@@ -130,11 +130,13 @@ const CHAIN: &[&str] = &[
     "the ports come home on their own",
     "saves reach the server",
     "status shows what the service did",
+    "an idle service stays idle",
     "a tunnel with nobody behind it says so",
     "the link heals without anyone typing",
     "a key the server will not take is said out loud",
     "a healthy service interrupts nobody",
     "the ports come home right after up",
+    "a polite kill closes the tunnels",
     "an ordinary command says the service is gone",
     "status outside a project shows the machine",
     "half-sent files never come home",
@@ -208,6 +210,10 @@ fn phase5_the_service_keeps_the_stack_alive() {
         chain.link(|| scenario_the_ports_come_home_on_their_own(&server, &ws, &service));
         chain.link(|| scenario_saves_reach_the_server(&server, &ws, &service, &remote_dir));
         chain.link(|| scenario_status_shows_what_the_service_did(&server, &ws));
+        // Here, and not later: the link is up and the stack untouched,
+        // and the scenarios below cut the link, whose backoff probes are
+        // not idleness.
+        chain.link(|| scenario_an_idle_service_stays_idle(&ws, &service));
         chain.link(|| scenario_a_tunnel_with_nobody_behind_it_says_so(&server, &ws, &service));
         chain.link(|| {
             scenario_the_link_heals_without_anyone_typing(&server, &ws, &service, &remote_dir)
@@ -221,6 +227,9 @@ fn phase5_the_service_keeps_the_stack_alive() {
         // returns, which is what the scenarios below still assume.
         chain.link(|| scenario_the_ports_come_home_right_after_up(&server, &ws, &service));
     }
+    // Its own services, because it is about how one ENDS — and the
+    // session above ends the way the harness ends everything, by SIGKILL.
+    chain.link(|| scenario_a_polite_kill_closes_the_tunnels(&server, &ws));
     chain.link(|| scenario_an_ordinary_command_says_the_service_is_gone(&server, &ws));
     chain.link(|| scenario_status_outside_a_project_shows_the_machine(&server, &ws));
 
@@ -662,6 +671,97 @@ fn scenario_status_shows_what_the_service_did(server: &TestServer, ws: &Workspac
     );
 }
 
+/// What the scenarios above still owe the server — a save, a deletion,
+/// the doorbell `status` rang — before the watching starts.
+const IDLE_SETTLE: Duration = Duration::from_secs(5);
+/// How long the idle service is watched.
+const IDLE_WINDOW: Duration = Duration::from_secs(30);
+/// How many times it may reconcile in that window. Measured, macOS
+/// client against a Linux server (Docker 29.6.2), 30 s windows of the
+/// service running by hand over one live stack: 0 or 1 when nothing
+/// changed (`service::IDLE_RECONCILE` is 60 s), and 30 or 31 while a
+/// file was rewritten or touched 25 times a second — the loop's rate.
+/// In this chain: 0, and 30 with the service changed so that every
+/// reconcile schedules the next, which no other scenario here noticed.
+/// Five leaves room for an event that arrives late and none for a loop.
+const IDLE_RECONCILES: usize = 5;
+/// How many audit records it may write in that window. Measured on the
+/// same runs, and in this chain: 2, both the 15-second probe, which was
+/// all a service left idle for 260 s recorded. One window that began
+/// right after a `compose restart` and a `doctor` held 8. The looping
+/// 0.3.1 wrote 11 MB a minute.
+const IDLE_RECORDS: usize = 30;
+
+/// Nothing is saved and nothing is typed, so the service has nothing to
+/// do — and has to do nothing.
+///
+/// 0.3.1 did not. On Linux, inotify reports a file being OPENED and READ
+/// (`EventKind::Access`), the service counted those as changes, and its
+/// own reconcile reads the project: every pass scheduled the next one,
+/// about 25 a second for as long as a stack was up. Every scenario in
+/// this file passed throughout, because each of them waits for something
+/// to HAPPEN and none of them watched what happens when nothing should.
+/// FSEvents reports no reads, so on macOS this is a bound and not a
+/// reproduction; the dockerized fixture and CI run it on Linux.
+///
+/// Reconciles are counted from `status.json`: `last_sync_unix` is
+/// stamped by every reconcile that succeeds and by nothing else, so the
+/// number of times it moves is the number of seconds one finished in. The
+/// audit trail alone cannot count them — measured on this code, a
+/// reconcile that finds nothing to send records nothing, and the 25 Hz
+/// churn above added one record in 30 s — so it is bounded separately,
+/// as the thing the loop used to fill a disk with.
+fn scenario_an_idle_service_stays_idle(ws: &Workspace, service: &Service) {
+    std::thread::sleep(IDLE_SETTLE);
+    let now_ms = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("a clock after 1970")
+            .as_millis() as u64
+    };
+    let last_sync = || service_status(ws).and_then(|st| st["last_sync_unix"].as_u64());
+
+    let st = service_status(ws).expect("the service has reported by now");
+    assert_eq!(st["connection"], "up", "idleness needs a live link: {st}");
+    let mut seen = vec![last_sync().expect("a reconcile has been reported by now")];
+    let from_ms = now_ms();
+    let until = Instant::now() + IDLE_WINDOW;
+    while Instant::now() < until {
+        // The file is replaced by rename, so a read is one whole report
+        // or none; ten reads a second cannot miss a one-second stamp.
+        if let Some(at) = last_sync()
+            && seen.last() != Some(&at)
+        {
+            seen.push(at);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let records = ws.service_records_between(from_ms, now_ms());
+    let reconciles = seen.len() - 1;
+
+    // A window that saw no record at all was not watching a running
+    // service: a live stack is probed every 15 s, and the probe is
+    // recorded. Without this both bounds below pass on a dead service.
+    assert!(
+        records >= 1,
+        "the service recorded nothing in {IDLE_WINDOW:?}, not even its probe:\n{}",
+        service.said()
+    );
+    assert!(
+        reconciles <= IDLE_RECONCILES,
+        "an idle service reconciled in {reconciles} different seconds out of {} (at most \
+         {IDLE_RECONCILES} allowed) — something schedules a reconcile with nothing changed:\n{}",
+        IDLE_WINDOW.as_secs(),
+        service.said()
+    );
+    assert!(
+        records <= IDLE_RECORDS,
+        "an idle service wrote {records} audit records in {IDLE_WINDOW:?} (at most \
+         {IDLE_RECORDS} allowed):\n{}",
+        service.said()
+    );
+}
+
 /// The tunnel report's THIRD state, measured on a real server before it
 /// existed: with two published ports and only one service started,
 /// `ulak status` listed both as `localhost:PORT → svc`. The dead one
@@ -1085,6 +1185,75 @@ fn wait_gone(server: &TestServer, ws: &Workspace, path: &str, secs: u64, service
     }
 }
 
+/// `kill <pid>` is how launchd, systemd and a person stop the service,
+/// and it reaches that one process: nothing signals the tunnel children
+/// the way a terminal's Ctrl-C does.
+///
+/// Measured against a real server before the fix: the service registered
+/// no handler, so SIGTERM ended it with no destructor run, and its
+/// `ssh -N -L` child lived on under pid 1 — still holding the local port,
+/// still forwarding to a stack nothing maintained — until the next
+/// service start swept it. Both polite signals are tried, each on a
+/// service of its own, and each has to leave no tunnel process, no pid
+/// record and nothing listening.
+fn scenario_a_polite_kill_closes_the_tunnels(server: &TestServer, ws: &Workspace) {
+    for signal in ["TERM", "INT"] {
+        let mut service = Service::start(ws, server);
+        // Not `wait_status`: the status file still holds the last
+        // session's open tunnel. The pid record is this service's own —
+        // the harness clears it when it ends one — and the port has to
+        // accept a connection, or there is nothing to prove closed.
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let tunnels = loop {
+            let tunnels = service.tunnel_pids();
+            if !tunnels.is_empty()
+                && std::net::TcpStream::connect(("127.0.0.1", ports()[0])).is_ok()
+            {
+                break tunnels;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the service never opened a tunnel to signal it under:\n{}",
+                service.said()
+            );
+            std::thread::sleep(Duration::from_millis(250));
+        };
+        assert!(
+            tunnels.iter().all(|pid| common::pid_alive(*pid)),
+            "the service recorded a tunnel child that is not running: {tunnels:?}"
+        );
+
+        let status = service.signal_and_wait(signal, 20);
+        // The signal's own exit, by return and not by death: a clean 0
+        // tells the agent's unit the service was switched off, and a
+        // killed one would then stay dead until the next login.
+        let expected = if signal == "TERM" { 143 } else { 130 };
+        assert_eq!(
+            status.code(),
+            Some(expected),
+            "a service stopped by SIG{signal} exits {expected}, not {status}:\n{}",
+            service.said()
+        );
+        for pid in &tunnels {
+            assert!(
+                !common::pid_alive(*pid),
+                "SIG{signal} ended the service and left its tunnel child {pid} running:\n{}",
+                service.said()
+            );
+        }
+        assert_eq!(
+            service.tunnel_pids(),
+            Vec::<u32>::new(),
+            "a tunnel the service closed must not stay on record"
+        );
+        assert!(
+            std::net::TcpStream::connect(("127.0.0.1", ports()[0])).is_err(),
+            "port {} is still held on this machine after SIG{signal}",
+            ports()[0]
+        );
+    }
+}
+
 /// Silence is the default, and it is the half that decides whether the
 /// other half gets read. On an ordinary day — service healthy, link up,
 /// stack running — no command may say a word about the service.
@@ -1130,8 +1299,8 @@ fn scenario_an_ordinary_command_says_the_service_is_gone(server: &TestServer, ws
         "an ordinary command must say what the service could not do:\n{said}"
     );
     assert!(
-        said.contains("ulak service install"),
-        "and carry the way out of it:\n{said}"
+        said.contains("ulak service run --foreground") && !said.contains("ulak service install"),
+        "and carry the way out a script can take, since nothing here is a terminal:\n{said}"
     );
 
     // A workspace nobody left up is owed nothing, and must stay silent.
@@ -1177,7 +1346,7 @@ fn scenario_an_ordinary_command_says_the_service_is_gone(server: &TestServer, ws
         "the command that creates the expectation must carry the warning:\n{said}"
     );
     assert!(
-        said.contains("ulak service install"),
+        said.contains("ulak service run --foreground"),
         "and the way out of it:\n{said}"
     );
     assert!(

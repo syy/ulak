@@ -450,8 +450,8 @@ pub enum ServiceCommand {
     /// upgrade in place, `ulak service restart` is enough. Nothing
     /// restarts by itself: that would cut somebody's `up` in half.
     Install {
-        /// Write the agent but do not start it now (it starts at your
-        /// next login)
+        /// Write the agent but do not start it now (launchd starts it at
+        /// your next login; systemd only once the unit is enabled)
         #[arg(long)]
         no_start: bool,
     },

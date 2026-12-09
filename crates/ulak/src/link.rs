@@ -1810,31 +1810,65 @@ mod tests {
                 Ok(got)
             }
         }
+        // The command ends with the terminal still holding its last output
+        // and the helper still waiting to send what came before: nothing is
+        // read here while it writes, and it writes until the terminal has
+        // taken nothing for half a second, then says how much went in. A
+        // stall called early only makes it write less; every byte counted
+        // is still owed. The reader must not be what decides when the
+        // command ends: reading 200 KB/s while `head | tr; echo END; touch
+        // done` ran, macOS (Darwin 25.6.0) had 4 to 9 KB unread once `done`
+        // existed, 26 to 47 ms of reading, and under load the answer came
+        // before `done` was seen, in 3 runs of 20.
+        //
+        // Measured on Linux, a helper that stopped reading the terminal at
+        // DRAIN lost the last 10 KB in one run of two. macOS cannot lose
+        // them that way: its kernel holds the command's exit until the
+        // terminal is read (`ps` shows it `E`, exiting, for all of the
+        // pause below), so DRAIN starts only once nothing is left.
+        const FILL: &str = r#"
+import os, select, sys, time
+os.set_blocking(1, False)
+block, wrote, moved = b"x" * 4096, 0, time.monotonic()
+while time.monotonic() - moved < 0.5:
+    try:
+        wrote += os.write(1, block)
+        moved = time.monotonic()
+    except BlockingIOError:
+        select.select([], [1], [], 0.05)
+# A terminal closed while it does not block drops what it holds (macOS).
+os.set_blocking(1, True)
+with open(sys.argv[1] + ".tmp", "w") as said:
+    said.write(str(wrote))
+os.rename(sys.argv[1] + ".tmp", sys.argv[1])
+"#;
         let served = Served::new();
-        let done = served.dir.path().join("done");
+        let count = served.dir.path().join("wrote");
         let stream = greet(&served.socket, GREETING).unwrap();
         let speaker = Speaker::new(&stream).unwrap();
-        // More than the buffers between the command and this reader hold,
-        // so the helper is still waiting to send when the command ends.
-        // Measured on Linux, a helper that stopped reading the terminal at
-        // DRAIN lost the last 10 KB, END with it, in one run of two.
         let line = format!(
-            "head -c 600000 /dev/zero | tr '\\0' x; echo; echo END; touch {}",
-            sh_quote(done.to_str().unwrap())
+            "python3 -c {} {}",
+            sh_quote(FILL),
+            sh_quote(count.to_str().unwrap())
         );
         speaker
             .say(OPEN, &request(&line, Some((24, 80, "dumb".into()))))
             .unwrap();
         speaker.say(STDIN, &[]).unwrap();
+        let until = Instant::now() + Duration::from_secs(30);
+        while !count.exists() {
+            assert!(
+                Instant::now() < until,
+                "the command never said how much it wrote"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let wrote: usize = std::fs::read_to_string(&count).unwrap().parse().unwrap();
+        // Well past link.py's DRAIN of one second.
+        std::thread::sleep(Duration::from_millis(2500));
         let mut reader = Slow(stream, 0);
         let mut out = Vec::new();
-        let mut paused = false;
         let exit = loop {
-            if !paused && done.exists() {
-                // Well past link.py's DRAIN of one second.
-                paused = true;
-                std::thread::sleep(Duration::from_millis(2500));
-            }
             match read_frame(&mut reader).unwrap() {
                 Some((STDOUT, bytes)) => out.extend_from_slice(&bytes),
                 Some((EXIT, payload)) => {
@@ -1844,11 +1878,10 @@ mod tests {
                 None => panic!("the channel closed without an answer"),
             }
         };
-        let seen = String::from_utf8_lossy(&out);
-        assert_eq!(exit["code"], 0);
-        assert!(paused, "the command never finished while being read");
-        assert_eq!(seen.matches('x').count(), 600_000);
-        assert!(seen.contains("END"), "the end of the output was cut");
+        assert_eq!(exit["code"], 0, "{:?}", String::from_utf8_lossy(&out));
+        assert!(wrote > 0, "the command wrote nothing");
+        assert!(out.iter().all(|&b| b == b'x'), "not the command's output");
+        assert_eq!(out.len(), wrote, "the end of the output was cut");
     }
 
     #[test]

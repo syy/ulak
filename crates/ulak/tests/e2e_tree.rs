@@ -686,6 +686,108 @@ fn every_daemon_listing_answers_from_the_remote_daemon() {
     ws.forget_on_server(&server);
 }
 
+/// A daemon command syncs nothing, so a server is all it needs: no
+/// `ulak.toml`, no workspace. Reported against 0.3.1 with `ULAK_HOST` set
+/// and no config file — `ulak docker compose ps` answered from the server
+/// while `ulak docker ps` beside it said "no Ulak workspace … run: ulak
+/// init", the one step a read-only checkout cannot take.
+///
+/// The other half is what must NOT follow from that: reaching the server
+/// mints no workspace namespace and leaves no workspace state, and a
+/// command that syncs files still refuses until a boundary says which
+/// bytes are its own.
+#[test]
+fn a_daemon_command_needs_a_server_and_no_workspace() {
+    let Some(server) = TestServer::shared() else {
+        return;
+    };
+    // `Workspace::new` writes a compose file and no Ulak config at all.
+    let ws = Workspace::new();
+    let version = ["docker", "version", "--format", "{{.Server.Version}}"];
+    let theirs = server_says(&server, "docker version --format '{{.Server.Version}}'");
+
+    let by_variable = ws
+        .ulak(&server)
+        .env("ULAK_HOST", &server.alias)
+        .args(version)
+        .output()
+        .unwrap();
+    let by_flag = ws
+        .ulak(&server)
+        .env_remove("ULAK_HOST")
+        .args(["--host", server.alias.as_str()])
+        .args(version)
+        .output()
+        .unwrap();
+    for (how, out) in [("ULAK_HOST", &by_variable), ("--host", &by_flag)] {
+        assert!(
+            out.status.success(),
+            "`ulak docker version` with {how} and no config file failed with {:?}\nstderr: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            theirs,
+            "with {how} the REMOTE daemon must answer"
+        );
+    }
+    assert_eq!(
+        ws.workspace_namespace(),
+        None,
+        "a command that syncs nothing must not mint a workspace namespace"
+    );
+    assert!(
+        ws.workspace_ids().is_empty(),
+        "…nor leave workspace state behind: {:?}",
+        ws.workspace_ids()
+    );
+
+    // A build carries its context, and nothing here says where that
+    // context's workspace begins. Refused before any ssh.
+    let build = ws
+        .ulak(&server)
+        .env("ULAK_HOST", &server.alias)
+        .args(["docker", "build", "-t", "ulak-e2e-no-workspace", "."])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&build.stderr);
+    assert!(
+        !build.status.success() && said.contains("no Ulak workspace") && said.contains("ulak init"),
+        "a build with no workspace must be refused with the way to make one, got {:?}\n{said}",
+        build.status.code()
+    );
+
+    // Nor does a command that changes the server go to one no workspace
+    // chose: the same `ULAK_HOST` that answers `version` must not remove.
+    let remove = ws
+        .ulak(&server)
+        .env("ULAK_HOST", &server.alias)
+        .args(["docker", "rm", "-f", "ulak-e2e-no-workspace-absent"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&remove.stderr);
+    assert!(
+        !remove.status.success() && said.contains("no Ulak workspace"),
+        "`docker rm` with no workspace must be refused before any ssh, got {:?}\n{said}",
+        remove.status.code()
+    );
+
+    // No server named anywhere: still a refusal, now with both ways out.
+    let nowhere = ws
+        .ulak(&server)
+        .env_remove("ULAK_HOST")
+        .args(version)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&nowhere.stderr);
+    assert!(
+        !nowhere.status.success() && said.contains("ulak init") && said.contains("ULAK_HOST="),
+        "with no server named the refusal must offer `ulak init` and ULAK_HOST, got {:?}\n{said}",
+        nowhere.status.code()
+    );
+}
+
 /// Docker's root shorthands and their nested spellings are ONE command —
 /// that is what the catalog's `alias_of` records, and the only proof of
 /// it that cannot rot is identical output for identical flags.

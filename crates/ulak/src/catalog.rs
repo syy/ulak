@@ -1024,6 +1024,21 @@ impl Resolved {
     }
 }
 
+/// The last word of a daemon command that changes nothing on the server.
+/// A list, not a guess from the route: `rm`, `kill`, `prune` and `rmi`
+/// ride the same routes, and `docker::Remote` lets only these words reach
+/// a server no workspace chose. A new word stays out until it is added.
+const READS: &[&str] = &[
+    "df", "diff", "du", "events", "history", "images", "info", "inspect", "list", "logs", "ls",
+    "port", "ps", "search", "stats", "top", "version",
+];
+
+/// Does this command only read the server it is sent to?
+pub fn only_reads(entry: &Entry) -> bool {
+    matches!(entry.route, Route::Daemon | Route::Stream)
+        && entry.path.last().is_some_and(|word| READS.contains(word))
+}
+
 pub fn find(path: &[&str]) -> Option<&'static Entry> {
     CATALOG.iter().find(|e| e.path == path)
 }
@@ -1787,6 +1802,55 @@ mod tests {
                     || BOTH_A_COMMAND_AND_A_NAMESPACE.contains(&found.path),
                 "{} is a parent, so it must be a family",
                 found.name()
+            );
+        }
+    }
+
+    /// Outside a workspace the server comes from a layer no checkout
+    /// holds, so only a command that changes nothing may go there. The
+    /// words that remove or stop ride the same routes and must stay out,
+    /// under both of Docker's spellings.
+    #[test]
+    fn only_commands_that_change_nothing_count_as_reading() {
+        for path in [
+            &["ps"][..],
+            &["images"],
+            &["version"],
+            &["info"],
+            &["logs"],
+            &["container", "ls"],
+            &["volume", "ls"],
+            &["image", "inspect"],
+            &["system", "df"],
+        ] {
+            let entry = find(path).unwrap_or_else(|| panic!("{path:?} left the catalog"));
+            assert!(only_reads(entry), "{path:?} only reads");
+        }
+        for path in [
+            &["rm"][..],
+            &["rmi"],
+            &["kill"],
+            &["stop"],
+            &["exec"],
+            &["pull"],
+            &["container", "rm"],
+            &["volume", "rm"],
+            &["system", "prune"],
+            &["builder", "prune"],
+            &["build"],
+            &["run"],
+            &["compose"],
+        ] {
+            let entry = find(path).unwrap_or_else(|| panic!("{path:?} left the catalog"));
+            assert!(!only_reads(entry), "{path:?} changes the server");
+        }
+        // Every reading word is in use, so a typo cannot sit in the list.
+        for word in READS {
+            assert!(
+                CATALOG
+                    .iter()
+                    .any(|e| only_reads(e) && e.path.last() == Some(word)),
+                "no daemon command ends in `{word}`"
             );
         }
     }
