@@ -1,6 +1,4 @@
-//! A group the account gains reaches the next command over the link, and
-//! running commands finish. Fixture only: it changes the account as root.
-//! A binary of its own, since a gained group re-logs every link scenario.
+//! Fixture only (changes the account as root); its own binary since a gained group re-logs links.
 
 mod common;
 
@@ -12,7 +10,7 @@ use common::{TestServer, Workspace};
 
 const ACCOUNT: &str = "dev";
 const GROUP: &str = "ulak-e2e-gained";
-/// `python3` is the link's helper. busybox's ps has no `-p`.
+// `python3` is the link's helper. busybox's ps has no `-p`.
 const WHO: &str = "id -Gn; cat /proc/$PPID/comm";
 
 fn link(server: &TestServer, ws: &Workspace, control: &Path, remote: &str) -> Command {

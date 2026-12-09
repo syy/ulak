@@ -1,10 +1,4 @@
-//! The dashboard pictures in `docs/images/`. The real view draws each one
-//! from a made-up server fed through the same messages real answers arrive
-//! as, so a picture cannot show a screen the code no longer draws. Cells
-//! become SVG: text where a font draws it well, shapes for the box, block
-//! and braille glyphs whose fallback fonts would break the grid.
-//!
-//! Regenerate with: ULAK_TEST_WRITE_PICTURES=1 cargo test --bins the_pictures_on_disk
+//! The dashboard pictures in `docs/images/`, drawn by the real view from a made-up server.
 
 use crate::app::tests::{code, driver, key};
 use crate::app::{App, Effect, Here};
@@ -30,7 +24,6 @@ struct Service {
     image: &'static str,
     status: &'static str,
     ports: &'static str,
-    /// CPU percent around which the samples wander, and memory in MiB.
     cpu: f64,
     mib: f64,
 }
@@ -126,16 +119,12 @@ fn container(project: &str, s: &Service, n: usize) -> Container {
     }
 }
 
-/// A triangle wave between 0 and 1, from integers and exactly rounded
-/// arithmetic only: `sin` may differ by an ulp between platforms' maths
-/// libraries, and the pictures must come out byte-identical on every runner.
+// Integer maths only: `sin` may differ by an ulp between platforms' maths libraries.
 fn tri(t: u64, period: u64) -> f64 {
     let phase = (t % period) as f64 / period as f64;
     (phase * 2.0 - 1.0).abs()
 }
 
-/// A wander around `base` with second-to-second noise and the odd burst,
-/// different for each container.
 fn wander(base: f64, i: u64, seed: u64) -> f64 {
     let t = i + seed * 17;
     let wave = 0.5 * tri(t, 23) + 0.3 * tri(t, 9) + 0.2 * tri(t, 61) - 0.5;
@@ -300,8 +289,6 @@ fn server(now: Instant) -> App {
     app
 }
 
-/// What the background service says about this project: kept live, with
-/// two ports forwarded home.
 fn declare(app: &mut App, now: Instant) {
     let desired = Desired {
         schema: crate::intent::SCHEMA,
@@ -345,7 +332,6 @@ fn declare(app: &mut App, now: Instant) {
     );
 }
 
-/// Moves the cursor down until the named container is under it.
 fn select(app: &mut App, name: &str, now: Instant) {
     for _ in 0..40 {
         if let Some(crate::app::Row::Container(i)) = app.selected()
@@ -453,10 +439,7 @@ fn feed_logs(app: &mut App, stream: u64, ids: &[String], containers: &[Container
 
 struct Picture {
     file: &'static str,
-    /// What it shows, for readers who cannot see it.
     alt: &'static str,
-    /// Words the screen must hold, so a fixture that stops reaching its
-    /// screen fails here instead of drawing the wrong one.
     expect: &'static [&'static str],
     width: u16,
     height: u16,
@@ -484,7 +467,6 @@ fn pictures() -> Vec<Picture> {
     let (stream, ids) = opened(&fx);
     let containers = a.containers.clone();
     feed_logs(&mut a, stream, &ids, &containers);
-    // A jump centres its match on the page the view last drew.
     draw(&a, 100, 28);
     a.on_key(key('/'), at);
     for c in "timeout".chars() {
@@ -536,8 +518,6 @@ fn draw(app: &App, width: u16, height: u16) -> Buffer {
     terminal.backend().buffer().clone()
 }
 
-// ─── cells to SVG ───────────────────────────────────────────────────
-
 const CELL_W: f64 = 8.4;
 const CELL_H: f64 = 18.0;
 const FONT: f64 = 14.0;
@@ -545,7 +525,6 @@ const PAD: f64 = 16.0;
 const BAR: f64 = 34.0;
 const BG: &str = "#1e2128";
 const FG: &str = "#d7dae0";
-/// The title bar reads like the terminal it was taken in.
 const CAPTION: &str = "ulak ui — ~/projects/my-app";
 
 fn rgb(color: Color, fallback: &str) -> String {
@@ -592,8 +571,6 @@ fn rgb(color: Color, fallback: &str) -> String {
     }
 }
 
-/// Which way a box-drawing glyph's strokes leave its cell: left, right,
-/// up, down, and whether they are heavy.
 fn strokes(symbol: &str) -> Option<[bool; 5]> {
     Some(match symbol {
         "─" => [true, true, false, false, false],
@@ -632,8 +609,6 @@ fn shape(out: &mut String, symbol: &str, x: f64, y: f64, fill: &str) -> bool {
         let _ = write!(out, r#"<path d="{path}" fill="{fill}"/>"#);
         return true;
     }
-    // Rounded corners: a stroke from each edge it touches, bent through
-    // the middle of the cell.
     let corner = match symbol {
         "╭" => Some(((x + w, cy), (cx, y + h))),
         "╮" => Some(((x, cy), (cx, y + h))),
@@ -700,8 +675,6 @@ fn escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// The colours a cell is drawn in, reversal applied; `None` for a
-/// background the window already paints.
 fn colours(cell: &ratatui::buffer::Cell) -> (String, Option<String>) {
     let reversed = cell.modifier.contains(Modifier::REVERSED);
     let (fg, bg) = if reversed {
@@ -736,8 +709,7 @@ fn text_style(cell: &ratatui::buffer::Cell, fill: &str) -> String {
     style
 }
 
-/// One run of same-styled glyphs on a row, each placed on its own cell so
-/// a font a little wider or narrower than the grid cannot drift.
+// Each glyph on its own cell, so a slightly wider or narrower font cannot drift.
 struct Run {
     class: usize,
     glyphs: Vec<(f64, String)>,
@@ -838,7 +810,6 @@ fn svg(buffer: &Buffer, alt: &str) -> String {
         let _ = write!(out, ".c{i}{{{style}}}");
     }
     out.push_str("</style>");
-    // The window: a rounded frame, a title bar and its three buttons.
     let (right, inner) = (width - 0.5, width - 10.5);
     let _ = write!(
         out,
@@ -882,7 +853,6 @@ fn screen(buffer: &Buffer) -> String {
     out
 }
 
-/// Regenerate with: ULAK_TEST_WRITE_PICTURES=1 cargo test --bins the_pictures_on_disk
 #[test]
 fn the_pictures_on_disk_are_what_the_view_draws() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/images");

@@ -1,10 +1,8 @@
-//! Terminal output helpers and the project-wide error convention:
-//! every user-facing error carries at least one "now do this" suggestion.
+//! User output and errors; every user-facing error carries a "now do this" step.
 
 use std::fmt;
 use std::io::IsTerminal;
 
-/// ANSI styles, empty when stderr is not a terminal.
 pub struct Style {
     pub dim: &'static str,
     pub red: &'static str,
@@ -19,9 +17,7 @@ pub fn style() -> Style {
     styled(std::io::stderr().is_terminal())
 }
 
-/// For report-style output that goes to stdout (doctor tables): color
-/// must key off the stream it lands on, or `ulak doctor > file`
-/// embeds escape codes.
+/// Keyed off stdout, so `ulak doctor > file` embeds no escape codes.
 pub fn style_stdout() -> Style {
     styled(std::io::stdout().is_terminal())
 }
@@ -82,10 +78,7 @@ pub fn dim(msg: &str) {
     eprintln!("{}    {msg}{}", s.dim, s.off);
 }
 
-/// Ask before doing something the user cannot undo. Without a terminal
-/// the answer is NO — a script must never be silently consented for.
-/// Esc/Ctrl-C is also NO, and the caller's error then explains the way
-/// forward, so aborting never loses the guidance.
+/// Without a terminal, and on Esc/Ctrl-C, the answer is NO.
 pub fn confirm(question: &str) -> anyhow::Result<bool> {
     if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
         return Ok(false);
@@ -99,9 +92,7 @@ pub fn confirm(question: &str) -> anyhow::Result<bool> {
     }
 }
 
-/// Ask the user to pick one of `options`, by index. `None` without a
-/// terminal and on Esc/Ctrl-C, like `confirm`: the caller's refusal then
-/// lists the same choices as commands, so declining loses nothing.
+/// `None` without a terminal and on Esc/Ctrl-C, like `confirm`.
 pub fn pick(question: &str, options: &[String]) -> anyhow::Result<Option<usize>> {
     if options.is_empty() || !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
         return Ok(None);
@@ -115,13 +106,6 @@ pub fn pick(question: &str, options: &[String]) -> anyhow::Result<Option<usize>>
     }
 }
 
-/// An error with concrete next steps. Rendered by main as:
-///
-/// ```text
-/// error: <what went wrong>
-///   now: <do this>
-///        <or this>
-/// ```
 #[derive(Debug)]
 pub struct Fail {
     pub msg: String,
@@ -141,9 +125,6 @@ impl Fail {
         self
     }
 
-    /// A step only some callers can offer. One method rather than an
-    /// `if let` at each site: a conditional step written by hand gets
-    /// written once and forgotten at the second dead end beside it.
     pub fn maybe_now(self, step: Option<impl Into<String>>) -> Self {
         match step {
             Some(step) => self.now(step),
@@ -164,9 +145,6 @@ impl fmt::Display for Fail {
 
 impl std::error::Error for Fail {}
 
-/// Shorthand for `Fail::new(format!(…))`. Steps and the conversion to
-/// an error are chained on:
-/// `return Err(fail!("msg {x}").now("step one").into_err())`.
 macro_rules! fail {
     ($($msg:tt)*) => {
         $crate::ui::Fail::new(format!($($msg)*))
@@ -174,13 +152,6 @@ macro_rules! fail {
 }
 pub(crate) use fail;
 
-/// A Fail's message plus its now-steps, flattened onto one line.
-///
-/// For the callers that REPORT rather than exit — doctor's problem list,
-/// and the service, whose warnings are the only voice it has. `{e:#}`
-/// alone silently drops the "now do this" half, which is the half the
-/// project promises: a background process saying what broke and not what
-/// to do about it is how a user ends up living with a dead service.
 pub fn flatten(err: &anyhow::Error) -> String {
     match err.downcast_ref::<Fail>() {
         Some(f) if !f.now.is_empty() => format!("{} — now: {}", f.msg, f.now.join(" · ")),
@@ -188,25 +159,17 @@ pub fn flatten(err: &anyhow::Error) -> String {
     }
 }
 
-/// A machine-readable report on stdout: pretty JSON with every object's
-/// keys sorted, whatever order the struct declares them in, so a script
-/// diffing two runs sees only what changed. No style ever reaches it.
 pub fn print_json(report: &impl serde::Serialize) -> anyhow::Result<()> {
     println!("{}", json_text(report)?);
     Ok(())
 }
 
-/// The text `print_json` writes, apart from the writing. Going through
-/// `serde_json::Value` is what sorts the keys: its map is ordered.
 pub fn json_text(report: &impl serde::Serialize) -> anyhow::Result<String> {
     Ok(serde_json::to_string_pretty(&serde_json::to_value(
         report,
     )?)?)
 }
 
-/// Render any error chain; Fail errors get their "now:" block. Errors
-/// without one (rare internal failures) still get a next step — the
-/// contract is: no dead-end error messages, ever.
 pub fn render_error(err: &anyhow::Error) {
     let s = style();
     eprintln!("{}error{} {err:#}", s.red, s.off);
@@ -229,10 +192,6 @@ pub fn render_error(err: &anyhow::Error) {
     }
 }
 
-// ─── while the dashboard owns the terminal ──────────────────────────
-
-/// Which helper a held message came through, so the dashboard can show
-/// it the way the terminal would have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
     Info,
@@ -243,16 +202,8 @@ pub enum Level {
 
 static HUSHED: std::sync::Mutex<Option<Vec<(Level, String)>>> = std::sync::Mutex::new(None);
 
-/// While this guard lives, `info`, `ok`, `warn` and `dim` hold their
-/// message instead of writing it.
-///
-/// `ulak ui` draws every cell of the screen in raw mode, and a warning
-/// from deep inside the ssh layer — "stopped answering, retrying" —
-/// written there lands on top of the frame and stays until the next full
-/// redraw. Held instead, the dashboard shows it in its own words
-/// (`take_hushed`). Dropping the guard prints whatever is still held, and
-/// the dashboard drops it only after giving the terminal back, so no
-/// warning is ever lost — only moved.
+/// While this lives, `info`/`ok`/`warn`/`dim` hold messages instead of writing over the
+/// dashboard; dropping it prints whatever is still held.
 #[must_use]
 pub struct Hush(());
 
@@ -279,7 +230,6 @@ impl Drop for Hush {
     }
 }
 
-/// Everything held since the last call, oldest first.
 pub fn take_hushed() -> Vec<(Level, String)> {
     HUSHED
         .lock()
@@ -301,8 +251,6 @@ fn hushed(level: Level, msg: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    /// A script diffing two runs must not see keys move: whatever order a
-    /// struct declares, the text is sorted.
     #[test]
     fn json_reports_sort_their_keys_at_every_depth() {
         #[derive(serde::Serialize)]

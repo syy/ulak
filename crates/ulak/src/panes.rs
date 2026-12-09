@@ -1,10 +1,4 @@
 //! Drawing a detail screen: its bar and its logs, inspect and stats panes.
-//!
-//! `detail.rs` keeps what these show. A log that colours itself keeps
-//! its colours (`ansi.rs`); a plain one gets its level words marked
-//! (`levels`), and search matches are marked on top of either. A line
-//! is wrapped or cut on cells, never on bytes. Charts' axes read in
-//! round numbers (`nice_ceiling`, `nice_bytes`).
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -36,7 +30,6 @@ pub(crate) fn detail_bar(f: &mut Frame, area: Rect, app: &App, d: &Detail, hits:
         Span::styled(title, bold()),
         Span::raw("   "),
     ];
-    // The panes come right after the name, so a narrow window keeps them.
     let mut x = area.x + spans.iter().map(|s| s.width()).sum::<usize>() as u16;
     if d.panes().len() > 1 {
         for (i, pane) in d.panes().iter().enumerate() {
@@ -154,18 +147,14 @@ fn logs_pane(f: &mut Frame, area: Rect, logs: &LogView) {
     rows.reverse();
     let mut lines = rows;
     let missing = height.saturating_sub(lines.len());
-    if missing > 0 && i == 0 {
-        // The top of the buffer: say what came before it, if anything.
-        if logs.dropped > 0 {
-            lines.insert(
-                0,
-                Line::styled(format!("  … {} older line(s) dropped", logs.dropped), dim()),
-            );
-        }
+    if missing > 0 && i == 0 && logs.dropped > 0 {
+        lines.insert(
+            0,
+            Line::styled(format!("  … {} older line(s) dropped", logs.dropped), dim()),
+        );
     }
     f.render_widget(Paragraph::new(lines), area);
     scrollbar(f, area, total, bottom.saturating_sub(height.min(bottom)));
-    // Where the stream stands, in the corner, when it is not just live.
     let mut flags: Vec<Span> = Vec::new();
     if let (Some(term), Some((nth, total))) = (&logs.search, logs.tally()) {
         let at = match nth {
@@ -216,7 +205,6 @@ fn log_line(logs: &LogView, line: &crate::detail::LogLine, name_w: usize) -> Lin
     if logs.timestamps
         && let Some(stamp) = &line.stamp
     {
-        // `2026-10-12T21:08:44.039917653Z` → `10-12 21:08:44.039`
         let short = stamp
             .get(5..23)
             .map(|s| s.replace('T', " "))
@@ -224,8 +212,6 @@ fn log_line(logs: &LogView, line: &crate::detail::LogLine, name_w: usize) -> Lin
         spans.push(Span::styled(format!("{short} "), dim()));
     }
     let mut body = crate::ansi::styled(&line.text);
-    // A log that colours itself knows best; a plain one gets its level
-    // word marked, the one thing a reader scans a wall of text for.
     if body.iter().all(|s| s.style == Style::default()) {
         body = levels(body);
     }
@@ -236,8 +222,6 @@ fn log_line(logs: &LogView, line: &crate::detail::LogLine, name_w: usize) -> Lin
     Line::from(spans)
 }
 
-/// Colour the level words of a plain log line: ERROR and its kin red,
-/// WARN yellow. Whole words only, so `terror` stays plain.
 fn levels(spans: Vec<Span<'static>>) -> Vec<Span<'static>> {
     let mut out = Vec::new();
     for span in spans {
@@ -278,8 +262,6 @@ fn levels(spans: Vec<Span<'static>>) -> Vec<Span<'static>> {
     out
 }
 
-/// Mark every case-insensitive occurrence of `term`, keeping the styles
-/// the log itself asked for everywhere else.
 fn highlight(spans: Vec<Span<'static>>, term: &str) -> Vec<Span<'static>> {
     let mark = Style::new().fg(Color::Black).bg(Color::Yellow);
     let needle = term.to_lowercase();
@@ -287,8 +269,7 @@ fn highlight(spans: Vec<Span<'static>>, term: &str) -> Vec<Span<'static>> {
     for span in spans {
         let text = span.content.to_string();
         let lower = text.to_lowercase();
-        // Lowercasing can change byte lengths outside ASCII; only then
-        // fall back to leaving the span as it is.
+        // Lowercasing can change byte lengths outside ASCII; only then leave the span as it is.
         if lower.len() != text.len() {
             out.push(span);
             continue;
@@ -329,7 +310,6 @@ fn inspect_pane(f: &mut Frame, area: Rect, d: &Detail) {
         } else {
             "  docker inspect failed"
         };
-        // Wrapped: the step that fixes it comes last.
         let mut lines = vec![Line::styled(what, Style::new().fg(BAD))];
         lines.extend(
             wrap_words(err, (area.width as usize).saturating_sub(4).max(20))
@@ -378,8 +358,6 @@ fn inspect_pane(f: &mut Frame, area: Rect, d: &Detail) {
     );
 }
 
-/// One line of a container's summary (`app::summary_lines`): a section's
-/// heading, or an entry under it, whose hidden values are dimmed.
 fn summary_line(line: &str) -> Line<'static> {
     if !line.starts_with(' ') {
         return match line.split_once("  ") {
@@ -405,8 +383,6 @@ fn summary_line(line: &str) -> Line<'static> {
     }
 }
 
-/// Colour one line of pretty-printed JSON: keys, strings, numbers and
-/// literals each get their own colour.
 pub fn json_line(line: &str) -> Line<'static> {
     let indent = line.len() - line.trim_start().len();
     let rest = line.trim_start();
@@ -448,7 +424,6 @@ pub fn json_line(line: &str) -> Line<'static> {
     Line::from(spans)
 }
 
-/// Index of the quote closing the string that opens `s`.
 fn closing_quote(s: &str) -> Option<usize> {
     let mut escaped = false;
     for (i, ch) in s.char_indices().skip(1) {
@@ -487,7 +462,6 @@ fn stats_pane(f: &mut Frame, area: Rect, app: &App, d: &Detail) {
     };
     let [charts, numbers] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(2)]).areas(area);
-    // Side by side when there is room for two readable charts.
     let [cpu_area, mem_area] = if charts.width >= 110 {
         Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(charts)
     } else {
@@ -552,8 +526,6 @@ fn stats_pane(f: &mut Frame, area: Rect, app: &App, d: &Detail) {
     f.render_widget(Paragraph::new(lines), numbers);
 }
 
-/// One series over the last two minutes, newest at the right edge, the
-/// way Docker Desktop draws its resource graphs.
 fn chart(
     f: &mut Frame,
     area: Rect,
@@ -608,11 +580,8 @@ fn chart(
     );
 }
 
-/// How many samples a chart's width stands for.
 const HISTORY_SPAN: usize = crate::app::HISTORY;
 
-/// The next 1, 2 or 5 times a power of ten at or above `v`, so an axis
-/// reads in round numbers.
 pub fn nice_ceiling(v: f64) -> f64 {
     if v <= 0.0 || !v.is_finite() {
         return 1.0;
@@ -626,8 +595,6 @@ pub fn nice_ceiling(v: f64) -> f64 {
     10.0 * power
 }
 
-/// The power of two at or above `v`, from 1 MiB: a memory axis reads
-/// 256 MiB, 512 MiB, 1 GiB — the steps memory is sized in.
 pub fn nice_bytes(v: f64) -> f64 {
     let mut top = 1024.0 * 1024.0;
     while top < v && top < 1e18 {
@@ -636,7 +603,6 @@ pub fn nice_bytes(v: f64) -> f64 {
     top
 }
 
-/// Bytes in binary units, short: `688 KiB`, `4.5 MiB`, `1.2 GiB`.
 pub fn bytes(b: f64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut v = b.max(0.0);
@@ -652,7 +618,6 @@ pub fn bytes(b: f64) -> String {
     }
 }
 
-/// `45 s`, `2 min`: how long a run of one-second samples covers.
 fn span_of(samples: usize) -> String {
     if samples < 60 {
         format!("{samples} s")

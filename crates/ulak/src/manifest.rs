@@ -1,17 +1,4 @@
-//! Per-workspace manifest: the identity contract.
-//!
-//! The namespace plus path hash in the workspace layout are LOCATORS; the
-//! manifest carries them alongside the permanent identity (random UUID)
-//! and a deterministic workload identity. Every sync verifies it — two projects can
-//! never silently share one workspace, and a workspace belonging to another
-//! project (a hash collision, or the same compose file under a different
-//! `--project-directory`) is refused instead of overwritten. A MOVED
-//! checkout is not detected: the workspace id is the hash of the client
-//! namespace plus first compose file's absolute path, so the move lands
-//! in a fresh workspace and the old one is simply orphaned. A retry for the
-//! selected project carries its exact invocation. A foreign owner's cleanup
-//! stays checkout-relative because this module does not know that project's
-//! selectors and must not pretend the current project's invocation is theirs.
+//! Per-workspace manifest: a workspace another checkout owns is refused, never overwritten.
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -28,11 +15,8 @@ pub struct Manifest {
     #[serde(default)]
     pub namespace: String,
     pub identity: String,
-    /// The workspace (or Compose project) directory this workspace serves.
     pub local_root: String,
-    /// Layout base: workspace-relative paths equal anchor-relative paths.
-    /// Stored so a widening footprint (a new sibling mount) is DETECTED
-    /// instead of silently re-laying-out the workspace.
+    /// Stored so a widening footprint is detected instead of silently re-laying-out the workspace.
     #[serde(default)]
     pub anchor: String,
     pub host: String,
@@ -40,12 +24,7 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    /// The manifest we would write if the workspace were new.
-    ///
-    /// The UUID is handed in rather than minted here: it has to be the
-    /// one THIS machine remembers for this workspace, or the comparison it
-    /// exists for — "is the workspace on the server still mine?" — would
-    /// compare a fresh random number against itself and always agree.
+    // The UUID is handed in: it must be the one this machine remembers, or the check always agrees.
     pub fn candidate(project: &Project, dest: &str, uuid: String) -> Result<Manifest> {
         Ok(Manifest {
             version: MANIFEST_VERSION,
@@ -62,25 +41,8 @@ impl Manifest {
         })
     }
 
-    /// The existing manifest must belong to US. A mismatch means a hash
-    /// collision or a foreign workspace — mutating it would destroy
-    /// someone else's project.
-    ///
-    /// The CHECKOUT is what owns a workspace, so `local_root` is the
-    /// whole question. `identity` used to be half of it and could not
-    /// stay: a compose project name is docker's answer to one command,
-    /// not a property of a directory, so it legitimately differs between
-    /// two commands on the same tree. Measured — `ulak docker compose -p
-    /// foo up -d` writes the manifest as `foo`, and the `ulak sync`
-    /// after it (a ulak command, with no `-p` to carry) computes the
-    /// directory's own name and was refused entry to its own workspace.
-    /// Requiring them to agree also forbade something docker allows
-    /// outright: two projects from one checkout, `-p a` and `-p b`, over
-    /// the same files.
-    ///
-    /// It stays in the manifest, and in the message below, because it
-    /// answers the question a human reading this error actually has —
-    /// which stack is in there.
+    // The checkout owns a workspace. The Compose project name legitimately differs between
+    // commands on one tree (`-p foo`), so it is reported, never compared.
     pub fn verify_owner(&self, candidate: &Manifest, clean: &str, sync: &str) -> Result<()> {
         if self.namespace == candidate.namespace && self.local_root == candidate.local_root {
             return Ok(());
@@ -130,12 +92,8 @@ mod tests {
         assert!(verify(m("a-1", "/x"), m("a-1", "/x")).is_ok());
         let err = verify(m("a-1", "/x"), m("a-2", "/y")).unwrap_err();
         assert!(err.to_string().contains("DIFFERENT project"));
-        // A different CHECKOUT is a different owner…
         let err = verify(m("same", "/x"), m("same", "/y")).unwrap_err();
         assert!(err.to_string().contains("DIFFERENT project"));
-        // …and a different project name over the same checkout is not.
-        // `ulak sync` after `compose -p foo up -d` is that case, and so
-        // is the `-p a` / `-p b` pair docker allows from one directory.
         assert!(verify(m("foo", "/x"), m("stack", "/x")).is_ok());
 
         let mut other_namespace = m("foo", "/x");

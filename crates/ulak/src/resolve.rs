@@ -1,28 +1,3 @@
-//! Conflict resolution: which copy a person chose to keep, and taking it.
-//!
-//! A person settles a held conflict by naming the copy to keep
-//! (`ulak sync --keep-local/--keep-remote`, `Resolve`), and only then is
-//! one chosen. `take_sides` judges every name before either leg moves a
-//! byte and refuses the lot if one has not diverged on this survey (both
-//! copies moved since they last agreed, or none is on record): any other
-//! file already has a direction, and a deletion on either end is never a
-//! conflict. A kept local copy goes through the one push with the
-//! server copy AS SURVEYED standing in for its ancestor
-//! (`Survey::overwrite`), so over the persistent channel it is guarded,
-//! claimed and recorded like any send, and held again if the server
-//! moved since (a lost or unavailable channel holds it rather than
-//! downgrading to unguarded rsync; files that do not fit the channel,
-//! such as > 1 MiB, still go via rsync with its concurrent-edit limit).
-//! The stand-in is never written to the common record. A kept server copy comes home over the
-//! channel alone and lands under the survey's local stamp (`take_theirs`);
-//! the pull's `--update` would silently keep a newer local edit. Either
-//! way the record advances only on a receipt or an observed agreement,
-//! and a name it did not reach fails the command after the sync.
-//!
-//! A resolution is refused rather than previewed (`dry_run_refusal`):
-//! choosing a copy changes both ends, which a dry run must not do.
-//! sync.rs owns the survey and the push these choices feed.
-
 use anyhow::Result;
 
 use crate::config::Project;
@@ -32,11 +7,6 @@ use crate::sync::{Sent, Survey, channel_send};
 use crate::ui::{self, fail};
 use crate::walk;
 
-/// The conflicts a person settled by naming the copy to keep:
-/// `ulak sync --keep-local PATH` and `--keep-remote PATH`. Each name is
-/// anchor-relative, as the conflict warning and `ulak status` print it.
-/// Built only by `resolution`, so every name is normalized and no name
-/// is on both sides.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Resolve {
     local: std::collections::BTreeSet<String>,
@@ -47,8 +17,6 @@ pub(crate) const KEEP_LOCAL: &str = "--keep-local";
 
 pub(crate) const KEEP_REMOTE: &str = "--keep-remote";
 
-/// The flags as typed, checked before anything connects: relative names
-/// inside the project, one side per name, and never a preview.
 pub fn resolution(keep_local: &[String], keep_remote: &[String], dry_run: bool) -> Result<Resolve> {
     let mut resolve = Resolve::default();
     for raw in keep_local {
@@ -73,8 +41,6 @@ pub fn resolution(keep_local: &[String], keep_remote: &[String], dry_run: bool) 
     Ok(resolve)
 }
 
-/// A resolution changes both copies of a file, which a preview must not
-/// do and cannot show truthfully.
 pub(crate) fn dry_run_refusal(flag: &str) -> anyhow::Error {
     fail!("{flag} cannot be combined with --dry-run: choosing a copy is not previewed")
         .now("preview the rest of the sync with ulak sync --dry-run")
@@ -84,16 +50,12 @@ pub(crate) fn dry_run_refusal(flag: &str) -> anyhow::Error {
         .into_err()
 }
 
-/// One typed name, spelled the way the survey keys it: `./a//b/` is
-/// `a/b`. Absolute names and `..` are refused rather than resolved
-/// against the working directory, because the name a conflict warning
-/// prints is relative to the synchronized root, not to where it is typed.
+// Relative to the synchronized root, not the cwd: absolute names and `..` are refused.
 fn conflict_name(flag: &str, raw: &str) -> Result<String> {
     use std::path::Component;
     let mut parts = Vec::new();
     for component in std::path::Path::new(raw).components() {
         match component {
-            // Typed as a String, so every part is UTF-8 already.
             Component::Normal(part) => parts.push(part.to_str().unwrap_or_default().to_owned()),
             Component::CurDir => {}
             Component::RootDir | Component::Prefix(_) => {
@@ -121,7 +83,6 @@ impl Resolve {
         self.local.is_empty() && self.remote.is_empty()
     }
 
-    /// The flag a refusal quotes: whichever was typed.
     pub(crate) fn flag(&self) -> &'static str {
         if self.local.is_empty() {
             KEEP_REMOTE
@@ -130,7 +91,6 @@ impl Resolve {
         }
     }
 
-    /// Every name with the flag that named it, in sorted order.
     fn named(&self) -> impl Iterator<Item = (&String, &'static str)> {
         self.local
             .iter()
@@ -138,8 +98,6 @@ impl Resolve {
             .chain(self.remote.iter().map(|p| (p, KEEP_REMOTE)))
     }
 
-    /// A `[sync] protect` path is the server's alone: never sent, never
-    /// brought home, so it can never be a conflict to settle.
     pub(crate) fn refuse_protected(&self, protect: &[String]) -> Result<()> {
         for (p, flag) in self.named() {
             if walk::protected(protect, p) {
@@ -152,11 +110,7 @@ impl Resolve {
         Ok(())
     }
 
-    /// The names whose conflict this sync settled, said by name; the
-    /// rest are returned. Settled means recorded: the common record holds
-    /// exactly the server copy the survey now knows, which only a
-    /// confirmed send, a confirmed landing or an observed agreement
-    /// writes (a conflict starts with the server copy away from the record).
+    // Settled means recorded: only a confirmed send, landing or observed agreement writes it.
     pub(crate) fn settled(&self, survey: &Survey, quiet: bool) -> Vec<String> {
         let mut unresolved = Vec::new();
         for (p, flag) in self.named() {
@@ -207,18 +161,10 @@ impl Resolve {
     }
 }
 
-/// Whether a side may be chosen for a name: both copies exist, differ,
-/// and neither is the content they last agreed on — both moved since, or
-/// none is on record. That is every conflict the push holds, and also a
-/// divergence without history that `[sync] no_history = "send"` would
-/// settle for the local copy. Anything else has a direction already,
-/// and `unchosen` says which.
 fn diverged(base: Option<&String>, local: &String, remote: &String) -> bool {
     local != remote && base != Some(local) && base != Some(remote)
 }
 
-/// The refusal for a name that is not diverged, saying what a plain sync
-/// does with it, so the way out never undoes the copy that was asked for.
 fn unchosen(flag: &str, p: &str, base: Option<&String>, local: &String) -> anyhow::Error {
     let plain = if base == Some(local) {
         "only the server changed it, so ulak sync without the flag brings the server's copy home"
@@ -231,22 +177,8 @@ fn unchosen(flag: &str, p: &str, base: Option<&String>, local: &String) -> anyho
         .into_err()
 }
 
-/// Settle the conflicts a person named, before either leg moves a byte.
-///
-/// Every name is judged first and one that is not a conflict refuses the
-/// whole sync: a typo must not resolve half the list, and an unconflicted
-/// file never needs a side chosen. A deletion on either end is never a
-/// conflict (module header): the server's edit already wins over a local
-/// deletion, and a pull never deletes a local file.
-///
-/// `--keep-local` names go into `Survey::overwrite`, so the ONE push
-/// (`push_and_claim`) sends them guarded on the server copy as surveyed:
-/// claimed, receipted and recorded like any other send, and held again if
-/// the server moved since. `--keep-remote` names come home here, over the
-/// channel only, and land through `stream::land` under the stamp the
-/// survey read the local copy at. The pull's rsync refresh carries
-/// `--update`, which would quietly keep a newer local edit, so it is not
-/// a way home for a choice.
+// --keep-remote comes home over the channel only: the pull's rsync `--update` would keep
+// a newer local edit.
 pub(crate) fn take_sides(
     project: &Project,
     fp: &Footprint,
@@ -307,11 +239,7 @@ pub(crate) fn take_sides(
     Ok(())
 }
 
-/// Bring the server's copy of each conflicted name home, over the channel
-/// alone (`take_sides`). A copy lands only while the server still holds
-/// what the survey read and the local file still carries the survey's
-/// stamp; either moving leaves both copies and the name unresolved. A
-/// batch the channel cannot carry fails before anything lands.
+// Lands only while the server holds what was surveyed and the local stamp is unchanged.
 fn take_theirs(
     project: &Project,
     fp: &Footprint,

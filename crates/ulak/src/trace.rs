@@ -1,42 +1,4 @@
-//! `buildx history trace`: a build's trace viewer, served on the server
-//! and brought home on the same port.
-//!
-//! What the command does was read from Buildx 0.37.2's source
-//! (`commands/history/trace.go`); `--help` on that client agrees on every
-//! flag. It loads the record's trace from the builder, then picks one of
-//! two behaviours:
-//!
-//! * **Print.** With no `--compare` and a stdout that is not a console it
-//!   writes the trace as Jaeger JSON and exits. That is an ordinary
-//!   daemon call, so it is forwarded with no pty — which is also what
-//!   keeps the far side's stdout from being a console.
-//! * **Serve.** Otherwise it listens on `--addr` (default
-//!   `127.0.0.1:0`), prints `Trace available at http://ADDR/trace/ID`,
-//!   tries to open a browser on THAT machine, and serves until
-//!   interrupted. Forwarded bare, the port is on the server's loopback
-//!   and the URL opens nothing here.
-//!
-//! Serve mode therefore runs on its own ssh connection carrying one
-//! forward, `127.0.0.1:P → 127.0.0.1:P`, with `--addr 127.0.0.1:P` given
-//! to Buildx. One number on both ends is what makes the URL Buildx prints
-//! true on this machine without rewriting its output, and a port already
-//! taken on either end fails out loud: `ExitOnForwardFailure` here, a
-//! bind error from Buildx there.
-//!
-//! The connection is `direct_command`, never the shared master: a
-//! forward handed to the master outlives this process (`forward.rs`
-//! says how long). It always gets a pty (`-tt`), for two reasons. Without
-//! `--compare` the far side must see a console or it prints instead of
-//! serving. And a pty is what ties the viewer to this connection: when
-//! ssh goes, sshd hangs the pty up and Buildx dies of SIGHUP, where a
-//! viewer started on a plain channel would keep its port until someone
-//! found it. That lifetime is read from sshd and Go's signal defaults,
-//! not measured end to end on a server.
-//!
-//! `--addr` naming any other host is refused: the only address Ulak can
-//! bring home is the server's loopback, and a public bind is not
-//! something to do on someone's behalf. `--compare` names a second build
-//! RECORD, not a file, and travels untouched.
+//! `buildx history trace`: serve the viewer on the server and forward the same port home.
 
 use std::io::IsTerminal;
 use std::net::TcpListener;
@@ -49,7 +11,6 @@ use crate::catalog::Resolved;
 use crate::docker::{Remote, Tty, remote_line, status_code, stdin_when};
 use crate::ui::{self, fail};
 
-/// `docker buildx history trace --help`, Buildx 0.37.2.
 const TRACE: Grammar = Grammar {
     values: &[("--addr", None), ("--builder", None), ("--compare", None)],
     switches: &[("--debug", Some('D')), ("--help", Some('h'))],
@@ -57,17 +18,12 @@ const TRACE: Grammar = Grammar {
 
 const LOOPBACK: &str = "127.0.0.1";
 
-/// What Buildx will do with this invocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// Write the trace as JSON on stdout and exit.
     Print,
-    /// Serve the viewer until interrupted.
     Serve,
 }
 
-/// Buildx's own choice, made on this machine's behalf: it serves when
-/// it has something to compare or a console to show a URL on.
 pub fn mode(compare: bool, stdout_is_a_terminal: bool) -> Mode {
     if compare || stdout_is_a_terminal {
         Mode::Serve
@@ -101,14 +57,14 @@ pub fn run(resolved: &Resolved) -> Result<ExitCode> {
         remote.ssh.dest
     ));
     let (line, redacted) = remote_line(&args, None, &[]);
+    // Not the master, whose forwards outlive us. `-tt`: Buildx serves only to a console,
+    // and sshd's hangup of the pty ends the viewer with this connection.
     let mut cmd = remote.ssh.direct_command();
     cmd.args(["-tt", "-o", "ExitOnForwardFailure=yes", "-L"])
         .arg(format!("{LOOPBACK}:{port}:{LOOPBACK}:{port}"))
         .arg("--")
         .arg(&remote.ssh.dest)
         .arg(&line);
-    // A terminal's stdin carries the Ctrl-C that stops the viewer; a
-    // piped one belongs to whatever reads it next.
     cmd.stdin(stdin_when(false));
     let status = cmd
         .status()
@@ -117,10 +73,7 @@ pub fn run(resolved: &Resolved) -> Result<ExitCode> {
     status_code(status)
 }
 
-/// The argv for serve mode and the port it serves on: the user's own
-/// `--addr 127.0.0.1:N` kept, a `:0` given a real number, and none at all
-/// given one — inserted before every other argument, so a `--` or a REF
-/// cannot swallow it.
+// Inserted before every other argument, so a `--` or a REF cannot swallow it.
 fn serve_args(
     argv: &[String],
     tail_start: usize,
@@ -163,8 +116,7 @@ fn serve_args(
     Ok((args, port))
 }
 
-/// A port free on this machine's loopback right now. The window between
-/// here and ssh binding it is a race ssh loses out loud.
+// The window until ssh binds it is a race ssh loses out loud (`ExitOnForwardFailure`).
 fn free_port() -> Result<u16> {
     let listener = TcpListener::bind((LOOPBACK, 0)).context("cannot find a free local port")?;
     Ok(listener.local_addr()?.port())

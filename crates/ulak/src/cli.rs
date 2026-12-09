@@ -299,8 +299,7 @@ pub enum Command {
         command: VolumeCommand,
     },
 
-    // Keep routing in catalog: the old clap variants left 316 of Docker's 327
-    // command paths unreachable. catalog::tests pins this count.
+    // Routing lives in catalog: 316 of Docker's 327 command paths; catalog::tests pins the count.
     /// Run a supported Docker command on the configured server
     ///
     /// Use `ulak docker --help` to see the supported command tree.
@@ -519,8 +518,6 @@ mod tests {
 
     #[test]
     fn globals_before_the_command_are_ours() {
-        // The shape a large monorepo actually uses: many compose files,
-        // none of them named compose.yaml.
         let cli = parse(&[
             "-f",
             "compose.base.yaml",
@@ -554,9 +551,6 @@ mod tests {
 
     #[test]
     fn a_flag_after_the_command_belongs_to_the_command() {
-        // `logs -f` is FOLLOW, not a file — the trap that makes wrapping
-        // a CLI dangerous. Same rule compose itself uses: globals come
-        // first, everything after the command is the command's.
         let cli = parse(&["docker", "compose", "logs", "-f", "web"]);
         assert!(cli.file.is_empty(), "-f after the command is not a file");
         assert!(cli.globals().is_empty());
@@ -568,8 +562,6 @@ mod tests {
 
     #[test]
     fn docker_argv_reaches_the_catalog_untouched() {
-        // Nothing between the user and Docker's own parser: clap must
-        // not eat `-t`, `-f`, `--filter` or a bare `.`.
         assert_eq!(
             docker_argv(&["docker", "build", "-t", "demo", "."]),
             vec!["build", "-t", "demo", "."]
@@ -590,8 +582,6 @@ mod tests {
 
     #[test]
     fn the_commands_the_old_enum_never_had_now_arrive() {
-        // Every one of these used to die at clap with "unrecognized
-        // subcommand" before reaching any routing decision at all.
         for argv in [
             vec!["docker", "exec", "-it", "web", "sh"],
             vec!["docker", "logs", "-f", "--tail", "50", "api"],
@@ -621,8 +611,6 @@ mod tests {
 
     #[test]
     fn ulaks_own_commands_take_them_too() {
-        // Without this, a repo with non-standard names has no way in:
-        // `init` and `doctor` could not find a project at all.
         for cmd in ["init", "doctor", "sync", "status"] {
             let cli = parse(&["-f", "compose.dev.yaml", cmd]);
             assert_eq!(
@@ -950,7 +938,6 @@ mod tests {
         );
         assert_eq!(parse(&["doctor"]).host(), Ok(None));
 
-        // `init <host>` stays positional; `init --host` is the same line.
         let Command::Init { host, host_flag } = parse(&["init", "me@box"]).command else {
             panic!("expected init");
         };
@@ -963,7 +950,6 @@ mod tests {
         assert_eq!(host, None);
         assert!(Cli::try_parse_from(["ulak", "init", "a", "--host", "b"]).is_err());
 
-        // After any other command it is that command's business, not ours.
         assert!(Cli::try_parse_from(["ulak", "status", "--host", "box"]).is_err());
         assert!(Cli::try_parse_from(["ulak", "--host"]).is_err());
         Cli::command().debug_assert();
@@ -1002,8 +988,6 @@ mod tests {
         );
         assert_eq!(cli.globals(), vec!["--profile", "dev"]);
 
-        // After a command it is that command's business, not ours, and
-        // after `ulak docker` Docker's argv is never read for it.
         assert!(Cli::try_parse_from(["ulak", "status", "--server-profile", "gpu"]).is_err());
         assert!(Cli::try_parse_from(["ulak", "--server-profile"]).is_err());
         assert_eq!(

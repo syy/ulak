@@ -1,27 +1,4 @@
-//! What the server's Docker Engine holds, read for the dashboard in ONE
-//! bounded round trip.
-//!
-//! `ulak ui` is a window onto a daemon somewhere else, so every refresh
-//! costs a connection's latency. One script answers every question the
-//! current screen asks; `Want` leaves out the sections nobody is looking
-//! at, because `docker system df` and `docker info` are the slow ones.
-//! Each section opens with a marker line, as in `commands::status`.
-//!
-//! Formats are explicit `{{json …}}` fields, never the display table and
-//! never `.Labels`: that one is a comma-joined string whose values may
-//! hold commas themselves (see `compose::label_format`), so each Compose
-//! label is asked for by name. `.HealthStatus` is deliberately absent —
-//! Docker 29 has it and older engines fail the whole template on it —
-//! and health is read off `.Status`, which every engine prints.
-//!
-//! A section folds stderr into stdout. Every line that is not a JSON
-//! object is therefore the engine's own complaint and lands in
-//! `Snapshot::trouble` verbatim, so "permission denied … docker.sock"
-//! reaches the screen as Docker said it.
-//!
-//! The live feeds have parsers here too: `docker stats` lines (after
-//! `ansi::strip`), `docker events` lines, and the timestamp `docker logs
-//! --timestamps` puts in front of every line.
+//! What the server's Docker Engine holds, read for the dashboard in one bounded round trip.
 
 use serde::Deserialize;
 
@@ -31,7 +8,6 @@ use crate::ssh::sh_quote;
 const MARK: &str = "==ULAK:";
 const NO_ENGINE: &str = "ULAK_NO_ENGINE";
 
-/// Which optional sections one round asks for. Containers always come.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Want {
     pub images: bool,
@@ -63,8 +39,6 @@ impl Want {
     }
 }
 
-/// One answer. `None` sections were not asked for this round, which is
-/// different from an empty list: the screen keeps what it had.
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
     pub containers: Vec<Container>,
@@ -74,9 +48,7 @@ pub struct Snapshot {
     pub info: Option<Info>,
     pub disk: Option<Disk>,
     pub usage: Option<Vec<Usage>>,
-    /// False when `docker` itself is missing or would not run at all.
     pub engine: bool,
-    /// What the engine said instead of an answer, line by line.
     pub trouble: Vec<String>,
 }
 
@@ -100,7 +72,6 @@ pub struct Container {
     pub workdir: String,
 }
 
-/// How a row should read at a glance: the colour of its dot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
     Good,
@@ -129,8 +100,6 @@ impl Container {
         self.state == "paused"
     }
 
-    /// Read off `.Status`, which every engine prints: `Up 3 minutes
-    /// (healthy)`, `(unhealthy)`, `(health: starting)`.
     pub fn health(&self) -> Option<Health> {
         if self.status.contains("(healthy)") {
             Some(Health::Healthy)
@@ -143,7 +112,6 @@ impl Container {
         }
     }
 
-    /// `Exited (137) 2 minutes ago` → 137.
     pub fn exit_code(&self) -> Option<i32> {
         let rest = self.status.strip_prefix("Exited (")?;
         rest.split(')').next()?.parse().ok()
@@ -166,21 +134,15 @@ impl Container {
         }
     }
 
-    /// Whether it is attached to network `name`. `.Networks` is Docker's
-    /// display join of the names with ",", and a name may itself hold one
-    /// (`docker network create 'a,b'` succeeds on 29.6.2), so the string
-    /// cannot be split; the name is matched as a whole delimited run.
+    // `.Networks` is a display join on "," and a name may hold one, so match a delimited run.
     pub fn on_network(&self, name: &str) -> bool {
         !name.is_empty() && format!(",{},", self.networks).contains(&format!(",{name},"))
     }
 
-    /// A Compose `run` container, which `down` and the service ignore.
     pub fn oneoff(&self) -> bool {
         self.oneoff.eq_ignore_ascii_case("true")
     }
 
-    /// Whether this container was created from `image`, by the name it
-    /// was given (`nginx` means `nginx:latest`) or by id.
     pub fn uses(&self, image: &Image) -> bool {
         let wanted = self.image.as_str();
         if image.id.is_empty() {
@@ -222,7 +184,6 @@ pub struct Image {
 }
 
 impl Image {
-    /// `repo:tag`, or the short id for an image nothing names.
     pub fn reference(&self) -> String {
         if self.repository.is_empty() || self.repository == "<none>" {
             return self.short_id().to_string();
@@ -250,14 +211,12 @@ pub struct Volume {
     pub scope: String,
     pub mountpoint: String,
     pub project: String,
-    /// Filled from the `dangling=true` section, not from Docker's JSON.
     #[serde(skip)]
     pub unused: bool,
 }
 
 impl Volume {
-    /// Anonymous volumes are named by a 64-hex id. Their label carries an
-    /// empty value, which `.Label` cannot tell from an absent one.
+    // Their label carries an empty value, which `.Label` cannot tell from an absent one.
     pub fn anonymous(&self) -> bool {
         self.name.len() == 64 && self.name.chars().all(|c| c.is_ascii_hexdigit())
     }
@@ -280,7 +239,6 @@ impl Network {
         short(&self.id)
     }
 
-    /// Docker's own three, which cannot be removed.
     pub fn builtin(&self) -> bool {
         matches!(self.name.as_str(), "bridge" | "host" | "none")
     }
@@ -299,7 +257,6 @@ pub struct Info {
     pub containers: u64,
 }
 
-/// The filesystem Docker keeps its data on, in KiB.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Disk {
     pub total_kb: u64,
@@ -308,26 +265,17 @@ pub struct Disk {
 }
 
 impl Disk {
-    /// Under 10 GiB free, or under a tenth of the filesystem: about where
-    /// a few image builds or pulls start failing with ENOSPC. The header
-    /// and the Ulak tab both warn from this one answer.
     pub fn low(&self) -> bool {
         const FLOOR_KB: u64 = 10 * 1024 * 1024;
         self.free_kb < FLOOR_KB || (self.total_kb > 0 && self.free_kb < self.total_kb / 10)
     }
 }
 
-/// What a person reads first in a container's `docker inspect`: where
-/// its ports are published, what is mounted where, and which variables
-/// it was handed. Every field is read null-tolerant, since Docker's API
-/// types these as nullable (an exposed but unpublished port's bindings,
-/// `Mounts`, `Config.Env`); not yet measured against a live engine here.
+// Every field is read null-tolerant: Docker's API types them as nullable.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Inspected {
-    /// `80/tcp` and the host addresses it is published on, sorted by port.
     pub ports: Vec<(String, Vec<String>)>,
     pub mounts: Vec<Mount>,
-    /// `KEY=VALUE` as Docker holds them, sorted by key.
     pub env: Vec<String>,
 }
 
@@ -391,10 +339,7 @@ struct RawHostConfig {
     bindings: Option<Bindings>,
 }
 
-/// `docker inspect --type container` output: a one-element array. A
-/// stopped container has no `NetworkSettings.Ports`, so what it asked to
-/// publish (`HostConfig.PortBindings`) stands in. `None` when the text is
-/// not one container's inspect.
+// A stopped container has no `NetworkSettings.Ports`; `HostConfig.PortBindings` stands in.
 pub fn parse_inspected(text: &str) -> Option<Inspected> {
     let mut all: Vec<RawInspect> = serde_json::from_str(text).ok()?;
     if all.len() != 1 {
@@ -415,7 +360,6 @@ pub fn parse_inspected(text: &str) -> Option<Inspected> {
                 .into_iter()
                 .filter(|b| !b.host_port.is_empty())
                 .map(|b| match b.host_ip.as_str() {
-                    // Every address, v4 and v6 alike: one port to a reader.
                     "" | "0.0.0.0" | "::" => b.host_port,
                     ip if ip.contains(':') => format!("[{ip}]:{}", b.host_port),
                     ip => format!("{ip}:{}", b.host_port),
@@ -437,7 +381,6 @@ pub fn parse_inspected(text: &str) -> Option<Inspected> {
     Some(Inspected { ports, mounts, env })
 }
 
-/// One row of `docker system df`.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Usage {
@@ -453,15 +396,12 @@ pub struct Usage {
     pub reclaimable: String,
 }
 
-/// A sample from the `docker stats` stream.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Stat {
-    /// Docker's 12-character id; match with `Container::id.starts_with`.
     pub id: String,
     pub name: String,
     pub cpu: f64,
     pub mem: f64,
-    /// Memory in use, in bytes: the left half of `mem_usage`.
     pub mem_bytes: f64,
     pub mem_usage: String,
     pub net_io: String,
@@ -490,7 +430,6 @@ struct RawStat {
     pids: String,
 }
 
-/// One `docker events` record, reduced to what the dashboard acts on.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Event {
     pub kind: String,
@@ -521,7 +460,6 @@ struct RawActor {
     attributes: std::collections::BTreeMap<String, String>,
 }
 
-/// What an event says about the world, for the screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Notice {
     Bad(String),
@@ -529,12 +467,7 @@ pub enum Notice {
 }
 
 impl Event {
-    /// The sections an event makes stale, or `None` for the chatter.
-    ///
-    /// A healthcheck is an `exec_create`/`exec_start`/`exec_die` triple
-    /// every interval per container, and `attach`, `top`, `mount` and
-    /// network `connect` say nothing a row shows. Refreshing on those
-    /// would turn the event feed into a polling loop with extra steps.
+    // Healthchecks emit `exec_*` every interval; refreshing on chatter would make a poll loop.
     pub fn stale(&self) -> Option<Want> {
         let action = self.action.split(':').next().unwrap_or_default();
         match self.kind.as_str() {
@@ -555,7 +488,6 @@ impl Event {
                     | "update"
             )
             .then(|| Want {
-                // `images` counts in-use; a destroyed container frees one.
                 images: matches!(action, "create" | "destroy"),
                 volumes: matches!(action, "create" | "destroy"),
                 ..Want::default()
@@ -584,8 +516,6 @@ impl Event {
         }
     }
 
-    /// The events worth a toast: a container that stopped on its own
-    /// terms, ran out of memory, or failed its healthcheck.
     pub fn notice(&self) -> Option<Notice> {
         if self.kind != "container" {
             return None;
@@ -598,8 +528,7 @@ impl Event {
         match self.action.as_str() {
             "die" => match self.exit_code {
                 Some(0) | None => None,
-                // 137/143 after a `stop` are the stop itself, and the stop
-                // already said so; anything else is the container's own.
+                // 137/143 after a `stop` are the stop itself, which already said so.
                 Some(137) | Some(143) => None,
                 Some(code) => Some(Notice::Bad(format!("{who} exited with code {code}"))),
             },
@@ -611,10 +540,8 @@ impl Event {
     }
 }
 
-// ─── the round trip ─────────────────────────────────────────────────
-
-/// One JSON object per row: `(key, template field)` pairs, then
-/// `(key, label)` pairs read with `.Label`, which Docker JSON-escapes.
+// Labels asked by name: `.Labels` joins values that may hold commas. No `.HealthStatus`:
+// engines before Docker 29 fail the whole template on it.
 fn object_format(fields: &[(&str, &str)], labels: &[(&str, &str)]) -> String {
     let mut parts: Vec<String> = fields
         .iter()
@@ -686,8 +613,6 @@ fn info_format() -> String {
         .to_string()
 }
 
-/// The script for one round. Read-only by construction: every line is a
-/// listing, and the audit trail records it whole (`Ssh::probe`).
 pub fn script(want: Want) -> String {
     let json = sh_quote("{{json .}}");
     let mut s = format!(
@@ -729,7 +654,6 @@ pub fn script(want: Want) -> String {
     s
 }
 
-/// Read one round's output back into a snapshot.
 pub fn parse(text: &str) -> Snapshot {
     let mut snap = Snapshot {
         engine: true,
@@ -828,7 +752,6 @@ fn push_opt<T: for<'de> Deserialize<'de>>(
     }
 }
 
-/// `Filesystem 1024-blocks Used Available Capacity Mounted-on`, POSIX `-P`.
 fn parse_df(line: &str) -> Option<Disk> {
     let fields: Vec<&str> = line.split_whitespace().collect();
     let num = |i: usize| fields.get(i)?.parse::<u64>().ok();
@@ -839,8 +762,6 @@ fn parse_df(line: &str) -> Option<Disk> {
     })
 }
 
-/// Every stats sample in a chunk of the stream. A frame repeats each
-/// container once; later samples in the same chunk win at the caller.
 pub fn parse_stats(chunk: &str) -> Vec<Stat> {
     chunk
         .lines()
@@ -867,8 +788,7 @@ pub fn parse_stats(chunk: &str) -> Vec<Stat> {
         .collect()
 }
 
-/// A size as Docker prints it, in bytes: `688KiB`, `4.5MiB` (binary,
-/// memory) or `1.43kB`, `126B` (decimal, I/O) — go-units' two spellings.
+// go-units' two spellings: binary for memory (`4.5MiB`), decimal for I/O (`1.43kB`).
 pub fn size(raw: &str) -> Option<f64> {
     let raw = raw.trim();
     let at = raw.find(|c: char| !(c.is_ascii_digit() || c == '.'))?;
@@ -889,7 +809,6 @@ pub fn size(raw: &str) -> Option<f64> {
     Some(n * scale)
 }
 
-/// `"12.34%"` → 12.34; `"--"` (a container that is not running) → 0.
 fn percent(raw: &str) -> f64 {
     raw.trim()
         .trim_end_matches('%')
@@ -912,10 +831,7 @@ pub fn parse_event(line: &str) -> Option<Event> {
     })
 }
 
-/// `docker logs --timestamps` puts an RFC 3339 stamp with fixed
-/// nanoseconds in front of every line (`2026-10-12T21:08:44.039917653Z`,
-/// measured on 29.6.2). Fixed width is what lets two containers' lines be
-/// merged by comparing the strings.
+// Fixed-width RFC 3339 nanosecond stamps let two containers' lines merge by string order.
 pub fn split_timestamp(line: &str) -> (Option<&str>, &str) {
     let Some((stamp, rest)) = line.split_once(' ') else {
         return (None, line);
@@ -941,8 +857,6 @@ fn short(id: &str) -> &str {
 mod tests {
     use super::*;
 
-    /// One real row from Docker 29.6.2 for each section, as the script
-    /// asks for it.
     const ROUND: &str = r#"==ULAK:ps==
 {"id":"50ac9ff6d76cd2a10abb1e73478b54d886186353af2ccb90bbd543a094f40dd0","name":"ulak-tui-probe-web","image":"nginx:alpine","command":"\"/docker-entrypoint.sh nginx -g 'daemon off;'\"","state":"running","status":"Up 3 minutes (healthy)","ports":"127.0.0.1:18080->80/tcp","created":"2026-10-12 21:08:25 +0000 UTC","networks":"bridge","mounts":"","project":"demo","service":"web","number":"1","oneoff":"False","workdir":"/home/u/.ulak/workspaces/n/abc/demo"}
 {"id":"aaaaaaaaaaaa1111","name":"lonely","image":"busybox","command":"sh","state":"exited","status":"Exited (1) 2 minutes ago","ports":"","created":"","networks":"","mounts":"","project":"","service":"","number":"","oneoff":"","workdir":""}
@@ -1002,8 +916,6 @@ mod tests {
         assert_eq!(snap.usage.unwrap()[0].reclaimable, "5.878GB (80%)");
     }
 
-    /// A section that was not asked for stays `None`, so the screen keeps
-    /// the list it had instead of showing an empty one.
     #[test]
     fn a_section_nobody_asked_for_is_absent_not_empty() {
         let snap = parse("==ULAK:ps==\n");
@@ -1041,8 +953,6 @@ mod tests {
         ] {
             assert!(full.contains(needle), "missing {needle}:\n{full}");
         }
-        // Each template must be one valid JSON object once Docker fills
-        // every field with a JSON string.
         let fill = |format: String| {
             format
                 .split("{{json ")
@@ -1065,7 +975,6 @@ mod tests {
         assert_eq!(row.created, "x");
     }
 
-    /// The frame shape Docker 29.6.2 streams, two frames in one read.
     #[test]
     fn stats_frames_read_back_into_samples() {
         let chunk = "\x1b[H{\"BlockIO\":\"0B / 8.19kB\",\"CPUPerc\":\"1.50%\",\"Container\":\"50ac\",\"ID\":\"50ac9ff6d76c\",\"MemPerc\":\"0.07%\",\"MemUsage\":\"5.105MiB / 7.565GiB\",\"Name\":\"web\",\"NetIO\":\"200B / 42B\",\"PIDs\":\"5\"}\x1b[K\n\x1b[K\n\x1b[J\x1b[H{\"CPUPerc\":\"--\",\"ID\":\"aaaaaaaaaaaa\",\"MemPerc\":\"--\"}\x1b[K\n";

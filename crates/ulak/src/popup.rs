@@ -1,11 +1,4 @@
 //! What floats over the dashboard: notices, dialogs and help.
-//!
-//! `app.rs` (notices, tasks, help), `dialog.rs` and `ports.rs` keep
-//! what these show. Everything under a dialog is faded (`fade`), so the
-//! dialog is the one thing that reads as live, except the footer, which
-//! names its keys. Every button is a key: its rectangle goes into
-//! `Hits::keys` with the key it names, so a click is the same keypress
-//! through the same path.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -59,10 +52,6 @@ pub(crate) fn toasts(f: &mut Frame, area: Rect, app: &App) {
     }
 }
 
-/// Everything already drawn, faded, so the dialog on top is the one thing
-/// that reads as live. The footer stays bright, since it names the
-/// dialog's keys, and the filter prompt keeps the list bright: the list is
-/// what it is filtering.
 fn fade(f: &mut Frame, area: Rect) {
     let buf = f.buffer_mut();
     for y in area.top()..area.bottom() {
@@ -128,7 +117,6 @@ pub(crate) fn overlay(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
                 .border_style(Style::new().fg(BUSY))
                 .title(Span::styled(" Are you sure? ", bold()))
                 .padding(ratatui::widgets::Padding::horizontal(1));
-            // The buttons' line is centred the way Paragraph centres it.
             let inner = block.inner(r);
             let row = inner.y + text_lines + 1;
             let x = inner.x + inner.width.saturating_sub(12) / 2;
@@ -223,9 +211,6 @@ pub(crate) fn overlay(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     }
 }
 
-/// Every port Ulak forwards for a stack, or one service of it, numbered
-/// for `1`–`9`, each with the reason it would not answer when there is
-/// one: the list `o` opens when there is more than one way to go.
 fn ports(f: &mut Frame, area: Rect, app: &App, list: &Ports, hits: &mut Hits) {
     let (stack, service, selected) = (list.stack.as_str(), list.service.as_str(), list.selected);
     let forwards = app.forwards(stack, service);
@@ -298,7 +283,6 @@ fn ports(f: &mut Frame, area: Rect, app: &App, list: &Ports, hits: &mut Hits) {
     }
     let widest = lines.iter().map(Line::width).max().unwrap_or(0);
     let width = (widest.max(title.width() + 2) as u16 + 3).min(area.width.saturating_sub(2));
-    // Padded to the frame, so the cursor's highlight spans the row.
     let inner = width.saturating_sub(2) as usize;
     let lines: Vec<Line> = lines
         .into_iter()
@@ -335,7 +319,6 @@ fn ports(f: &mut Frame, area: Rect, app: &App, list: &Ports, hits: &mut Hits) {
     );
 }
 
-/// Quitting while tasks stop: what is being waited for, and the way out.
 fn leaving(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     const SHOWN: usize = 4;
     let running: Vec<&TaskView> = app.tasks.iter().filter(|t| t.running()).collect();
@@ -384,9 +367,8 @@ fn leaving(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
         .border_style(Style::new().fg(BUSY))
         .title(Span::styled(" Quitting ", bold()))
         .padding(ratatui::widgets::Padding::horizontal(1));
-    // The button's line is centred the way Paragraph centres it: half
-    // the width less half the line, which for an odd line is not the
-    // same column as half of what is left.
+    // Centred the way Paragraph centres: half the width less half the line, which for an odd
+    // line is not half of what is left.
     let body = block.inner(r);
     let button = 3 + rest.width() as u16;
     let x = body.x + (body.width / 2).saturating_sub(button / 2);
@@ -488,7 +470,6 @@ fn tasks(
         let width = out.width.saturating_sub(1) as usize;
         let total = t.lines.len();
         let end = total.saturating_sub(scroll.min(total));
-        // Long lines wrap, filled from the newest upward like a log.
         let mut lines: Vec<Line> = Vec::new();
         let mut i = end;
         while i > 0 && lines.len() < height {
@@ -520,8 +501,6 @@ fn tasks(
     }
 }
 
-/// Every key, by where it applies. `help` lays these out; the test at the
-/// bottom keeps the list honest.
 const HELP: &[(&str, &[(&str, &str)])] = &[
     (
         "Everywhere",
@@ -584,7 +563,6 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
 
 const HELP_KEY: usize = 12;
 
-/// One column of help: key, description and the frame around them.
 const HELP_COLUMN: usize = 52;
 
 fn help_section(title: &str, keys: &[(&str, &str)]) -> Vec<Line<'static>> {
@@ -626,7 +604,6 @@ fn help(f: &mut Frame, area: Rect, scroll: usize) {
         b
     };
     if two {
-        // Fill the left column first, splitting between sections.
         let half = total.div_ceil(2);
         let (mut left, mut right): (Vec<Line>, Vec<Line>) = (Vec::new(), Vec::new());
         for section in sections {

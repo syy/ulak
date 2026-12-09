@@ -1,7 +1,3 @@
-//! Phase 3 e2e: passthrough, project identity, manifest, lock, audit —
-//! and the 5-mechanism prober actually RUNNING on the server, which is
-//! the product's entire reason to exist (DoD: 5/5 in CI).
-
 mod common;
 
 use std::time::{Duration, Instant};
@@ -12,10 +8,7 @@ const ULAK_RESERVED: &[&str] = &[
     "init", "doctor", "sync", "service", "status", "clean", "docker",
 ];
 
-/// The scenarios, in order and by name, so a break says what fell over
-/// and what never got the chance to. They share one running stack and
-/// one workspace identity, so splitting them would either race or
-/// re-impose this order through the back door.
+// One running stack and workspace identity: splitting these would race.
 const CHAIN: &[&str] = &[
     "the five mechanisms all answer from the server",
     "the project identity is deterministic",
@@ -33,9 +26,6 @@ fn phase3_passthrough_identity_audit() {
     let Some(server) = TestServer::start() else {
         return;
     };
-    // The demo fixture's two bases: nginx serves the bind-mounted site,
-    // and the prober's Dockerfile is `FROM alpine:3.20`. The scenarios
-    // further down add their own one-service stacks on alpine too.
     server.needs_image("nginx:alpine");
     server.needs_image("alpine:3.20");
     let ws = Workspace::new();
@@ -56,8 +46,6 @@ fn phase3_passthrough_identity_audit() {
     let ws2 = chain.link(|| same_name_projects_do_not_collide(&server, &identity));
     chain.finish();
 
-    // Teardown: both stacks and their built images down, workspaces gone.
-    // Base images are shared prerequisites and stay put.
     ws.ulak(&server)
         .args(["docker", "compose", "down", "-v", "--rmi", "local"])
         .assert()
@@ -76,8 +64,6 @@ fn phase3_passthrough_identity_audit() {
     }
 }
 
-/// `ulak docker compose up -d --build` then read the prober's own report: all five
-/// local-reference mechanisms must be alive on the server.
 fn up_and_probe_all_five_mechanisms(server: &TestServer, ws: &Workspace) -> String {
     let out = ws
         .ulak(server)
@@ -91,8 +77,7 @@ fn up_and_probe_all_five_mechanisms(server: &TestServer, ws: &Workspace) -> Stri
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // The prober reports once and then idles; poll its logs until the
-    // report is in.
+    // The prober reports once and then idles; poll its logs until the report is in.
     let deadline = Instant::now() + Duration::from_secs(60);
     let logs = loop {
         let out = ws
@@ -132,8 +117,6 @@ fn up_and_probe_all_five_mechanisms(server: &TestServer, ws: &Workspace) -> Stri
         "a mechanism reported broken:\n{logs}"
     );
 
-    // Mechanism 5 from the web side: the bind-mounted site is really
-    // what nginx serves.
     let html = ws
         .ulak(server)
         .args([
@@ -156,15 +139,7 @@ fn up_and_probe_all_five_mechanisms(server: &TestServer, ws: &Workspace) -> Stri
     extract_remote_dir(&String::from_utf8_lossy(&out.stderr)).expect("remote dir")
 }
 
-/// The project on the server is the one COMPOSE resolves — here, the
-/// `name: workspace-demo` the fixture's own compose.yaml declares.
-///
-/// That line has been in the fixture the whole time and ulak used to
-/// walk straight past it: docker's rung 4 was never implemented, and
-/// every call carried a `-p <dir>-<12 hex>` of ulak's own making that
-/// overruled it. Both are gone. What proves the rung works is that this
-/// name appears at all — nothing local computes `workspace-demo`, so it
-/// can only have come off `docker compose config` on the server.
+// Nothing local computes `workspace-demo`; only the server's compose config can.
 fn identity_is_deterministic(server: &TestServer, _ws: &Workspace) -> String {
     let ls = server.ssh("docker compose ls --all");
     let text = String::from_utf8_lossy(&ls.stdout).to_string();
@@ -190,7 +165,6 @@ fn manifest_holds_identity(server: &TestServer, ws: &Workspace, remote_dir: &str
     let uuid1 = manifest["uuid"].as_str().unwrap().to_string();
     assert_eq!(uuid1.len(), 36, "uuid must be a v4 uuid");
 
-    // The uuid is the permanent identity: a second sync must keep it.
     ws.ulak(server).arg("sync").assert().success();
     let cat = server.ssh(&format!("cat {hash_dir}/manifest.json"));
     let manifest: serde_json::Value =
@@ -198,23 +172,7 @@ fn manifest_holds_identity(server: &TestServer, ws: &Workspace, remote_dir: &str
     assert_eq!(manifest["uuid"].as_str().unwrap(), uuid1);
 }
 
-/// A user `-p` is CAPTURED — it reaches the server as the project, and
-/// every ulak-side answer about that stack is the same one docker would
-/// give.
-///
-/// The original bug was that ulak's own follow-ups recomputed an
-/// identity of their own making, so `down` printed success while the
-/// stack kept running. What replaced it is not a memory: the invocation
-/// is captured once and docker's cascade is followed, which means the
-/// flag has to be on the follow-up too — exactly as with plain docker.
-///
-/// The second half pins that faithfulness the only way it can be
-/// pinned, by asserting the thing a memory would break. Measured on
-/// Compose v5.3.1: `compose -p chosen up -d` followed by a bare
-/// `compose down` in the same directory removes nothing of `chosen`,
-/// because the bare command resolves the directory's own name instead.
-/// If that assertion ever goes red, someone has taught ulak to remember
-/// a `-p` again and it has stopped being docker.
+// Compose: a bare `down` after `-p chosen up -d` resolves the directory's name instead.
 fn user_project_name_reaches_every_command(server: &TestServer) {
     let ws = Workspace::new();
     ws.set_host(&server.alias);
@@ -235,7 +193,6 @@ fn user_project_name_reaches_every_command(server: &TestServer) {
         "the user's -p never reached the server"
     );
 
-    // Told the name again, `status` answers about that stack.
     let status = ws
         .ulak(server)
         .args(["docker", "compose", "-p", &chosen])
@@ -248,8 +205,6 @@ fn user_project_name_reaches_every_command(server: &TestServer) {
         "the -p did not reach a read-only command:\n{shown}"
     );
 
-    // Docker's own answer, and now ulak's: a command that does not carry
-    // the name does not address that project.
     ws.ulak(server)
         .args(["docker", "compose", "down"])
         .assert()
@@ -261,7 +216,6 @@ fn user_project_name_reaches_every_command(server: &TestServer) {
          started remembering a -p again, which docker does not do"
     );
 
-    // …and the same command carrying the flag ends it, as it must.
     ws.ulak(server)
         .args(["docker", "compose", "-p", &chosen, "down"])
         .assert()
@@ -275,17 +229,7 @@ fn user_project_name_reaches_every_command(server: &TestServer) {
     clean_up_workspace(server, &ws);
 }
 
-/// The same bug, one spelling over. pflag lets `-p` swallow its value —
-/// `-papi` is `-p api` — and that word matched neither ulak's flag table
-/// nor the check that catches an uncapturable global, so it travelled to
-/// the server unread. Compose took the last `-p` and ran the user's
-/// project while ulak kept its state under a name derived from the
-/// directory: `up` started containers that ulak's own `down`, `status`
-/// and background service could not then see.
-///
-/// Its own workspace, for the same reason the spaced spelling has one:
-/// the project name decides the workspace identity, so a second name in
-/// one directory is a different workspace and the server refuses it.
+// Its own workspace: the project name decides the workspace identity.
 fn an_attached_project_name_reaches_every_command(server: &TestServer) {
     let ws = Workspace::new();
     ws.set_host(&server.alias);
@@ -305,11 +249,6 @@ fn an_attached_project_name_reaches_every_command(server: &TestServer) {
         "the attached -p never reached the server"
     );
 
-    // Uncaptured, this word travelled to the server unread while ulak
-    // keyed its own state to the directory's name — so compose ran the
-    // user's project and ulak's `down` addressed a different one. Every
-    // command that carries the flag, in either spelling, has to reach
-    // the same place.
     let ls = ws
         .ulak(server)
         .args(["docker", "compose", &format!("-p{chosen}"), "ps"])
@@ -334,8 +273,6 @@ fn an_attached_project_name_reaches_every_command(server: &TestServer) {
     clean_up_workspace(server, &ws);
 }
 
-/// Take the workspace this scenario made back off the server, so the
-/// next run of the suite meets a clean one.
 fn clean_up_workspace(server: &TestServer, ws: &Workspace) {
     let out = ws.ulak(server).arg("sync").output().unwrap();
     if let Some(dir) = extract_remote_dir(&String::from_utf8_lossy(&out.stderr))
@@ -346,7 +283,6 @@ fn clean_up_workspace(server: &TestServer, ws: &Workspace) {
 }
 
 fn exit_codes_and_stdio_stream(server: &TestServer, ws: &Workspace) {
-    // Exit code propagation, verbatim.
     let out = ws
         .ulak(server)
         .args([
@@ -360,14 +296,11 @@ fn exit_codes_and_stdio_stream(server: &TestServer, ws: &Workspace) {
         "compose exit code must pass through"
     );
 
-    // A `-p` that belongs to the CONTAINER command must not hijack the
-    // project identity (a confirmed trap: `psql -p 5432`).
     ws.ulak(server)
         .args(["docker", "compose", "exec", "-T", "web", "ls", "-p", "/tmp"])
         .assert()
         .success();
 
-    // stdin flows over ssh into the container; stdout flows back.
     ws.ulak(server)
         .args([
             "docker",
@@ -401,13 +334,9 @@ fn exit_codes_and_stdio_stream(server: &TestServer, ws: &Workspace) {
     );
 }
 
-/// A compose command with the same name as a ulak root command remains
-/// reachable because the two trees are explicitly namespaced.
 fn reserved_names_have_escape_hatch(server: &TestServer, ws: &Workspace) {
     let help = server.ssh("docker compose --help");
     let text = String::from_utf8_lossy(&help.stdout).to_string();
-    // Collect entries under EVERY "…Commands:" header ("Management
-    // Commands:" and "Commands:" both hold invocable names).
     let mut compose_commands: Vec<&str> = Vec::new();
     let mut in_section = false;
     for line in text.lines() {
@@ -427,13 +356,7 @@ fn reserved_names_have_escape_hatch(server: &TestServer, ws: &Workspace) {
         "could not parse compose command list from:\n{text}"
     );
 
-    // Measured against Compose v5.1.2: this intersection is EMPTY — not
-    // one of the eight reserved words is a Compose subcommand. So the
-    // loop that used to stand here ran zero times, and the scenario
-    // reported green having never once evaluated the claim its own name
-    // makes. An assertion instead of a loop: the day Compose ships a
-    // `status` or a `clean`, this goes red and asks for the round trip
-    // to be written, rather than quietly continuing to prove nothing.
+    // No reserved word is a Compose subcommand today, so a loop here would run zero times.
     let collisions: Vec<&&str> = compose_commands
         .iter()
         .filter(|c| ULAK_RESERVED.contains(*c))
@@ -445,17 +368,8 @@ fn reserved_names_have_escape_hatch(server: &TestServer, ws: &Workspace) {
          Compose:\n{text}"
     );
 
-    // The collision that IS live, and the only reason this scenario has
-    // anything to run: `service` is both `ulak service` (the root
-    // command that manages the background daemon) and Docker's own Swarm
-    // family. Below `ulak docker` it must be Docker's, or the namespace
-    // buys nothing.
-    //
-    // A non-manager daemon refuses with a Swarm diagnostic; a manager
-    // answers with Docker's service table. Both prove the word reached
-    // Docker's family. What must NOT come back is Ulak's own `service`
-    // command, which would mean the word was read at the root and never
-    // left this machine.
+    // `service` is both `ulak service` and Docker's Swarm family; a Swarm refusal or a
+    // service table both prove the word reached Docker.
     let out = ws
         .ulak(server)
         .args(["docker", "service", "ls"])
@@ -480,20 +394,8 @@ fn reserved_names_have_escape_hatch(server: &TestServer, ws: &Workspace) {
     );
 }
 
-/// EVERY trail this sandbox wrote, not the first one `read_dir` happens
-/// to hand back.
-///
-/// One project directory is more than one workspace id: a compose
-/// invocation hashes its compose FILE, while `ulak docker <anything>`
-/// hashes the project root. A daemon-routed command syncs nothing, so
-/// its trail holds `ssh` and no `rsync` — and with `find()` picking by
-/// directory order, whether this scenario passed depended on which of
-/// the two the filesystem listed first. It was a coin flip that had been
-/// landing the same way.
-///
-/// Every line of every trail is still parsed and stamped: what is
-/// relaxed is WHICH trail the two kinds have to appear in, not whether
-/// the trail is well-formed.
+// A compose invocation and `ulak docker` hash different roots, so their audit lines
+// land in different trails; `read_dir` order is arbitrary.
 fn audit_trail_written(ws: &Workspace) {
     let state = ws.home.join(".local/state/ulak");
     let trails: Vec<std::path::PathBuf> = std::fs::read_dir(&state)
@@ -525,30 +427,9 @@ fn audit_trail_written(ws: &Workspace) {
     );
 }
 
-/// Two different checkouts with the SAME basename on the same server —
-/// and the two halves of what that means, which are not the same half.
-///
-/// The FILES stay apart, and that is ulak's own doing: a workspace is
-/// located by the hash of the first compose file's absolute path, so
-/// two checkouts called `proj` get two workspaces and neither can see
-/// the other's tree.
-///
-/// The CONTAINERS do not, and that is docker's. Measured on Compose
-/// v5.3.1 with no ulak involved: `up -d` in `a/api` and then in `b/api`
-/// leaves ONE project called `api` holding the first checkout's
-/// container, `docker compose ls` still naming the first checkout's
-/// file — and a `down` in `b/api` removes it. Docker's answer to that
-/// is to name the project, and ulak honours every way docker offers of
-/// doing so (`-p`, `COMPOSE_PROJECT_NAME`, `name:`).
-///
-/// Ulak used to answer it instead, by appending a hash to every derived
-/// name. That bought this isolation and cost the case where a project's
-/// directory IS its `-p`: those two lines agree under plain docker and
-/// could never agree under a hashed name. The trade was reversed
-/// deliberately — this scenario is what records it, so the next person
-/// to wonder why finds the measurement rather than the hash.
+// Compose keys containers by project name alone: two `api` checkouts share one project.
 fn same_name_projects_do_not_collide(server: &TestServer, first_identity: &str) -> Workspace {
-    let ws2 = Workspace::new(); // also named "proj"
+    let ws2 = Workspace::new();
     ws2.set_host(&server.alias);
     ws2.write(
         "compose.yaml",
@@ -560,8 +441,6 @@ fn same_name_projects_do_not_collide(server: &TestServer, first_identity: &str) 
         .assert()
         .success();
 
-    // The first checkout named itself in its compose file, so nothing of
-    // this touches it.
     let ls = server.ssh("docker compose ls --all");
     let text = String::from_utf8_lossy(&ls.stdout).to_string();
     assert!(
@@ -571,8 +450,6 @@ fn same_name_projects_do_not_collide(server: &TestServer, first_identity: &str) 
         "the second checkout took over the first one's project:\n{text}"
     );
 
-    // Two workspaces on the server, one per checkout: what travels is
-    // still keyed on the path, whatever the containers are called.
     let ids: std::collections::BTreeSet<String> = ws2.workspace_ids().into_iter().collect();
     assert!(
         !ids.is_empty(),

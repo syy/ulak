@@ -1,39 +1,4 @@
-//! E2e harness: gives every test an SSH-reachable "server" with rsync,
-//! docker and compose v2 on it.
-//!
-//! Backends, selected via `ULAK_TEST_E2E`:
-//!   - `docker` (default when a local docker daemon is available):
-//!     dockerized sshd + DinD fixture from `e2e/sshd/`, non-root user.
-//!   - `host:<name>`: a real server reachable as `ssh <name>` through the
-//!     user's own ~/.ssh/config (e.g. `host:my-server`). Tests must only
-//!     touch their own `~/.ulak/workspaces/<namespace>/*` and docker resources they create.
-//!   - `skip`: e2e tests become no-ops (unit tests still run).
-//!
-//! What each backend COSTS was measured over the same suites: the
-//! dockerized fixture ~4 min, a real host ~3.3 min. The fixture is the
-//! SLOWER one, because it pays ~20 s a suite building and booting its
-//! own container and waiting for dockerd, while a real host is already
-//! up. So "a real server is the expensive backend" is measured false —
-//! the fixture is the default for isolation, not for speed.
-//!
-//! The fixture is reached WITHOUT touching the user's ~/.ssh/config: the
-//! harness prepends a PATH shim that makes `ssh` inject `-F <our config>`,
-//! so the ulak binary under test stays 100% free of test seams.
-//!
-//! No suite pulls an image: every scenario that runs a container asks
-//! `needs_image` to hand that image over from THIS machine's daemon,
-//! because a suite whose colour depends on an anonymous internet quota
-//! is a suite people learn to re-run instead of read. See `needs_image`
-//! for what that cost, measured. `ULAK_TEST_E2E_HUB=block` takes Docker Hub
-//! away from the fixture entirely and is how that claim gets audited —
-//! see `no_registry_hosts`.
-//!
-//! Long unattended runs want `caffeinate -i`. Every deadline in here is
-//! `Instant`-based and `Instant` does not tick through a macOS sleep, so
-//! a laptop that dozes mid-suite freezes the local clock while the
-//! server keeps running: the link dies and heals underneath the test.
-//! The result is neither green nor red, and the failure mode PASSES —
-//! no red run will ever hand this to you.
+//! E2e harness. `ULAK_TEST_E2E`: docker (default fixture), host:<name> (real server), skip.
 
 #![allow(dead_code)]
 
@@ -46,25 +11,15 @@ use tempfile::TempDir;
 
 const IMAGE: &str = "ulak-e2e-sshd:latest";
 
-/// The fixture's baseline compose. It mounts the whole project ON
-/// PURPOSE: under the footprint model what travels is what compose
-/// REFERENCES, so a scenario that expects its whole tree on the server
-/// has to say so — exactly as a real project would. Tests that swap
-/// compose.yaml out and then keep testing the tree must restore THIS,
-/// not a bare image line. (Read-only: these scenarios are about
-/// transfer fidelity, not about container writes.)
+// Tests that replace compose.yaml and keep testing the tree must restore this.
 pub const TREE_COMPOSE: &str =
     "services:\n  web:\n    image: nginx:alpine\n    volumes:\n      - .:/app:ro\n";
 
 pub struct TestServer {
-    /// SSH destination: `ssh <alias>` must reach the server.
     pub alias: String,
-    /// Extra environment for every process under test (PATH shim etc.).
     pub env: Vec<(String, String)>,
     kind: Kind,
     link: Link,
-    /// Base images already put onto this daemon, and what the attempt
-    /// said. See `needs_image`.
     seeded: Mutex<Vec<(String, String)>>,
 }
 
@@ -73,44 +28,18 @@ enum Kind {
     Real,
 }
 
-/// Everything needed to reach the server — and to CUT that reach without
-/// touching the server itself.
-///
-/// ulak under test runs with a PATH shim whose `ssh` adds
-/// `-F <active>`; swapping the contents of that one file is a link
-/// failure indistinguishable from wifi going away, and it works on the
-/// dockerized fixture and on a real host alike. That is what closes the
-/// hole: `restart()` only ever worked on the docker backend, so the
-/// entire connection axis went untested against my-server.
-///
-/// The harness's OWN ssh deliberately bypasses the shim, so a test can
-/// still look at the server while ulak cannot reach it.
+// ulak runs behind an `ssh` shim that adds `-F <active>`; the harness's own ssh bypasses it
+// so a test can still see the server while the link is cut.
 struct Link {
-    /// Holds the shim and both configs; dropped with the server.
     _state: TempDir,
-    /// The file the shim passes to `-F`. Its CONTENT is what changes.
     active: PathBuf,
-    /// The same healthy config, never swapped — what the harness's own
-    /// ssh uses so it can still see the server during a break.
     good_path: PathBuf,
-    /// A Mutex rather than a RefCell because `TestServer::shared` hands
-    /// one server to every `#[test]` in a binary and those run on
-    /// different threads: a RefCell here is what would make the whole
-    /// struct un-Sync and the sharing impossible.
     good: Mutex<String>,
     broken: String,
     real_ssh: String,
-    /// Short private dir for ulak's ssh control sockets. Short
-    /// because the full socket path has to stay under the ~104-byte
-    /// unix limit, and per-test so cutting the link can take the live
-    /// masters with it without touching anyone else's.
     runtime: PathBuf,
-    /// Armed: how many seconds to hold the PULL leg still. See
-    /// `stall_the_pull`.
     stall: PathBuf,
-    /// Written by the shim the moment a held pull begins.
     pull_began: PathBuf,
-    /// The same two files for the PUSH leg. See `stall_the_push`.
     stall_push: PathBuf,
     push_began: PathBuf,
 }
@@ -131,18 +60,13 @@ impl Link {
             .to_string()
     }
 
-    /// The fixture's published port changes on every container restart,
-    /// so the healthy config is not a constant.
     fn rewrite_good(&self, text: String) {
         std::fs::write(&self.good_path, &text).expect("write good ssh config");
         *self.good.lock().unwrap_or_else(|e| e.into_inner()) = text;
         self.heal();
     }
 
-    /// Kill every control master under this test's runtime dir. An
-    /// established connection survives a config change on its own, so
-    /// without this "the link is down" would only apply to connections
-    /// ulak has not made yet.
+    // An established master survives a config change, so cutting the link must kill it too.
     fn drop_masters(&self) {
         let _ = Command::new("pkill")
             .arg("-f")
@@ -155,8 +79,6 @@ impl Link {
 }
 
 impl TestServer {
-    /// Start (or attach to) a test server. `None` means "skip this test"
-    /// and the reason has been printed to stderr.
     pub fn start() -> Option<TestServer> {
         sweep_leaked_services();
         match std::env::var("ULAK_TEST_E2E").as_deref() {
@@ -175,41 +97,11 @@ impl TestServer {
         matches!(self.kind, Kind::Real)
     }
 
-    /// One server for a whole test binary, so a suite can be many
-    /// `#[test]` functions instead of one.
-    ///
-    /// The shape this replaces: twenty named scenarios called in
-    /// sequence from a single `#[test]`. That reports "1 passed" for all
-    /// twenty, and the first failure aborts the other nineteen — so a
-    /// regression sweep sees one red line and no idea how much else
-    /// broke. Splitting is the fix, and the reason it was not done is
-    /// cost: `start()` builds and boots a privileged DinD container,
-    /// which is most of what a suite spends.
-    ///
-    /// So the server is shared rather than duplicated. The first test
-    /// through boots it, every test that overlaps it borrows the same
-    /// one, and the LAST holder drops it — which keeps the container's
-    /// removal in `TestServer::drop`, where a panicking test and a
-    /// finished one both reach it, instead of handing it to a reaper
-    /// that would have to outlive the process.
-    ///
-    /// Two things a caller owes this: cargo runs a binary's tests in
-    /// PARALLEL, so every container, image and volume a scenario makes
-    /// must be named for that scenario, and any "the server is holding
-    /// nothing" assertion has to be scoped or polled — another test's
-    /// work in flight is not a leak. A suite that cannot honour that
-    /// should keep calling `start()` and own its own server.
-    ///
-    /// The other difference from `start()`: only `ULAK_TEST_E2E=skip` buys
-    /// silence here. A fixture that could not START is not a pass, and
-    /// `start()` answers `None` for both — so on a machine with no
-    /// reachable docker daemon every e2e suite reports ok and a whole
-    /// axis of this product goes untested with a green tick on it.
-    /// Saying "skip" is a decision; a missing daemon is an accident.
+    // Tests in a binary run in parallel on this one server: name every resource for its
+    // scenario, and scope or poll any "the server holds nothing" assertion.
     pub fn shared() -> Option<Arc<TestServer>> {
         static LIVE: Mutex<Weak<TestServer>> = Mutex::new(Weak::new());
-        // Held across the boot on purpose: without it every test that
-        // starts before the first one is ready boots a server of its own.
+        // Held across the boot so concurrent tests do not each boot a server.
         let mut slot = LIVE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(server) = slot.upgrade() {
             return Some(server);
@@ -229,12 +121,7 @@ impl TestServer {
         Some(server)
     }
 
-    /// A real host reached through the user's own ~/.ssh/config — but
-    /// still behind the shim, so the link can be cut. The healthy config
-    /// is nothing but an Include of theirs; the broken one puts a
-    /// blackhole address (RFC 5737 TEST-NET-1, which nothing routes) in
-    /// front of it. ssh takes the FIRST value it obtains for a keyword,
-    /// so the override has to come before the Include.
+    // ssh keeps the first value it obtains for a keyword, so the override precedes the Include.
     fn attach_real(alias: String) -> TestServer {
         let state = TempDir::new().expect("tempdir");
         let user_config = std::env::var("HOME")
@@ -254,8 +141,6 @@ impl TestServer {
         server.finish_wiring()
     }
 
-    /// Write the shim, publish the environment every process under test
-    /// inherits, and start out healthy.
     fn wire(state: TempDir, good: String, broken: String) -> Link {
         let active = state.path().join("ssh_config");
         let good_path = state.path().join("ssh_config.good");
@@ -286,20 +171,7 @@ impl TestServer {
         let shim = bin.join("ssh");
         std::fs::write(
             &shim,
-            // Each leg of the reconcile names itself in the command rsync
-            // asks the far side to run: the far side is a `--sender` only
-            // when the bytes are coming DOWN, and it is a plain
-            // `rsync --server` receiver only when they are going UP. Those
-            // are the two threads of the reconcile a test can hold still,
-            // and holding either one opens — on demand, every time — a
-            // window this product actually loses files in: the walk that
-            // decided what travels has finished, and rsync has not yet
-            // looked at this machine. See `stall_the_pull` and
-            // `stall_the_push`.
-            //
-            // Order matters: the pull's command carries BOTH words, so it
-            // has to be matched first or a held pull would be answered by
-            // the push's clause.
+            // The pull's command carries both `--sender` and `--server`, so match it first.
             format!(
                 "#!/bin/sh\n\
                  case \"$*\" in\n\
@@ -343,9 +215,6 @@ impl TestServer {
         self
     }
 
-    /// Cut ulak's reach to the server without touching the server.
-    /// Existing control masters go too, or "the link is down" would only
-    /// apply to connections ulak has not opened yet.
     pub fn break_link(&self) {
         self.link.apply(&self.link.broken);
         self.link.drop_masters();
@@ -355,20 +224,6 @@ impl TestServer {
         self.link.heal();
     }
 
-    /// Hold the workspace's DOWN leg still for `secs`, and say when it has
-    /// started — a stopwatch on the race instead of a dice roll.
-    ///
-    /// ulak decides what the pull must not carry home BEFORE it spawns
-    /// rsync, and rsync looks at this machine only after the server has
-    /// built and sent its file list. Everything a user does in between is
-    /// invisible to that decision. On my-server that window is a few
-    /// hundred milliseconds and the suite hit it in 3 runs out of 7;
-    /// widened here it is hit in all of them, which is the difference
-    /// between a test that can prove a fix and one that cannot.
-    ///
-    /// The product does not know any of this exists: the pull is held by
-    /// the ssh shim the harness already owns, on the one flag that tells
-    /// the two directions apart (`--sender`).
     pub fn stall_the_pull(&self, secs: u64) {
         let _ = std::fs::remove_file(&self.link.pull_began);
         std::fs::write(&self.link.stall, format!("{secs}\n")).expect("arm the pull stall");
@@ -379,8 +234,6 @@ impl TestServer {
         let _ = std::fs::remove_file(&self.link.pull_began);
     }
 
-    /// Block until the held pull has begun. `false` means it never did —
-    /// which is a real answer (nothing pulled), not a timeout to hide.
     pub fn wait_until_the_pull_starts(&self, within: Duration) -> bool {
         let deadline = Instant::now() + within;
         while !self.link.pull_began.exists() {
@@ -392,60 +245,15 @@ impl TestServer {
         true
     }
 
-    /// Hold the workspace's UP leg still for `secs`, and say when it has
-    /// started — the other side of `stall_the_pull`, and the same
-    /// stopwatch instead of the same dice roll.
-    ///
-    /// The window this opens is the one a save lands in and becomes
-    /// undeletable: ulak walks the tree to decide what the ledger will
-    /// claim, then talks to the server, and only then does rsync scan
-    /// this machine — so a file written in between travels up while the
-    /// ledger has never heard of it. Measured, and this is why the stall
-    /// exists rather than a sleep: the scenario that owns that bug used
-    /// to guess at the window with five sleeps from 200 ms to 900 ms, and
-    /// on the dockerized fixture it missed with all five, every run — a
-    /// warm control master gets ulak from its walk to rsync's scan in
-    /// well under the shortest of them. It then printed a note and
-    /// returned, which libtest captures for a test that PASSES.
-    ///
-    /// Held on the SPAWN of the transport rather than anywhere inside
-    /// rsync, which is what makes it exact: rsync starts its remote shell
-    /// before it builds the file list (measured — a file created during a
-    /// held rsh is transferred), so a write made while this holds is
-    /// strictly after the walk and strictly before the scan.
-    ///
-    /// What a caller owes this, and `stall_the_pull` alike: the shim is
-    /// the server's, not the test's, so while a stall is armed it answers
-    /// EVERY leg going that way. Under `TestServer::shared` that means a
-    /// scenario holding a window must be the only one syncing at that
-    /// moment, or a sibling test's push satisfies the wait and the window
-    /// the caller thinks it is standing in belongs to somebody else.
-    /// Exclusive use of the server, for the window a stall is armed in.
-    ///
-    /// `stall_the_push` above states the obligation — "a scenario holding
-    /// a window must be the only one syncing at that moment" — and
-    /// stating it was the whole of what enforced it. The shim belongs to
-    /// the SERVER: while a stall is armed it answers every leg going that
-    /// way, and `wait_until_the_push_starts` only tests that a marker
-    /// file exists, so it cannot tell whose leg wrote it. `e2e_sync` puts
-    /// three `#[test]`s on one `shared()` server, cargo runs them in
-    /// parallel, and all three drive real rsync legs — so a sibling's
-    /// push satisfied the wait and the window the caller thought it was
-    /// standing in belonged to somebody else.
-    ///
-    /// Held for the whole scenario rather than just the arming, because
-    /// the hazard is the sibling's TRANSFER and not the write. Every test
-    /// in a binary that stalls owes this, including the ones that never
-    /// stall anything: a lock one side ignores is not a lock.
-    ///
-    /// Poisoning is deliberately swallowed. A panicking test has already
-    /// failed and reported; turning its neighbours red as well would
-    /// bury the one diagnosis worth reading.
+    // A stall arms the server's shim for every leg in that direction, so every test in a
+    // binary that stalls holds this for its whole scenario.
     pub fn exclusive_sync() -> std::sync::MutexGuard<'static, ()> {
         static SOLO: Mutex<()> = Mutex::new(());
         SOLO.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    // rsync spawns its remote shell before building the file list, so a write made while the
+    // push is held lands after ulak's walk and before rsync's scan.
     pub fn stall_the_push(&self, secs: u64) {
         let _ = std::fs::remove_file(&self.link.push_began);
         std::fs::write(&self.link.stall_push, format!("{secs}\n")).expect("arm the push stall");
@@ -456,8 +264,6 @@ impl TestServer {
         let _ = std::fs::remove_file(&self.link.push_began);
     }
 
-    /// Block until the held push has begun. `false` means it never did —
-    /// which is a real answer (nothing was pushed), not a timeout to hide.
     pub fn wait_until_the_push_starts(&self, within: Duration) -> bool {
         let deadline = Instant::now() + within;
         while !self.link.push_began.exists() {
@@ -469,16 +275,6 @@ impl TestServer {
         true
     }
 
-    /// Make ssh fail to AUTHENTICATE rather than fail to connect —
-    /// without touching the server, and without touching a key.
-    ///
-    /// Measured (phase 4): a passphrase-protected key with no agent and
-    /// no terminal produces no prompt at all; ssh skips it in silence and
-    /// leaves `Permission denied (publickey,password)`, byte-for-byte
-    /// what an unknown key leaves. Turning every client-side method off
-    /// reproduces exactly that stderr on both backends, so the sentence
-    /// the service owes a user whose keychain was locked at boot can be
-    /// tested without locking anybody's keychain.
     pub fn refuse_keys(&self) {
         let refused = format!(
             "Host {alias}\n\x20 PubkeyAuthentication no\n\x20 PasswordAuthentication no\n\
@@ -487,21 +283,12 @@ impl TestServer {
             good = self.link.healthy(),
         );
         self.link.apply(&refused);
-        // A command riding an established master authenticates nobody —
-        // measured: it succeeds no matter what the config now says.
         self.link.drop_masters();
     }
 
     fn start_docker() -> Option<TestServer> {
-        // A missing daemon is a broken environment, not a decision, and
-        // it must not be answered the way `ULAK_TEST_E2E=skip` is. libtest
-        // captures stderr for tests that PASS, so a scenario that
-        // printed its reason and returned is indistinguishable from one
-        // that ran — and with the whole suite gated here, every binary
-        // reports green having asserted nothing. Whoever added a
-        // regression test would watch it pass on a machine that never
-        // executed it. Skipping stays available; it just has to be
-        // asked for, in writing.
+        // A missing daemon must fail, not skip: libtest hides stderr of passing tests.
+        // Skipping must be asked for with `ULAK_TEST_E2E=skip`.
         assert!(
             status_ok(Command::new("docker").args(["info"])),
             "e2e needs a Docker daemon and none answered `docker info`.\n\
@@ -552,7 +339,6 @@ impl TestServer {
         let state = TempDir::new().expect("tempdir");
         let port = mapped_ssh_port(&container_id);
 
-        // Ephemeral client key, authorized inside the container.
         let key = state.path().join("id_ed25519");
         let keygen = Command::new("ssh-keygen")
             .args(["-q", "-t", "ed25519", "-N", "", "-f"])
@@ -569,8 +355,7 @@ impl TestServer {
                 &container_id,
                 "sh",
                 "-c",
-                // The entrypoint also creates ~/.ssh; do it here too so
-                // this exec can't race the container's boot sequence.
+                // The entrypoint also creates ~/.ssh; doing it here avoids racing its boot.
                 "mkdir -p /home/dev/.ssh \
                  && cat > /home/dev/.ssh/authorized_keys \
                  && chown -R dev:dev /home/dev/.ssh \
@@ -587,8 +372,6 @@ impl TestServer {
             "authorized_keys install failed"
         );
 
-        // ssh client config for the fixture, behind the same shim the
-        // real-host backend uses — so break_link() works on both.
         let alias = "ulak-e2e";
         let server = TestServer {
             alias: alias.to_string(),
@@ -606,7 +389,6 @@ impl TestServer {
         server
     }
 
-    /// Block until sshd answers and dockerd inside the fixture is up.
     fn wait_until_ready(&self) {
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
@@ -634,47 +416,17 @@ impl TestServer {
             .unwrap_or(false)
     }
 
-    /// Run a command on the server; panics on spawn failure.
     pub fn ssh(&self, remote_cmd: &str) -> Output {
         self.ssh_raw(remote_cmd).expect("ssh spawn")
     }
 
-    /// The same round trip for a caller that must not panic: teardown,
-    /// which runs while a test is already failing and, in a `Drop`,
-    /// while it is unwinding.
+    // For teardown, which may run in `Drop` during an unwind where a second panic aborts.
     pub fn ssh_quiet(&self, remote_cmd: &str) -> Option<Output> {
         self.ssh_raw(remote_cmd).ok()
     }
 
-    /// Put a base image the scenarios build on onto the server's daemon,
-    /// ONCE however many of them ask for it — and never by pulling it
-    /// from a registry.
-    ///
-    /// Every scenario that runs a container owes this call. Measured the
-    /// hard way, twice. First: nine tests sharing a server started
-    /// together, each ran `docker pull alpine:3.20`, and Docker Hub
-    /// answered the tail of them with `toomanyrequests: You have reached
-    /// your unauthenticated pull rate limit`. Then, with the pull made
-    /// once instead of nine times, the whole suite still spent the
-    /// anonymous quota in four runs of one day and seven of sixteen test
-    /// binaries went red — none of them for a reason that has anything
-    /// to do with ulak. A red that means nothing is worse than no test
-    /// at all: it teaches people to re-run instead of read, and the next
-    /// red that DOES mean something gets the same shrug.
-    ///
-    /// So the bytes come from THIS machine's daemon, which already has
-    /// them: `docker save | ssh docker load`, the same trick
-    /// `ulak docker save | ulak docker load` gives a user. The suite is
-    /// then green or red for reasons that live on this machine, and an
-    /// image nobody here has is a loud, named failure rather than a
-    /// quiet skip or a stack of registry HTTP.
-    ///
-    /// The lock is held across the transfer on purpose: that is what
-    /// turns nine simultaneous requests into one, and the eight that
-    /// wait get the same verdict rather than a second transfer. The memo
-    /// lives on the server, not in a static, because "this image is
-    /// here" is a fact about one daemon and a suite may own more than
-    /// one.
+    // Every scenario that runs a container calls this; tests never pull images. The image is
+    // handed over from this machine's daemon once per server, under the lock.
     pub fn needs_image(&self, image: &str) {
         let mut seeded = self.seeded.lock().unwrap_or_else(|e| e.into_inner());
         let said = match seeded.iter().find(|(name, _)| name == image) {
@@ -698,9 +450,6 @@ impl TestServer {
         );
     }
 
-    /// Get `image` onto the server's daemon without a registry in the
-    /// picture. `Err` is the sentence that goes in front of the
-    /// instructions in `needs_image`.
     fn seed(&self, image: &str) -> Result<(), String> {
         if self
             .ssh(&format!("docker image inspect {image} >/dev/null 2>&1"))
@@ -716,10 +465,6 @@ impl TestServer {
             .map_err(|e| format!("handing it over from this machine failed: {e}"))
     }
 
-    /// Stream an image from this machine's daemon into the server's,
-    /// which is what `ulak docker save | ulak docker load` does for a
-    /// user and works here for the same reason: the bytes are on this
-    /// machine already.
     fn hand_over(&self, image: &str) -> Result<(), String> {
         let mut save = Command::new("docker")
             .args(["save", image])
@@ -750,9 +495,7 @@ impl TestServer {
         Ok(())
     }
 
-    /// Deliberately NOT through the shim, and always with the healthy
-    /// config: while `break_link()` holds, the test still has to be able
-    /// to look at the server. Only ulak is blindfolded.
+    // Bypasses the shim with the healthy config, so tests can see the server while ulak cannot.
     fn ssh_raw(&self, remote_cmd: &str) -> std::io::Result<Output> {
         Command::new(&self.link.real_ssh)
             .arg("-F")
@@ -763,17 +506,13 @@ impl TestServer {
             .output()
     }
 
-    /// Apply this server's environment to a command under test.
     pub fn env_for(&self, cmd: &mut Command) {
         for (k, v) in &self.env {
             cmd.env(k, v);
         }
     }
 
-    /// Restart the fixture container, which kills every live connection
-    /// including the control masters. Only the docker backend can do
-    /// this; `break_link()` is the portable way to lose a connection and
-    /// is what the service scenarios use.
+    // Docker backend only; `break_link()` is the portable way to lose a connection.
     pub fn restart(&self) -> bool {
         let Kind::Docker { container_id } = &self.kind else {
             return false;
@@ -786,8 +525,7 @@ impl TestServer {
             .map(|s| s.success())
             .unwrap_or(false);
         if ok {
-            // An ephemeral published port gets a NEW number on restart —
-            // the ssh config must follow it (measured, not theoretical).
+            // The published port changes on every restart; the ssh config must follow it.
             let port = mapped_ssh_port(container_id);
             self.link
                 .rewrite_good(fixture_config(self.link._state.path(), &self.alias, port));
@@ -796,7 +534,6 @@ impl TestServer {
         ok
     }
 
-    /// Run `script` as root in the fixture; None on a real host.
     pub fn as_root(&self, script: &str) -> Option<Output> {
         let Kind::Docker { container_id } = &self.kind else {
             return None;
@@ -810,28 +547,8 @@ impl TestServer {
     }
 }
 
-/// Kill the services a killed test binary could not.
-///
-/// `Service::drop` is the normal way one ends, and it cannot run when
-/// the test binary is SIGKILLed or `cargo test` is interrupted. What is
-/// left behind then never stops on its own: a service's intent is
-/// deliberately TTL-free, so it keeps probing the server for as long
-/// as the machine is up.
-///
-/// Measured, and this is why the sweep exists rather than a comment:
-/// leaked services were found still running DAYS after the run that
-/// spawned them, still opening ssh connections to the test server, one
-/// stuck forever in the "refused every ssh key" state the `refuse_keys`
-/// scenario leaves behind. A test that leaks a permanent SSH client is
-/// not a tidy one.
-///
-/// The pattern is the test binary's OWN path, so it can never match the
-/// user's installed `ulak` — a real service maintaining real workspaces
-/// runs from `~/.cargo/bin` and must survive this untouched. The cost of
-/// the bluntness that remains: two suites deliberately run in parallel
-/// from the same checkout would sweep each other. cargo runs test
-/// targets one at a time, so that is a thing someone has to go out of
-/// their way to do.
+// SIGKILLed test binaries leave TTL-free services probing forever. Matching this binary's
+// own path keeps the user's installed `ulak` service untouched.
 fn sweep_leaked_services() {
     let exe = env!("CARGO_BIN_EXE_ulak");
     let _ = Command::new("pkill")
@@ -842,33 +559,8 @@ fn sweep_leaked_services() {
         .status();
 }
 
-/// `ULAK_TEST_E2E_HUB=block`: `--add-host` entries that put Docker Hub out of
-/// the fixture's reach, so a scenario that forgot `needs_image` cannot
-/// hide behind a machine that still has pull quota.
-///
-/// This is how you AUDIT the claim that the suite needs no registry, and
-/// it is how that claim was established: with it set, every e2e binary
-/// but one passes, so nothing in them reaches Docker Hub. Run it after
-/// adding a scenario that starts a container.
-///
-/// It is not the default, and the reason is honest rather than
-/// principled: under it `e2e_service` failed five runs out of five and
-/// passed both runs without it, while no registry error appears anywhere
-/// in the failing output — what breaks is `clean`, on container-written
-/// root-owned files, which is a race that suite already had. Blocking
-/// evidently shifts its timing. Until somebody explains that, the
-/// enforcement stays a switch you throw, because a harness that makes a
-/// suite red for an unexplained reason is the same disease this whole
-/// mechanism was built to cure.
-///
-/// `--add-host` rather than an exec that edits /etc/hosts, because
-/// docker rewrites that file on every container start and would undo it
-/// at the first `restart()`; these entries it writes back itself.
-/// 127.0.0.1 rather than a blackhole address so the refusal is instant —
-/// an audit run must not pay a connect timeout per image. Only ever the
-/// disposable fixture: a real host under `ULAK_TEST_E2E=host:<name>` is
-/// somebody's machine, and its name resolution is not the harness's to
-/// touch.
+// `ULAK_TEST_E2E_HUB=block` audits that no scenario reaches Docker Hub; fixture only.
+// `--add-host` because docker rewrites /etc/hosts on every container start.
 fn no_registry_hosts() -> Vec<String> {
     if std::env::var("ULAK_TEST_E2E_HUB").as_deref() != Ok("block") {
         return Vec::new();
@@ -900,11 +592,8 @@ fn fixture_config(state: &Path, alias: &str, port: u16) -> String {
     )
 }
 
-/// A short, private directory for ulak's ssh control sockets.
-/// SHORT because the socket path has to stay under the ~104-byte unix
-/// limit and macOS's own $TMPDIR is already most of that; PER-TEST so
-/// that cutting the link can take this test's masters with it and
-/// nobody else's. Removed when the server is dropped.
+// Short: control socket paths must stay under the ~104-byte unix limit. Per-test, so
+// cutting the link takes only this test's masters.
 fn short_runtime_dir() -> PathBuf {
     use std::sync::atomic::{AtomicU32, Ordering};
     static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -917,10 +606,7 @@ fn short_runtime_dir() -> PathBuf {
     dir
 }
 
-/// 192.0.2.1 is RFC 5737 TEST-NET-1: nothing routes it, so a connection
-/// attempt goes into the void exactly the way it does when the laptop's
-/// wifi disappears — rather than failing fast the way an unresolvable
-/// name would, which would test nothing.
+// RFC 5737 TEST-NET-1 is unroutable: connects hang like lost wifi instead of failing fast.
 fn blackhole_config(alias: &str) -> String {
     format!("Host {alias}\n\x20 HostName 192.0.2.1\n\x20 Port 22\n\x20 ConnectTimeout 5\n")
 }
@@ -930,15 +616,7 @@ impl Drop for TestServer {
         self.link.drop_masters();
         let _ = std::fs::remove_dir_all(&self.link.runtime);
         if let Kind::Docker { container_id, .. } = &self.kind {
-            // `-v` because the fixture's base image declares
-            // `VOLUME /var/lib/docker`: every boot gets an anonymous
-            // volume holding the DinD daemon's own storage — the images
-            // `needs_image` hands over live in there — and `rm` without
-            // it takes the container while leaving that behind. A full
-            // run boots roughly eighteen fixtures, so the leftovers are
-            // not a curiosity: this machine had 16 of them holding 2 GB
-            // before the flag was added. `-v` removes only anonymous
-            // volumes, which is all the fixture has.
+            // `-v`: the fixture image declares `VOLUME /var/lib/docker`, which leaks on every boot.
             let _ = Command::new("docker")
                 .args(["rm", "-f", "-v", container_id])
                 .stdout(Stdio::null())
@@ -956,8 +634,6 @@ pub fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-/// A local fixture for driving the ulak binary: a fake HOME (config
-/// layers land there) plus a scratch compose project.
 pub struct Workspace {
     _tmp: TempDir,
     pub home: PathBuf,
@@ -979,9 +655,6 @@ impl Workspace {
         }
     }
 
-    /// Point this workspace's project at a server without running init.
-    /// The local layer is appropriate here because every test fixture
-    /// gets its own ephemeral destination.
     pub fn set_host(&self, alias: &str) {
         std::fs::write(
             self.project.join("ulak.local.toml"),
@@ -990,16 +663,12 @@ impl Workspace {
         .unwrap();
     }
 
-    /// Copy the examples/demo fixture (the 5-mechanism prober project)
-    /// into this workspace's project dir, minus the server-owned data/ dir.
     pub fn use_demo_fixture(&self) {
         let src = repo_root().join("examples/demo");
         copy_tree(&src, &self.project);
         let _ = std::fs::remove_dir_all(self.project.join("data"));
     }
 
-    /// A raw std Command for the ulak binary (long-running commands
-    /// like watch/forward need spawn(), which assert_cmd hides).
     pub fn ulak_raw(&self, server: &TestServer) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ulak"));
         cmd.current_dir(&self.project);
@@ -1010,17 +679,12 @@ impl Workspace {
         cmd
     }
 
-    /// The developer's real config and state must never leak into a test
-    /// sandbox (nor the test's into theirs).
     fn sandbox_env<C: EnvSink>(&self, cmd: &mut C) {
         cmd.set_env("HOME", self.home.as_os_str());
         cmd.set_env("XDG_STATE_HOME", self.home.join(".local/state").as_os_str());
         cmd.unset_env("XDG_CONFIG_HOME");
     }
 
-    /// A ulak invocation with no test server at all. Scenarios about
-    /// the CLIENT side — deadlines above all — need an unreachable
-    /// destination, not a working one, and must run everywhere.
     pub fn ulak_alone(&self) -> assert_cmd::Command {
         let mut cmd = assert_cmd::Command::cargo_bin("ulak").expect("ulak binary");
         cmd.current_dir(&self.project);
@@ -1028,7 +692,6 @@ impl Workspace {
         cmd
     }
 
-    /// A ulak invocation wired to this workspace and the test server.
     pub fn ulak(&self, server: &TestServer) -> assert_cmd::Command {
         let mut cmd = assert_cmd::Command::cargo_bin("ulak").expect("ulak binary");
         cmd.current_dir(&self.project);
@@ -1039,32 +702,19 @@ impl Workspace {
         cmd
     }
 
-    /// Where sync markers live for this sandbox.
     pub fn workspaces_dir(&self) -> PathBuf {
         self.home.join(".local/state/ulak/workspaces")
     }
 
-    /// Where Docker-stack intent, status and tunnel pid files live.
     pub fn stacks_dir(&self) -> PathBuf {
         self.home.join(".local/state/ulak/stacks")
     }
 
-    /// Remove every workspace this workspace made on the server.
-    ///
-    /// Belt and braces over each suite's own teardown, and needed
-    /// because the two do not see the same thing: a workspace id follows
-    /// the FIRST `-f`, so a suite that uses several compose files makes
-    /// several workspaces, and cleaning by the path one command happened to
-    /// print leaves the others behind. The test server is not the
-    /// suite's alone — what a test makes there, a test removes.
+    // A workspace id follows the first `-f`, so several compose files make several workspaces.
     pub fn forget_on_server(&self, server: &TestServer) {
         for id in self.workspace_ids() {
-            // Never `ssh`, which `expect`s the spawn. Cleanup runs on the
-            // FAILURE path too, and now from inside a `Drop` during an
-            // unwind — where a second panic aborts the whole binary and
-            // takes the first one's diagnosis with it. A workspace that
-            // could not be removed is a leak; a double panic is a suite
-            // that cannot say what broke.
+            // Never `ssh`, which panics: this runs from `Drop` during unwinds, where a second panic
+            // aborts the binary.
             let root = self.remote_workspace_root(&id);
             let _ = server.ssh_quiet(&format!("rm -rf {root}"));
         }
@@ -1073,12 +723,6 @@ impl Workspace {
         }
     }
 
-    /// Every workspace this workspace touched, by id.
-    ///
-    /// The layout contract (`~/.ulak/workspaces/<namespace>/<workspace-id>/…`) makes this
-    /// the reliable way to clean up on a real server: parsing a path out
-    /// of a command's output only works when that command succeeded, and
-    /// the scenarios that most need cleaning are the ones about failure.
     pub fn workspace_ids(&self) -> Vec<String> {
         std::fs::read_dir(self.workspaces_dir())
             .map(|entries| {
@@ -1091,14 +735,10 @@ impl Workspace {
             .unwrap_or_default()
     }
 
-    /// This test client's stable namespace, once any workspace command has
-    /// resolved it. A missing value means the fixture has not touched a
-    /// workspace yet.
     pub fn workspace_namespace(&self) -> Option<String> {
         std::fs::read_to_string(self.home.join(".local/state/ulak/client/namespace")).ok()
     }
 
-    /// Full remote root for one local workspace id.
     pub fn remote_workspace_root(&self, id: &str) -> String {
         let namespace = self
             .workspace_namespace()
@@ -1112,14 +752,7 @@ impl Workspace {
         std::fs::write(p, contents).unwrap();
     }
 
-    /// How many records the SERVICE's audit trail gained between two
-    /// wall-clock instants, by each record's own `ts_ms`.
-    ///
-    /// By timestamp and not as a difference of line counts: the product
-    /// rotates a trail that has grown past its cap (`audit::CAP`) to
-    /// `commands.jsonl.1`, and a rotation inside the window would turn a
-    /// difference of lengths into nonsense. Both files are read for the
-    /// same reason.
+    // By timestamp: a rotation to commands.jsonl.1 inside the window breaks line-count diffs.
     pub fn service_records_between(&self, from_ms: u64, to_ms: u64) -> usize {
         let dir = self.home.join(".local/state/ulak/service");
         ["commands.jsonl.1", "commands.jsonl"]
@@ -1135,14 +768,6 @@ impl Workspace {
             .count()
     }
 
-    /// Every rsync the SERVICE ran, in order, as "direction + whether the
-    /// name was held back" — read from the audit trail the product keeps
-    /// anyway, so a diagnosis needs no test seam in the product.
-    ///
-    /// A path that will not leave the server is always one of two
-    /// stories, and only the ORDER of the legs tells them apart: a push
-    /// that recreates it, or a pull that carries it home. `dn`/`up` plus
-    /// the hold rule that was (or was not) in force answers both.
     pub fn rsync_trail(&self, needle: &str) -> String {
         let trail = self.home.join(".local/state/ulak/service/commands.jsonl");
         let Ok(text) = std::fs::read_to_string(&trail) else {
@@ -1164,8 +789,6 @@ impl Workspace {
                         .collect()
                 })
                 .unwrap_or_default();
-            // The last argument is the destination: a remote one carries
-            // "host:", so the direction is readable off the argv alone.
             let dir = match argv.last() {
                 Some(dst) if dst.contains(':') => "up",
                 Some(_) => "dn",
@@ -1175,10 +798,6 @@ impl Workspace {
                 .iter()
                 .filter(|a| a.starts_with("--filter=- ") && a.contains(needle))
                 .collect();
-            // The destination verbatim, because "it pushed and the file
-            // did not change" has two readings — the bytes never left,
-            // or they landed somewhere else — and only the path the
-            // argv actually named tells them apart.
             let dest = argv.last().cloned().unwrap_or_default();
             lines.push(format!(
                 "  {} {} exit={} dest={dest} held={:?}",
@@ -1189,20 +808,14 @@ impl Workspace {
     }
 }
 
-/// The intent ulak recorded for this workspace, read the way the
-/// service will read it. `None` means no command has declared anything
-/// yet — which is a real answer, not a missing one.
 pub fn desired(ws: &Workspace) -> Option<serde_json::Value> {
     stack_file(ws, "desired.json")
 }
 
-/// One Compose project's intent when a scenario deliberately creates
-/// several stacks from the same checkout.
 pub fn desired_for(ws: &Workspace, identity: &str) -> Option<serde_json::Value> {
     stack_file_for(ws, "desired.json", identity)
 }
 
-/// What the service last reported — the same file `ulak status` reads.
 pub fn service_status(ws: &Workspace) -> Option<serde_json::Value> {
     stack_file(ws, "status.json")
 }
@@ -1251,11 +864,6 @@ fn stack_files(ws: &Workspace, name: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// A running `ulak service run --foreground`.
-///
-/// Its words go to a file rather than to /dev/null: a service scenario
-/// that fails, fails as a silent timeout, and "the file never arrived"
-/// is a symptom, never a diagnosis. The log is reprinted on any panic.
 pub struct Service {
     child: std::process::Child,
     log: PathBuf,
@@ -1280,7 +888,6 @@ impl Service {
         }
     }
 
-    /// Block until the service's own report satisfies `want`.
     pub fn wait_status(
         &self,
         ws: &Workspace,
@@ -1332,8 +939,6 @@ impl Service {
         std::fs::read_to_string(&self.log).unwrap_or_default()
     }
 
-    /// The pids the service has recorded for its tunnel children: the
-    /// `tunnels.pid` and `reverse.pid` files its own sweep reads.
     pub fn tunnel_pids(&self) -> Vec<u32> {
         let mut pids = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&self.stacks) {
@@ -1348,11 +953,8 @@ impl Service {
         pids
     }
 
-    /// `kill -<signal> <pid>`, to the service ALONE, then its exit. A
-    /// terminal's Ctrl-C signals the whole foreground group and takes the
-    /// tunnel children with it; a signal aimed at one pid is what `kill`,
-    /// launchd and systemd send, and what a tunnel has to survive nothing
-    /// of. Panics if the service has not ended within `secs`.
+    // One pid only, as kill/launchd/systemd send; a terminal's Ctrl-C would also take the
+    // tunnel children and hide a leak.
     pub fn signal_and_wait(&mut self, signal: &str, secs: u64) -> std::process::ExitStatus {
         let sent = Command::new("kill")
             .arg(format!("-{signal}"))
@@ -1375,8 +977,6 @@ impl Service {
     }
 }
 
-/// Is a process with this pid still there? `kill -0` asks without
-/// signalling.
 pub fn pid_alive(pid: u32) -> bool {
     Command::new("kill")
         .args(["-0", &pid.to_string()])
@@ -1390,14 +990,8 @@ impl Drop for Service {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        // Ctrl-C in a real terminal signals the whole process group and
-        // takes the tunnel children with it. A test's SIGKILL does not,
-        // so the pid ledger the service keeps for exactly this case is
-        // what closes them here — the same files its own startup sweep
-        // (`forward::sweep_orphans`) reads: `tunnels.pid` for the `-L`
-        // child, `reverse.pid` for the `[forward] reverse` children, one
-        // pid per line. Measured: without the second file a reverse
-        // scenario left its `ssh -N -R` running after the suite ended.
+        // A test's SIGKILL spares the tunnel children a terminal's Ctrl-C would take, so reap them
+        // from the service's pid files (`tunnels.pid`, `reverse.pid`).
         if let Ok(entries) = std::fs::read_dir(&self.stacks) {
             for dir in entries.flatten().map(|e| e.path()) {
                 for pid_file in [dir.join("tunnels.pid"), dir.join("reverse.pid")] {
@@ -1426,26 +1020,9 @@ impl Drop for Service {
     }
 }
 
-/// A named sequence of scenarios that hand each other one workspace, so
-/// a break says what fell over and what never got the chance to.
-///
-/// One `#[test]` that runs several scenarios reports one line, and that
-/// line says nothing about WHERE it broke — while everything queued
-/// behind the break leaves no trace at all, indistinguishable from a
-/// scenario that ran and passed. Splitting is the better fix and is what
-/// the sibling suites did; this is for the suites that genuinely cannot
-/// be split, where every step is the state the next one needs.
-///
-/// The panic is re-raised UNCHANGED, so libtest still prints the
-/// original assertion, its message and its location, and the map lands
-/// in the same captured stderr immediately after it.
-///
-/// It lives here rather than in one suite because four of them need it
-/// and a second copy of a map is a second thing to keep in step.
+// For suites whose steps cannot be split: a break names its link and the ones never run.
 pub struct Chain {
     plan: &'static [&'static str],
-    /// How many links have been STARTED — so the one that broke is
-    /// `at - 1` while the panic is in flight.
     at: usize,
 }
 
@@ -1491,9 +1068,6 @@ impl Chain {
         out
     }
 
-    /// Every link the plan names actually ran. Without this the plan and
-    /// the calls drift apart in silence and the map starts naming the
-    /// wrong scenario, which is the one thing a map may never do.
     pub fn finish(self) {
         assert_eq!(
             self.at,
@@ -1506,8 +1080,6 @@ impl Chain {
     }
 }
 
-/// Both command flavours the tests use, behind one tiny trait so the
-/// sandbox rules are written once.
 pub trait EnvSink {
     fn set_env(&mut self, key: &str, value: &std::ffi::OsStr);
     fn unset_env(&mut self, key: &str);
@@ -1531,8 +1103,6 @@ impl EnvSink for assert_cmd::Command {
     }
 }
 
-/// Kills the child on drop — a panicking test must not leak watchers
-/// or tunnel processes.
 pub struct ChildGuard(pub std::process::Child);
 
 impl Drop for ChildGuard {
@@ -1554,10 +1124,9 @@ fn copy_tree(src: &Path, dst: &Path) {
     }
 }
 
-/// Pull `~/.ulak/workspaces/<namespace>/<hash>/<name>` out of ulak's info line.
 pub fn extract_remote_dir(stderr: &str) -> Option<String> {
     let start = stderr.find("~/.ulak/workspaces/")?;
-    let rest = &stderr[start + 2..]; // drop "~/"
+    let rest = &stderr[start + 2..];
     let end = rest
         .find(|c: char| c.is_whitespace() || c == '\u{1b}')
         .unwrap_or(rest.len());

@@ -1,12 +1,4 @@
-//! Text fitted to terminal cells.
-//!
-//! Widths are counted in cells (`unicode_width`), never in bytes or
-//! chars, so wide characters neither overflow a column nor leave it
-//! ragged. A cut text ends in `…` and a path keeps its end
-//! (`fit_tail`), the part that tells two of them apart. Docker's own
-//! long forms read shorter here without losing a fact (`short_name`,
-//! `short_status`, `short_ports`), and a run of samples becomes a
-//! sparkline a few cells wide (`spark`).
+//! Text fitted to terminal cells, counted with `unicode_width`, never in bytes or chars.
 
 use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -18,8 +10,6 @@ pub(crate) fn width_of(spans: &[Span]) -> usize {
     spans.iter().map(Span::width).sum()
 }
 
-/// As many `words` as fit in `room` cells, joined by `sep`, leaving
-/// room for the `+N` that counts the rest: `(shown, rest)`.
 pub(crate) fn words_fitting(words: &[String], sep: &str, room: usize) -> (String, usize) {
     let mut shown = String::new();
     let mut count = 0;
@@ -43,7 +33,6 @@ pub(crate) fn words_fitting(words: &[String], sep: &str, room: usize) -> (String
     (shown, words.len() - count)
 }
 
-/// Cut a line into rows of at most `width` cells, spans and all.
 pub fn wrap(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
     if width == 0 {
         return vec![line];
@@ -75,7 +64,6 @@ pub fn wrap(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
     rows
 }
 
-/// Exactly `width` cells: padded, or cut with an ellipsis.
 pub fn fit(s: &str, width: usize) -> String {
     let w = s.width();
     if w <= width {
@@ -102,7 +90,6 @@ pub fn fit(s: &str, width: usize) -> String {
     out
 }
 
-/// `s` in at most `width` columns, keeping its end: "…/project/dir".
 pub fn fit_tail(s: &str, width: usize) -> String {
     if s.width() <= width {
         return s.to_string();
@@ -121,7 +108,6 @@ pub fn fit_tail(s: &str, width: usize) -> String {
         return String::new();
     }
     let tail: String = tail.into_iter().rev().collect();
-    // Start at a whole path component when there is one to start at.
     let tail = match tail.find('/') {
         Some(at) if at > 0 => &tail[at..],
         _ => &tail[..],
@@ -129,7 +115,6 @@ pub fn fit_tail(s: &str, width: usize) -> String {
     format!("…{tail}")
 }
 
-/// Greedy word wrap for prose: a word longer than the line is cut.
 pub fn wrap_words(text: &str, width: usize) -> Vec<String> {
     let mut rows: Vec<String> = Vec::new();
     let mut row = String::new();
@@ -164,7 +149,6 @@ pub fn wrap_words(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
-/// Pad a line of spans to `width` so a selection highlight spans the row.
 pub(crate) fn pad_line(mut spans: Vec<Span<'static>>, width: usize) -> Line<'static> {
     let used: usize = spans.iter().map(|s| s.width()).sum();
     if used > width {
@@ -189,12 +173,10 @@ pub(crate) fn pad_line(mut spans: Vec<Span<'static>>, width: usize) -> Line<'sta
     Line::from(spans)
 }
 
-/// Bytes as GiB with one decimal, the way Docker Desktop shows memory.
 pub fn gib(bytes: u64) -> String {
     format!("{:.1} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
 }
 
-/// A compact age: `4s`, `3m`, `2h`, `5d`.
 pub fn ago(now: u64, then: u64) -> String {
     let s = now.saturating_sub(then);
     match s {
@@ -207,7 +189,6 @@ pub fn ago(now: u64, then: u64) -> String {
 
 pub(crate) const SPARK: &[char] = &['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
-/// The name a container goes by inside its stack: `demo-web-1` → `web-1`.
 pub fn short_name(c: &Container) -> String {
     let name = c.name.trim_start_matches('/');
     let short = if c.project.is_empty() {
@@ -224,9 +205,6 @@ pub fn short_name(c: &Container) -> String {
     }
 }
 
-/// `.Status` in fewer cells, keeping every fact: `Up About a minute
-/// (healthy)` → `Up 1 min · healthy`, `Exited (0) 3 hours ago` →
-/// `Exited (0) 3 h ago`.
 pub fn short_status(status: &str) -> String {
     let mut s = status.to_string();
     for (long, short) in [
@@ -257,9 +235,7 @@ pub fn short_status(status: &str) -> String {
     s
 }
 
-/// Published ports as `docker ps` prints them, made shorter: IPv6 twins
-/// dropped, `0.0.0.0:` as `*:`, `/tcp` implied. `.Ports` is a display
-/// string joined with ", ", not a CSV flag value.
+// `.Ports` is a display string joined with ", ", not a CSV flag value.
 pub fn short_ports(raw: &str) -> String {
     let mut out: Vec<String> = Vec::new();
     for part in raw.split(", ").map(str::trim).filter(|p| !p.is_empty()) {
@@ -277,8 +253,6 @@ pub fn short_ports(raw: &str) -> String {
     out.join(" ")
 }
 
-/// A sparkline in block characters, scaled to the window's own peak but
-/// never below `floor`, so an idle container reads flat, not jittery.
 pub fn spark(values: &[f64], floor: f64) -> String {
     let peak = values.iter().copied().fold(floor, f64::max);
     values

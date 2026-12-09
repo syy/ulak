@@ -1,18 +1,3 @@
-//! The dry run's decisions and report: what a real sync would do.
-//!
-//! A dry run is the same survey with nothing written (`Survey::read`):
-//! neither digest cache is saved, the workspace is not created (a missing
-//! one reads as a server holding nothing), and no selection is recorded,
-//! claimed or sent. `preview_sync` makes every decision with the
-//! functions the real sync decides with, so the preview names the pushes,
-//! the pulls (with the deleted rows whose server copy comes home), the
-//! deletions and the held conflicts the real sync would reach over the
-//! same survey. The doomed rows are split by the same judgements as
-//! `sync::judge_doomed` without retiring anything (`preview_deletions`).
-//! sync.rs owns the dry run's reads (`sync::dry_run`) and its printing;
-//! this module owns the decisions and the lines, kept pure so they are
-//! tested without a server or a terminal.
-
 use anyhow::Result;
 
 use crate::sync::{
@@ -20,33 +5,17 @@ use crate::sync::{
     sent_without_history, spare_dirs_above, split_moved, split_never_landed, split_verdicts,
 };
 
-/// What a dry run found a real sync would do, in the order it would.
-/// Every list is sorted; a directory ends in `/`.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Preview {
-    /// Files and directories the push would send (`push_selection`,
-    /// `dir_selection`).
     pub(crate) push: Vec<String>,
-    /// The pushes that replace a differing server copy with no agreed
-    /// content on record, under `[sync] no_history = "send"`.
     pub(crate) over_history: Vec<String>,
-    /// Files the pull would bring home: server output over an unchanged
-    /// local copy (`pull_selection`), server-born files absent here, and
-    /// deleted files whose server copy comes home instead.
     pub(crate) pull: Vec<String>,
-    /// Files and directories the removal would take off the server.
     pub(crate) delete: Vec<String>,
-    /// A line for each claimed deletion a real sync keeps, saying why.
     pub(crate) kept: Vec<String>,
-    /// Files held with both copies kept and neither chosen
-    /// (`conflicts_among`), including no-history divergence under
-    /// `[sync] no_history = "hold"`.
     pub(crate) conflicts: Vec<String>,
 }
 
 impl Preview {
-    /// The report a dry run returns: what a real sync would count, with
-    /// no deletion pending, since none was listed and left.
     pub(crate) fn report(&self) -> SyncReport {
         SyncReport {
             pushed: self.push.len(),
@@ -59,14 +28,7 @@ impl Preview {
     }
 }
 
-/// Every decision a dry run shows, made over one survey by the functions
-/// the real sync decides with, and nothing sent: `push_selection` and
-/// `dir_selection` for the way up, `pull_selection` and the creating
-/// pass's `selection::unclaimed` for the way down, `conflicts_among` for
-/// what is held, and `preview_deletions` for the removal. `copies` is
-/// None when the server's copies of the doomed rows could not be read;
-/// every row is then listed. `absent_here` is the creating pass's
-/// `--ignore-existing`, asked of this machine's tree.
+// Decides with the real sync's own functions and writes nothing.
 pub(crate) fn preview_sync(
     no_history: crate::config::NoHistory,
     survey: &Survey,
@@ -147,7 +109,6 @@ pub(crate) fn preview_sync(
     })
 }
 
-/// One line of a dry run's report, by how it is shown.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Said {
     Heading(String),
@@ -155,9 +116,6 @@ pub(crate) enum Said {
     Warn(String),
 }
 
-/// A dry run's report, split from the printing so it is tested without a
-/// terminal. `keep_local` and `keep_remote` are the resolution commands as
-/// this project spells them.
 pub(crate) fn preview_lines(preview: &Preview, keep_local: &str, keep_remote: &str) -> Vec<Said> {
     fn section(out: &mut Vec<Said>, heading: String, mark: &str, names: &[String]) {
         if names.is_empty() {
@@ -185,7 +143,6 @@ pub(crate) fn preview_lines(preview: &Preview, keep_local: &str, keep_remote: &s
         "-",
         &preview.delete,
     );
-    // Said beside the deletions they are not.
     out.extend(preview.kept.iter().cloned().map(Said::Item));
     section(
         &mut out,
@@ -209,24 +166,13 @@ pub(crate) fn preview_lines(preview: &Preview, keep_local: &str, keep_remote: &s
     out
 }
 
-/// What a dry run says of the doomed rows, split by the same judgements
-/// as `judge_doomed` without retiring anything — a dry run writes nothing.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct DeletionPreview {
-    /// The rows a real sync would delete.
     pub(crate) delete: Vec<String>,
-    /// The rows whose server copy a real sync would bring home instead:
-    /// changed on the server since they last agreed (`retire_moved`), or
-    /// the server's own file under a send that never landed
-    /// (`retire_never_landed`). Both claims are retired, so the pull's
-    /// creating pass lands them.
     pub(crate) home: Vec<String>,
-    /// A line for each row a real sync keeps, saying why.
     pub(crate) kept: Vec<String>,
 }
 
-/// The doomed rows as a real sync would judge them over `copies`. Split
-/// from the printing for the reason `slipped_past_the_ignores` is.
 pub(crate) fn preview_deletions(
     doomed: Vec<String>,
     common: &crate::baseline::State,
@@ -261,11 +207,6 @@ pub(crate) fn preview_deletions(
 mod tests {
     use super::*;
 
-    /// The report a dry run prints: one heading per kind with every name
-    /// under it, the conflict hint spelled with this project's commands,
-    /// and a warning per file a real sync would send over a server copy
-    /// with no shared history. Nothing to do prints nothing but the
-    /// summary.
     #[test]
     fn a_dry_run_report_names_each_kind_under_its_own_heading() {
         let preview = Preview {

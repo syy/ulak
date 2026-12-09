@@ -31,8 +31,8 @@ A project's **footprint is the set of paths its Compose model references**, not
 its directory tree. Read `footprint.rs` before changing which bytes travel.
 Compose is resolved on the server; never parse its YAML locally.
 
-Read the owning module's `//!` header before changing its decision, and update
-that header when its rationale changes. Modules below are in `crates/ulak/src/`.
+Read the owning module before changing its decision. Modules below are in
+`crates/ulak/src/`.
 
 | Decision | Owner |
 |---|---|
@@ -76,8 +76,8 @@ Compute each answer once, in its owner:
 
 ## Data safety
 
-These are review invariants. The owning headers describe the algorithms and
-edge cases; read them before changing sync, including performance changes.
+These are review invariants. Read the owning modules before changing sync,
+including performance changes.
 
 - Never use `rsync --delete`. Remote deletion needs a ledger claim and local
   absence; use explicit removal or the channel's guarded unlink with receipts.
@@ -136,7 +136,7 @@ Never hand-edit generated files. Keep user-visible behaviour documented in
 ## Tests
 
 Unit tests live at the bottom of their module; e2e targets are in
-`crates/ulak/tests/`. Read `tests/common/mod.rs`'s header before writing e2e tests.
+`crates/ulak/tests/`. Read `tests/common/mod.rs` before writing e2e tests.
 
 - Missing required tools must fail with the tool name and fix command, not silently skip.
   Assert a filtered test set is non-empty before iterating; test accepting and refusing cases.
@@ -172,17 +172,17 @@ CI denies Clippy warnings, including in tests. Also follow these project rules:
 - Sort command-line and audit output (`BTreeMap` or explicit sort).
   Directory ledger rows end in `/`; use `ledger::dir_row`.
 
-## Comments and evidence
+## Comments
 
-Keep cross-module rationale in the owner's `//!` header and regression details
-in tests. Inline comments explain local ordering, ownership and safety traps.
-Avoid repeating algorithms or bug histories in this guide or beside each caller.
+Do not add comments by default. Rely on clear names, small functions, and tests.
 
-External parsing/routing claims need a reproducible command, observed result
-and tool version; re-measure when changing them. Keep exact timings and byte
-counts only to justify a bound or threshold. Preserve past failures when they
-explain a dangerous alternative; otherwise Git history suffices. Match the
-module's density: core safety needs rationale, plumbing should stay sparse.
+- Never narrate what the code does, repeat contracts, write essay-style `//!`
+  headers or `///` blocks on private items, add section banners, or embed bug
+  histories and past measurements (git history owns those).
+- Keep comments only when removing them would hide a non-obvious safety
+  invariant, ordering trap, `unsafe` precondition (`// SAFETY:` in `dirfd.rs`),
+  external tool quirk, or functional doc (`clap` `///` in `cli.rs`). Keep each
+  note to 1-2 lines.
 
 ## Commits and environment
 

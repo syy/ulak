@@ -1,42 +1,9 @@
-//! `docker run` and `docker create` against a real server: the route
-//! whose flags quietly name directories on THIS machine.
-//!
-//! `docker run -v .:/app node npm test` is the most common thing anybody
-//! types and the one that cannot be forwarded. On the server `.` is
-//! wherever the ssh session landed, so the container mounts the wrong
-//! tree — or an empty new one docker helpfully creates — and nothing
-//! errors. The test suite inside it just runs against no source code.
-//!
-//! So no scenario here asserts an exit status. Every one of them makes
-//! the two machines DISAGREE first: a decoy of the same name is planted
-//! in the server's login directory, holding different bytes, and the
-//! container is asked to read the file. A forwarded command reads the
-//! decoy and exits 0. Only the bytes tell them apart.
-//!
-//! The `.env` scenario is the one that already went wrong. Classifying a
-//! source by `./` alone sent every dotfile down the named-volume arm,
-//! where nothing is synced, nothing is respelled and nothing is said —
-//! and Docker, which reads any leading dot as a host path, then mounted
-//! the SERVER's `.env` into the container. That is this route's whole
-//! failure mode reached through a spelling, and until now it had no
-//! end-to-end test at all: `Route::Footprint` was the only transport in
-//! the catalog with zero coverage.
-//!
-//! Cost: these scenarios share ONE fixture (`TestServer::shared`) and
-//! run in parallel, so everything each of them makes — container names,
-//! image tags, volumes, decoys — carries the scenario's own name.
-
 mod common;
 
 use common::{TestServer, Workspace};
 
-/// The image every scenario runs.
 const IMAGE: &str = "alpine:3.20";
 
-/// A workspace pointed at the shared server, with the base image
-/// present. `needs_image` pulls it once for the whole binary: ten
-/// scenarios pulling it at the same moment is a Docker Hub rate limit,
-/// not a test.
 fn footprint_workspace(server: &TestServer) -> Workspace {
     server.needs_image(IMAGE);
     let ws = Workspace::new();
@@ -44,14 +11,8 @@ fn footprint_workspace(server: &TestServer) -> Workspace {
     ws
 }
 
-/// A file of the same name in the server's LOGIN directory, holding
-/// different bytes.
-///
-/// This is the whole method. An ssh session lands in `$HOME`, so a
-/// forwarded `-v ./app:/app` is resolved by the server's own docker
-/// against `$HOME` — and if nothing is there, docker CREATES it, empty,
-/// and the container reads an empty directory while exiting 0. Planting
-/// something readable and wrong turns that silence into a comparison.
+// An ssh session lands in `$HOME`, so a forwarded `-v ./app:/app` would read this
+// decoy, or an empty directory docker silently creates.
 fn plant_a_decoy(server: &TestServer, rel: &str, body: &str) {
     let out = server.ssh(&format!(
         "set -e; mkdir -p \"$(dirname ~/{rel})\"; printf %s {body} > ~/{rel}",
@@ -64,30 +25,19 @@ fn plant_a_decoy(server: &TestServer, rel: &str, body: &str) {
     );
 }
 
-/// Read a decoy back. A scenario asserts on this as well as on the
-/// container's output: the local file must reach the container AND the
-/// server's own copy must be left exactly as it was, because a sync that
-/// overwrote it would pass the first assertion for the wrong reason.
+// Asserted too: a sync that overwrote the decoy would pass the content check wrongly.
 fn decoy_says(server: &TestServer, rel: &str) -> String {
     let out = server.ssh(&format!("cat ~/{rel} 2>/dev/null"));
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// Everything a scenario leaves on the server, removed however it ends.
-///
-/// The backend may be somebody's real host, so the decoys go too — and
-/// `rmdir` rather than `rm -rf` for the ones docker may have created:
-/// it removes an empty directory and refuses everything else, which is
-/// exactly the difference between clearing up after a regression and
-/// deleting a file that was already there.
+// The backend may be a real host: `rmdir`, not `rm -rf`, for paths docker may have
+// created, so only an empty directory can go.
 struct RemoteCleanup<'a> {
     server: &'a TestServer,
     containers: Vec<String>,
     volumes: Vec<String>,
-    /// Paths under the server's home, removed with `rm -f`.
     decoys: Vec<String>,
-    /// Paths under the server's home removed only if they are empty
-    /// directories docker itself made.
     docker_made: Vec<String>,
 }
 
@@ -114,9 +64,7 @@ impl Drop for RemoteCleanup<'_> {
         );
         removals.extend(self.decoys.iter().map(|d| format!("rm -rf ~/{d}")));
         removals.extend(self.docker_made.iter().map(|d| format!("rmdir ~/{d}")));
-        // Silenced and forgiven one at a time: most of these are already
-        // gone, and a single `|| true` at the end would let a real
-        // failure hide behind an expected one.
+        // Forgiven one at a time: a single `|| true` would hide a real failure.
         let script = removals
             .iter()
             .map(|r| format!("{r} >/dev/null 2>&1 || true"))
@@ -126,16 +74,6 @@ impl Drop for RemoteCleanup<'_> {
     }
 }
 
-// ─── bind sources ───────────────────────────────────────────────────
-
-/// The headline claim, and the only one that needs no flag at all to be
-/// interesting: `-v ./app:/app` mounts THIS machine's directory.
-///
-/// The decoy is what makes it a test rather than a smoke check. Without
-/// one, a forwarded command would mount an empty directory docker
-/// created in the server's home and the container would print nothing —
-/// which an "is not empty" assertion catches but a careless one does
-/// not. With it, the two readings produce two different strings.
 #[test]
 fn a_relative_bind_source_is_this_machines_directory_and_not_the_servers() {
     let Some(server) = TestServer::shared() else {
@@ -173,41 +111,17 @@ fn a_relative_bind_source_is_this_machines_directory_and_not_the_servers() {
     ws.forget_on_server(&server);
 }
 
-/// The regression this whole file was written for.
-///
-/// A `-v` source with no leading slash or dot is a NAMED VOLUME, which
-/// is daemon state and nothing of ours to carry. Reading that rule as
-/// "starts with `./` or `../`" put every dotfile on the wrong side of
-/// it — and Docker reads ANY leading dot as a host path (a volume name
-/// is `[a-zA-Z0-9][a-zA-Z0-9_.-]*` and cannot begin with one), so
-/// `-v .env:/x` was forwarded verbatim and the container was handed the
-/// SERVER's `.env`. Nothing was synced, nothing was respelled, nothing
-/// was said, and the command exited 0.
-///
-/// Two dotfiles here for two different reasons: one this scenario owns,
-/// so a decoy can be planted and removed even when the backend is
-/// somebody's real host — that is the one that proves the pre-fix
-/// behaviour was silently WRONG rather than merely broken — and `.env`
-/// itself, because it is the name people actually type. Nothing is
-/// planted for `.env`; a regression would have docker create it as an
-/// empty directory in the server's home, which `RemoteCleanup` takes
-/// back with `rmdir` and nothing else.
 #[test]
 fn a_dotfile_bind_source_is_a_path_and_not_a_volume_name() {
     let Some(server) = TestServer::shared() else {
         return;
     };
     let ws = footprint_workspace(&server);
-    // A dotfile whose name is this test's alone, so the decoy can be
-    // planted and removed on a real host without touching anything of
-    // the user's. `.env` itself is covered below, where nothing is
-    // planted for exactly that reason.
+    // A dotfile only this test uses, so the decoy is safe to plant on a real host.
     let dotfile = format!(".{}", unique("decoyrc"));
     let mut cleanup = RemoteCleanup::new(&server);
     cleanup.decoys.push(dotfile.clone());
-    // Only reachable if the classification regresses: docker creates a
-    // missing bind source, so a forwarded `-v .env:/x` leaves an empty
-    // directory named `.env` in the server's home.
+    // Docker creates a missing bind source, so a regression leaves an empty `.env` dir.
     cleanup.docker_made.push(".env".into());
 
     ws.write(&dotfile, "LOCAL-DOTFILE\n");
@@ -239,10 +153,6 @@ fn a_dotfile_bind_source_is_a_path_and_not_a_volume_name() {
         "the sync wrote over the server's login directory instead of the workspace"
     );
 
-    // The other half of the same claim, in the place the transport can
-    // be seen rather than inferred: both dotfiles reached the workspace.
-    // A named volume would have left the workspace without them, and
-    // `.env` is the name that made this worth a test.
     for (name, body) in [
         (dotfile.as_str(), "LOCAL-DOTFILE\n"),
         (".env", "PROBE=LOCAL-ENV\n"),
@@ -257,12 +167,6 @@ fn a_dotfile_bind_source_is_a_path_and_not_a_volume_name() {
     ws.forget_on_server(&server);
 }
 
-/// `--mount` is the same claim through a different parser: a CSV record
-/// whose `source=` field is the only part that moves. Splitting it the
-/// obvious way rather than as a record is what made a path vanish from
-/// the spec entirely — never synced, never respelled, never mentioned —
-/// so the flag earns a scenario of its own rather than a unit test's
-/// word that the two agree.
 #[test]
 fn a_mount_flag_bind_source_travels_like_a_dash_v_one() {
     let Some(server) = TestServer::shared() else {
@@ -294,18 +198,12 @@ fn a_mount_flag_bind_source_travels_like_a_dash_v_one() {
     ws.forget_on_server(&server);
 }
 
-/// The one place a bare word means the opposite of what it means after
-/// `-v`, so it is the one place a shared rule would be wrong in both
-/// directions at once.
 #[test]
 fn an_env_file_is_read_here_and_its_values_reach_the_container() {
     let Some(server) = TestServer::shared() else {
         return;
     };
     let ws = footprint_workspace(&server);
-    // A bare word is a NAMED VOLUME after `-v` and a file in the cwd
-    // after `--env-file`, so this is the one flag where the same
-    // spelling has to be read the other way.
     let file = format!("{}.env", unique("probe"));
     let mut cleanup = RemoteCleanup::new(&server);
     cleanup.decoys.push(file.clone());
@@ -330,10 +228,6 @@ fn an_env_file_is_read_here_and_its_values_reach_the_container() {
     ws.forget_on_server(&server);
 }
 
-/// A bind mount is two directions, and only one of them is the sync.
-/// `docker run -v ./out:/out … build` that leaves its artefacts on the
-/// server is a build the user cannot see, which is the same result as a
-/// build that never ran.
 #[test]
 fn what_the_container_wrote_into_a_bind_mount_comes_home() {
     let Some(server) = TestServer::shared() else {
@@ -342,9 +236,7 @@ fn what_the_container_wrote_into_a_bind_mount_comes_home() {
     let ws = footprint_workspace(&server);
     let dir = unique("out");
 
-    // The directory has to exist here first. A bind source that is not
-    // here yet earns no filter rule in either direction — deliberately,
-    // upstream — so nothing would be pushed and nothing could be pulled.
+    // Must exist locally first: a missing bind source earns no filter rule either way.
     ws.write(&format!("{dir}/.keep"), "");
 
     let out = ws
@@ -369,20 +261,12 @@ fn what_the_container_wrote_into_a_bind_mount_comes_home() {
     ws.forget_on_server(&server);
 }
 
-/// The boundary from the other side: not everything that looks like a
-/// path is ours, and carrying the ones that are not would be its own
-/// kind of wrong machine.
 #[test]
 fn an_absolute_path_outside_the_workspace_stays_the_servers_own() {
     let Some(server) = TestServer::shared() else {
         return;
     };
     let ws = footprint_workspace(&server);
-    // `-v /var/run/docker.sock:/var/run/docker.sock` is the shape this
-    // protects: an absolute path outside the workspace can only usefully
-    // mean the server's own filesystem, and carrying it would be
-    // nonsense. Said out loud rather than done silently, because a user
-    // who meant their own machine has to be able to tell.
     let outside = format!("/tmp/{}", unique("server-owned"));
     let made = server.ssh(&format!(
         "set -e; mkdir -p {d}; printf 'SERVER-OWNED\\n' > {d}/marker.txt",
@@ -427,10 +311,6 @@ fn an_absolute_path_outside_the_workspace_stays_the_servers_own() {
     ws.forget_on_server(&server);
 }
 
-/// The mirror image of every other scenario here, and the reason the
-/// dotfile rule has to be a rule rather than a widening: a name that is
-/// NOT a path must not become one. Turning `pgdata:/var/lib/postgresql`
-/// into a synced directory would trade a database for an empty mount.
 #[test]
 fn a_named_volume_is_daemon_state_and_nothing_local() {
     let Some(server) = TestServer::shared() else {
@@ -470,12 +350,6 @@ fn a_named_volume_is_daemon_state_and_nothing_local() {
     ws.forget_on_server(&server);
 }
 
-// ─── docker create ──────────────────────────────────────────────────
-
-/// `docker create` is the route's other half, and `--cidfile` is its one
-/// OUTPUT: docker writes it on the server, so it has to be cleared there
-/// first and fetched back after. Left alone, the user is told the file
-/// was written and finds nothing where they were told to look.
 #[test]
 fn a_created_container_leaves_its_id_file_on_this_machine() {
     let Some(server) = TestServer::shared() else {
@@ -522,10 +396,6 @@ fn a_created_container_leaves_its_id_file_on_this_machine() {
         "the id file names a container the remote daemon does not have"
     );
 
-    // `create` writes the container down and stops. A container that is
-    // already running would mean `run` and `create` had been collapsed
-    // into one, which is the sort of thing an exit-status test waves
-    // through.
     let state = server.ssh(&format!(
         "docker container inspect --format '{{{{.State.Status}}}}' {}",
         q(&name)
@@ -539,12 +409,6 @@ fn a_created_container_leaves_its_id_file_on_this_machine() {
     ws.forget_on_server(&server);
 }
 
-/// A `--cidfile` and nothing else: no bind, no context, nothing to
-/// push. The whole prepare-the-workspace block was gated on there being
-/// something to sync, so this shape reached `clear_remote_cidfile`'s
-/// `mkdir -p` and `rm -f` with no lock taken and no manifest read —
-/// `ensure_workspace`, which is the one place that proves the directory
-/// is ours, only ran from inside the sync.
 #[test]
 fn a_run_that_only_names_a_cidfile_still_claims_the_workspace() {
     let Some(server) = TestServer::shared() else {
@@ -575,10 +439,6 @@ fn a_run_that_only_names_a_cidfile_still_claims_the_workspace() {
     ));
     assert_eq!(here.trim(), String::from_utf8_lossy(&theirs.stdout).trim());
 
-    // The manifest is what `ensure_workspace` writes and reads back
-    // before anything is allowed to mutate the tree. Without it, the
-    // `rm -f` above went into a directory nobody had checked belonged
-    // to this checkout.
     let ids = ws.workspace_ids();
     assert!(
         !ids.is_empty(),
@@ -599,18 +459,7 @@ fn a_run_that_only_names_a_cidfile_still_claims_the_workspace() {
     ws.forget_on_server(&server);
 }
 
-/// Docker opens the id file before it creates the container and makes
-/// no directory for it. Measured on 29.4.0: `docker run --cidfile
-/// nosuchdir/id.cid alpine:3.20 true` answers "failed to create the
-/// container ID file: open nosuchdir/id.cid: no such file or directory",
-/// exits 127, and leaves no container behind.
-///
-/// Here the file is written on the SERVER, where `clear_remote_cidfile`
-/// makes the parent with `mkdir -p` — so the missing directory stopped
-/// nothing. The container ran, only the write home failed, and it failed
-/// after the fact: reported to stderr while docker's own 0 went out as
-/// the exit code. A run docker would have refused came back saying it
-/// had worked, which is the one answer a script reads.
+// Docker makes no directory for `--cidfile` and refuses (exit 127) when it is missing.
 #[test]
 fn a_cidfile_with_no_directory_here_refuses_before_a_container_exists() {
     let Some(server) = TestServer::shared() else {
@@ -653,12 +502,6 @@ fn a_cidfile_with_no_directory_here_refuses_before_a_container_exists() {
     ws.forget_on_server(&server);
 }
 
-// ─── the shapes that must NOT change ────────────────────────────────
-
-/// The shape that must not have been slowed down or bent by any of the
-/// above: `docker run --rm alpine ls` names nothing here and should cost
-/// exactly one ssh — no workspace, no sync, no rewrite, and still the
-/// remote daemon's answer with the remote daemon's exit code.
 #[test]
 fn a_run_that_names_nothing_local_still_lands_on_the_remote_daemon() {
     let Some(server) = TestServer::shared() else {
@@ -669,10 +512,6 @@ fn a_run_that_names_nothing_local_still_lands_on_the_remote_daemon() {
     let mut cleanup = RemoteCleanup::new(&server);
     cleanup.containers.push(name.clone());
 
-    // `docker run --rm alpine ls` names nothing on this machine and must
-    // cost exactly one ssh — no sync, no workspace, no rewrite. The
-    // proof that it still went SOMEWHERE is a container the remote
-    // daemon has and this machine does not.
     ws.ulak(&server)
         .args(["docker", "run", "--name", &name, IMAGE, "true"])
         .assert()
@@ -695,8 +534,6 @@ fn a_run_that_names_nothing_local_still_lands_on_the_remote_daemon() {
         "{name} was created on the LOCAL daemon, so the run never left this machine"
     );
 
-    // The exit code is the whole answer for a script, and a route that
-    // syncs, rewrites and pulls has three places to lose it.
     let out = ws
         .ulak(&server)
         .args(["docker", "run", "--rm", IMAGE, "sh", "-c", "exit 7"])
@@ -713,17 +550,7 @@ fn a_run_that_names_nothing_local_still_lands_on_the_remote_daemon() {
     ws.forget_on_server(&server);
 }
 
-// A bind source ABOVE the workspace is refused rather than guessed, and
-// that scenario now lives in `e2e_tree.rs` beside the other refusals.
-// It belongs there because `RunSpec::parse` raises it before anything
-// opens a connection: here it took a share of the fixture and never
-// sent a byte over it.
-
-// ─── helpers ────────────────────────────────────────────────────────
-
-/// A name no other scenario on this shared server can be using: the
-/// suite's own prefix, the process id (two checkouts, one host) and a
-/// counter (two scenarios in one process).
+// Prefix, pid (two checkouts, one host) and counter (two scenarios, one process).
 fn unique(what: &str) -> String {
     use std::sync::atomic::{AtomicU32, Ordering};
     static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -734,9 +561,6 @@ fn unique(what: &str) -> String {
     )
 }
 
-/// Fail with BOTH streams. A run that never reached the daemon comes
-/// back with empty stdout, and the content assertion that follows would
-/// then blame the bytes instead of the connection.
 fn assert_run(out: &std::process::Output, what: &str) {
     assert!(
         out.status.success(),
@@ -747,8 +571,6 @@ fn assert_run(out: &std::process::Output, what: &str) {
     );
 }
 
-/// A file in this workspace as it exists ON THE SERVER — which separates
-/// "the sync never carried it" from "the mount read the wrong thing".
 fn remote_read(ws: &Workspace, server: &TestServer, rel: &str) -> String {
     let ids = ws.workspace_ids();
     let id = ids.first().expect("a workspace was registered");
@@ -785,8 +607,6 @@ fn siblings(path: &std::path::Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// One level of shell quoting for the scripts the harness hands to the
-/// server's own shell.
 fn q(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', r"'\''"))
 }

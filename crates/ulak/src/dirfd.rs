@@ -1,21 +1,4 @@
-//! Reaching a name below a directory without ever following a symlink.
-//!
-//! A pulled file lands through directories ulak does not control: any
-//! local process may swap a checked directory for a symlink between the
-//! check and the write, and a pathname-based `rename` or `link` then
-//! follows it out of the workspace. Checking twice does not close that
-//! window; only holding each directory open does. Every step here is
-//! relative to a descriptor already held, and every name is opened with
-//! `O_NOFOLLOW`, so the directory that was checked is the directory that
-//! is written — the same discipline `stream.py` keeps on the server.
-//! Measured: a parent swapped by `renamex_np(RENAME_SWAP)` during `land`
-//! received the pulled bytes outside the workspace.
-//!
-//! This is the crate's only unsafe code outside tests (stream.rs's tests
-//! swap directories through `libc`): std has no stable `openat` family
-//! (`std::fs::Dir` is unstable), so the calls go through `libc`. Each
-//! wrapper checks the return value and takes ownership of a descriptor
-//! at most once.
+//! Names below a held directory descriptor, every one opened O_NOFOLLOW; never by pathname.
 
 use std::ffi::{CString, OsStr};
 use std::fs::File;
@@ -24,14 +7,10 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-/// An open directory, the base for every name below it.
 pub struct Dir(OwnedFd);
 
-/// What stands under a name, read without following it.
 pub enum Entry {
     Absent,
-    /// Present; the metadata when it could be opened as itself (a
-    /// symlink or a socket cannot, and is present all the same).
     Present(Option<std::fs::Metadata>),
 }
 
@@ -68,12 +47,7 @@ fn not_a_directory(e: &io::Error) -> bool {
 }
 
 impl Dir {
-    /// The anchor itself. Symlinks ABOVE it are the user's own layout
-    /// (macOS's `/tmp` is one) and are followed to reach its parent; the
-    /// anchor's own name is opened with `O_NOFOLLOW`, because the anchor is
-    /// canonical (config.rs) and a symlink standing there now means the
-    /// project directory was replaced after it was chosen. Measured: a
-    /// root swapped for a symlink sent the pull elsewhere.
+    // Symlinks above the anchor are the user's layout; the anchor's own name is O_NOFOLLOW.
     pub fn open(path: &Path) -> io::Result<Dir> {
         let (Some(parent), Some(last)) = (path.parent(), path.file_name()) else {
             return Dir::open_followed(path);
@@ -98,9 +72,6 @@ impl Dir {
         .map(Dir)
     }
 
-    /// The child directory `name`, created when absent. None when the name
-    /// holds a symlink or anything but a directory. The bool says whether
-    /// this call created it.
     pub fn child(&self, name_: &OsStr) -> io::Result<Option<(Dir, bool)>> {
         let c = name(name_)?;
         let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
@@ -128,8 +99,7 @@ impl Dir {
         }
     }
 
-    /// What `name` holds, opened with `O_NOFOLLOW | O_NONBLOCK` so neither
-    /// a symlink nor a FIFO is traversed or waited on.
+    // O_NONBLOCK too, so a FIFO standing here is never waited on.
     pub fn entry(&self, name_: &OsStr) -> io::Result<Entry> {
         let c = name(name_)?;
         let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
@@ -141,7 +111,6 @@ impl Dir {
         }
     }
 
-    /// A new regular file `name`, refused when anything stands there.
     pub fn create(&self, name_: &OsStr, mode: u32) -> io::Result<File> {
         let c = name(name_)?;
         let flags =
@@ -152,14 +121,12 @@ impl Dir {
             .map(File::from)
     }
 
-    /// `rename(2)` from a name here to a name in `to`, both by descriptor.
     pub fn rename(&self, from: &OsStr, to: &Dir, to_name: &OsStr) -> io::Result<()> {
         let (a, b) = (name(from)?, name(to_name)?);
         // SAFETY: valid descriptors and NUL-terminated names.
         ok(unsafe { libc::renameat(self.0.as_raw_fd(), a.as_ptr(), to.0.as_raw_fd(), b.as_ptr()) })
     }
 
-    /// `link(2)`, which refuses an existing destination name.
     pub fn link(&self, from: &OsStr, to: &Dir, to_name: &OsStr) -> io::Result<()> {
         let (a, b) = (name(from)?, name(to_name)?);
         // SAFETY: valid descriptors and NUL-terminated names; flag 0 never
@@ -187,13 +154,10 @@ impl Dir {
         ok(unsafe { libc::unlinkat(self.0.as_raw_fd(), c.as_ptr(), libc::AT_REMOVEDIR) })
     }
 
-    /// Another descriptor for this same directory.
     pub fn try_clone(&self) -> io::Result<Dir> {
         Ok(Dir(self.0.try_clone()?))
     }
 
-    /// The directory's own mode, set through the descriptor held, never
-    /// through its name.
     pub fn set_mode(&self, mode: u32) -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         File::from(self.0.try_clone()?).set_permissions(std::fs::Permissions::from_mode(mode))
@@ -204,9 +168,6 @@ impl Dir {
 mod tests {
     use super::*;
 
-    /// Every step accepts a real directory and refuses a symlink in its
-    /// place — including one the test plants where a directory would
-    /// otherwise be created.
     #[test]
     fn a_directory_is_reached_and_a_symlink_never_is() {
         let root = tempfile::tempdir().unwrap();
@@ -257,9 +218,6 @@ mod tests {
         assert!(std::fs::read_dir(outside.path()).unwrap().next().is_none());
     }
 
-    /// The anchor is reached through the symlinks above it — a tempdir
-    /// on macOS lives under `/var`, itself a symlink — but a symlink
-    /// standing in the anchor's own place is refused.
     #[test]
     fn an_anchor_replaced_by_a_symlink_is_refused_and_one_above_it_is_not() {
         let base = tempfile::tempdir().unwrap();

@@ -1,31 +1,14 @@
-//! Terminal escape sequences inside text that another program wrote:
-//! container logs, and the frames `docker stats` paints.
-//!
-//! The dashboard draws into cells it owns, so a raw escape byte copied
-//! from a log line would move ITS cursor or recolour ITS frame. Every
-//! foreign line therefore passes through here first. Colour is kept —
-//! SGR is translated into the dashboard's own styles, because a log
-//! whose errors are red is half of why people read logs in colour — and
-//! everything else (cursor moves, screen clears, OSC titles and links)
-//! is dropped. A carriage return keeps only what was written after it,
-//! which is what a terminal shows for a progress line.
-//!
-//! `docker stats` streams one frame per tick as `ESC[H` + JSON lines,
-//! each ending `ESC[K`, then `ESC[J` (Docker 29.6.2, measured with
-//! `docker stats --format '{{json .}}' | od -c`). `strip` turns that
-//! into the plain JSON lines `engine::parse_stats` reads.
+//! Escape sequences in foreign text: SGR becomes dashboard styles, everything else is dropped.
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 
 const TAB: usize = 8;
 
-/// The visible text alone, with no escape sequence and no control byte.
 pub fn strip(raw: &str) -> String {
     spans(raw).into_iter().map(|(_, text)| text).collect()
 }
 
-/// The visible text as styled spans, ready for a ratatui `Line`.
 pub fn styled(raw: &str) -> Vec<Span<'static>> {
     spans(raw)
         .into_iter()
@@ -33,13 +16,9 @@ pub fn styled(raw: &str) -> Vec<Span<'static>> {
         .collect()
 }
 
-/// One pass over the bytes: text accumulates under the current style,
-/// and an SGR sequence closes the run. Malformed or unterminated
-/// sequences are dropped rather than printed, which is the safe failure:
-/// a stray `ESC` must never reach the real terminal.
+// Malformed or unterminated sequences are dropped: a stray `ESC` must never reach the terminal.
 fn spans(raw: &str) -> Vec<(Style, String)> {
-    // Only what follows the last carriage return survives, as on screen.
-    // A trailing CR (CRLF logs) is not an overwrite of anything.
+    // Only what follows the last CR survives, as on screen; a trailing CR (CRLF) overwrites none.
     let raw = raw.strip_suffix('\r').unwrap_or(raw);
     let raw = raw.rsplit('\r').next().unwrap_or(raw);
     let mut out: Vec<(Style, String)> = Vec::new();
@@ -77,7 +56,6 @@ fn spans(raw: &str) -> Vec<(Style, String)> {
                         }
                     }
                 }
-                // A two-byte escape (`ESC 7`, `ESC c`, …): drop both.
                 Some(_) | None => {}
             },
             '\t' => {
@@ -102,8 +80,7 @@ fn flush(out: &mut Vec<(Style, String)>, style: Style, text: &mut String) {
     }
 }
 
-/// Apply one SGR parameter list. `:` sub-parameters (`38:5:196`) are read
-/// like `;`, which is how every terminal that accepts them treats them.
+// `:` sub-parameters (`38:5:196`) read like `;`, as every terminal that accepts them does.
 fn sgr(mut style: Style, params: &str) -> Style {
     let codes: Vec<u16> = params
         .split([';', ':'])
@@ -149,7 +126,6 @@ fn sgr(mut style: Style, params: &str) -> Style {
     style
 }
 
-/// `5;n` or `2;r;g;b` after a 38/48, and how many codes it consumed.
 fn extended(rest: &[u16]) -> (Option<Color>, usize) {
     match rest {
         [5, n, ..] => (Some(Color::Indexed((*n).min(255) as u8)), 2),
@@ -232,7 +208,6 @@ mod tests {
         );
     }
 
-    /// The exact bytes Docker 29.6.2 streams for one stats frame.
     #[test]
     fn a_docker_stats_frame_strips_to_its_json() {
         let frame = "\x1b[H{\"ID\":\"50ac9ff6d76c\"}\x1b[K";
@@ -267,7 +242,6 @@ mod tests {
         assert_eq!(strip("ok\x1b[31"), "ok");
         assert_eq!(strip("ok\x1b"), "ok");
         assert_eq!(strip("ok\x1b]0;never ends"), "ok");
-        // A huge parameter neither panics nor wraps into a colour.
         assert_eq!(runs("\x1b[38;5;99999mX")[0].0.fg, Some(Color::Indexed(255)));
         assert_eq!(runs("\x1b[38;5mX")[0].0.fg, None);
     }

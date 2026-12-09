@@ -1,33 +1,4 @@
-//! A recorded digest may stand in for reading a file only while the file's
-//! identity stamp still matches and the file was already old when hashed.
-//!
-//! A full reconcile fingerprints every selected leaf on both ends
-//! (baseline.rs). Hashing every selected file costs orders of magnitude
-//! more than the lstat walk that finds them, and a restart used to pay it
-//! twice. Rereading a file whose device, inode, size, mode and
-//! nanosecond mtime and ctime are unchanged proves nothing the stamp did
-//! not; git's index and rsync's quick check rest on the same fact. The one
-//! hole is a write landing in the same clock granule as the change that was
-//! hashed — Linux stamps files from a coarse clock and some filesystems
-//! keep whole seconds — so an entry is trusted only when the hashing moment
-//! lies `SLACK` past the file's last change. A younger entry is recorded
-//! but rehashed next time; git calls these racily clean. Nothing here is a
-//! fact of its own: a cache that cannot be read is an empty cache, never
-//! an error, and a mismatched stamp is simply a miss.
-//!
-//! Keys are the walk's anchor-relative UTF-8 names, under one file per
-//! anchor (`workspaces/<id>/fingerprints/<anchor hash>.json`, checkout-wide
-//! like the identity state beside it, since the files it describes are the
-//! same for every destination): a lossy rendering of a path could serve
-//! one file's digest for another. Entries not asked about in a session are
-//! dropped on save, so the file tracks the current selection. Writers hold
-//! the workspace lock, or an unlocked pull loses only its own additions to
-//! a concurrent rename. The stamp's ctime comes from the filesystem's clock
-//! and the hashing moment from this process's: a network mount with a
-//! skewed server clock can trust a stale entry, the same trust rsync's
-//! quick check extends there. baseline.py keeps the server's twin under the
-//! workspace's private .baseline/ with the same rule; the two must not
-//! diverge, and a test here runs baseline.py's own rule to keep them one.
+//! A recorded digest answers only while its stamp matches and the file was old when hashed.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -39,16 +10,13 @@ use sha2::{Digest, Sha256};
 use crate::baseline::Contents;
 use crate::selection::Stamp;
 
-/// How far past a file's last change the hashing moment must lie before
-/// the stamp alone may answer for the bytes.
+// Coarse clocks share granules. baseline.py keeps the same rule; a test here runs its code.
 pub const SLACK: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Entry {
     stamp: Stamp,
-    /// When the hashing began, in Unix seconds and nanoseconds. Taken
-    /// BEFORE the read: a write racing the read moves the ctime past it,
-    /// and a write inside the same granule leaves this entry untrusted.
+    // Taken before the read, so a write racing the read moves the ctime past it.
     hashed: (i64, i64),
     value: String,
 }
@@ -92,8 +60,6 @@ impl Cache {
         }
     }
 
-    /// The fingerprint baseline.rs would compute, read from disk only when
-    /// the recorded stamp no longer answers for it.
     pub fn fingerprint(&mut self, anchor: &Path, name: &str) -> Result<Option<String>> {
         let path = anchor.join(name);
         let hashed = unix_now();
@@ -129,21 +95,15 @@ impl Cache {
             .collect()
     }
 
-    /// The stamp each name was seen under in this session — the very stamp
-    /// its fingerprint was read or trusted at, so a session that records
-    /// these as its pre-transfer observations spends no second `lstat`.
     pub fn stamps(&self) -> impl Iterator<Item = (&str, &Stamp)> {
         self.fresh.iter().map(|(name, e)| (name.as_str(), &e.stamp))
     }
 
-    /// The stamp one name was seen under in this session, if it was.
     pub fn stamp_of(&self, name: &str) -> Option<&Stamp> {
         self.fresh.get(name).map(|e| &e.stamp)
     }
 
-    /// Persist what this session looked up. A failure is swallowed: the
-    /// cache must never break the comparison it accelerates, and the next
-    /// session merely hashes again.
+    // Best effort: a cache that fails to save only costs rehashing next session.
     pub fn save(&self) {
         let Some(path) = &self.path else { return };
         if self.fresh == self.known {
@@ -196,10 +156,6 @@ mod tests {
         }
     }
 
-    /// The trust rule itself: an unchanged stamp answers only once the
-    /// hashing moment lies SLACK past the file's last change. A file
-    /// hashed in the same second it was written is recorded and rehashed,
-    /// which is what closes the coarse-clock hole.
     #[test]
     fn a_stamp_answers_only_for_a_file_that_was_already_old_when_hashed() {
         let dir = tempfile::tempdir().unwrap();
@@ -209,14 +165,9 @@ mod tests {
         assert!(!trusted(&entry_for(&file, "x", (secs, nanos))));
         assert!(!trusted(&entry_for(&file, "x", (secs + 1, nanos))));
         assert!(trusted(&entry_for(&file, "x", (secs + 2, nanos))));
-        // An entry recorded from a clock that ran behind the filesystem's
-        // is never trusted, whatever its stamp says.
         assert!(!trusted(&entry_for(&file, "x", (secs - 5, nanos))));
     }
 
-    /// The accepting case, proven by a value the disk does not hold: a
-    /// trusted entry is served without reading the file, and any change
-    /// to the stamp — here the size — makes the cache read again.
     #[test]
     fn a_trusted_entry_is_served_without_reading_and_a_changed_stamp_is_not() {
         let dir = tempfile::tempdir().unwrap();
@@ -244,15 +195,6 @@ mod tests {
         assert_eq!(cache.fingerprint(&anchor, "src/missing.rs").unwrap(), None);
     }
 
-    /// baseline.py keeps the server's twin of this cache under the same
-    /// rule, in code this crate cannot share. Pinned by reading its
-    /// `SLACK_NS` and running its own `stamp` and `trusted` on a file whose
-    /// mtime lies years before its ctime: its stamp must be exactly the
-    /// fields a `Stamp` holds (device, inode, size, mode, mtime, ctime),
-    /// the times in nanoseconds and in the order `trusted` indexes, and
-    /// both rules must refuse one nanosecond short of SLACK past the later
-    /// time and trust at it. A rule keyed on the mtime alone, or `>` for
-    /// `>=`, disagrees at one of those moments.
     #[test]
     fn the_servers_digest_cache_trusts_exactly_what_this_one_does() {
         let source = include_str!("baseline.py");
@@ -362,9 +304,6 @@ mod tests {
         );
     }
 
-    /// What survives a save: only the names this session asked about, at
-    /// 0600, replayable by the next session; a corrupt file is an empty
-    /// cache and not a refusal to sync.
     #[test]
     fn a_save_keeps_the_session_selection_privately_and_corruption_is_a_miss() {
         let dir = tempfile::tempdir().unwrap();

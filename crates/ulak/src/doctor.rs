@@ -1,42 +1,4 @@
-//! `ulak doctor` — the flagship preflight.
-//!
-//! Two jobs: local + remote tool checks, then a classification of
-//! every local file reference in the compose model. It never guesses:
-//! the model is resolved ON the server, and out-of-root paths are asked
-//! about ON the server, batched — no per-path ssh round-trips.
-//!
-//! Doctor mutates nothing destructive: its pre-flight sync is push-only
-//! (--max-delete=0), so a mis-protected tree cannot lose data here.
-//!
-//! Output contract: the report goes to stdout (color keyed to stdout),
-//! progress/warnings to stderr; every problem is repeated in the list
-//! at the end. Most of those lines carry their own "now do this". The
-//! ones that do not are the ones whose remediation `render_error`
-//! already printed in full further up — repeating it in the summary
-//! would say it twice. Compose-scoped next steps repeat the exact selected
-//! invocation: the first doctor may run before any declaration exists, so a
-//! bare retry cannot be assumed to rediscover nonstandard files.
-//!
-//! `--json` runs the same checks through the same `Report`, which then
-//! records instead of printing: stdout carries only the final document,
-//! and what the printed report says only as a stderr warning becomes a
-//! `warn` check. `ok` is the problem list being empty — the exit code's
-//! own test — and a refusal still ends in a document.
-//!
-//! `--host <HOST>` outside any project or workspace is the built-in server
-//! pre-check (`run_server`, kind `server`): this machine's rsync, then the
-//! same one-round server facts and the same tool and resource rows a Compose
-//! check gates on (`server_tools`) — ssh, the Docker daemon without sudo,
-//! Compose v2, rsync >= 3.2, python3 and free disk — so a server is judged
-//! before any project points at it. `scripts/check-server.sh` remains for a
-//! server with no Ulak client nearby; it also reports memory, swap, firewall
-//! and exposed ports, and measures disk under Docker's root rather than
-//! `$HOME`. Inside a project or workspace `--host` is only the top config
-//! layer, and the ordinary report runs against it.
-//!
-//! `--server-profile` is a config layer only: a workspace check's rerun
-//! repeats it with `--host`, and outside a project it selects nothing, so
-//! there the profile's host is not pre-checked — use `--host` for that.
+//! `ulak doctor`: local and server checks, then the Compose footprint's paths classified.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -59,14 +21,10 @@ pub fn run(globals: &[String], stack: Option<&str>, json: bool) -> Result<ExitCo
     if !json {
         return ran;
     }
-    // A refusal still ends in the one document a script is waiting for:
-    // its stdout must never be empty. The error keeps its own voice on
-    // stderr too.
+    // Under --json stdout is never empty: a refusal still ends in the document.
     ran.or_else(|e| refusal(&mut r, e))
 }
 
-/// `doctor --json` refused before it began — a `--host` that is no SSH
-/// destination — still ends in its document.
 pub fn refused(e: anyhow::Error) -> Result<ExitCode> {
     refusal(&mut Report::new(true), e)
 }
@@ -88,8 +46,6 @@ fn route(globals: &[String], stack: Option<&str>, r: &mut Report) -> Result<Exit
         crate::management::Context::Workspace(workspace) => run_workspace(*workspace, r),
         crate::management::Context::Outside => match crate::config::host_flag() {
             Some(host) => run_server(host, r),
-            // Keep the workspace-specific refusal and next step owned by
-            // `Workspace::locate`; outside is not a Compose-free workspace.
             None => run_workspace(Workspace::locate()?, r),
         },
     }
@@ -98,9 +54,6 @@ fn route(globals: &[String], stack: Option<&str>, r: &mut Report) -> Result<Exit
 fn run_compose(mut project: Project, r: &mut Report) -> Result<ExitCode> {
     let s = ui::style_stdout();
 
-    // The Compose project when argv or a declaration names it: two stacks
-    // of one checkout share the directory name, and a report headed by it
-    // could not say which of them it checked.
     let checked = project
         .compose_model_project_name()
         .unwrap_or(&project.name)
@@ -109,26 +62,15 @@ fn run_compose(mut project: Project, r: &mut Report) -> Result<ExitCode> {
     r.target = Some(checked);
     r.kind = Some("compose");
 
-    // ─── LOCAL ──────────────────────────────────────────────────────
     r.section("local", format!("\n{}LOCAL{}", s.bold, s.off));
     local_rsync_row(r);
-    // No "is there a compose file in the root" check any more: the
-    // invocation could not have been captured without one, and WHICH
-    // files were captured is the interesting fact.
     r.ok("compose files", &project.inv.flags_line());
-    // The one question no other command can answer: a workspace whose stack
-    // is down is deliberately silent, which on paper looks exactly like a
-    // service that is not running at all.
     let service = crate::agent::health();
     if let Some(problem) = &service.problem {
         r.bad_fix("service", &service.line, fix_of(problem));
     } else {
         r.ok("service", &service.line);
     }
-    // Held back rather than pushed: a missing service must not gate the
-    // server half below. It is a real problem and it is reported, but it
-    // tells you nothing about whether the workspace itself would work, and
-    // hiding the server diagnosis behind it would be a worse doctor.
     let service_problem = service.problem;
     r.ok("config", &project.config_home.display().to_string());
     ephemeral_state_note(r, project.workspace_id());
@@ -140,15 +82,6 @@ fn run_compose(mut project: Project, r: &mut Report) -> Result<ExitCode> {
         ),
     );
 
-    // One call, one answer. The row prints BEFORE anything is contacted,
-    // so it must not read as a working link: "ok server <host>" was the
-    // last line a user with a destroyed server ever saw.
-    //
-    // A drift is a problem for the summary, and it is held back like the
-    // service problem above rather than pushed now: the gate below turns
-    // any problem into "the remote half would only mislead", and a drift
-    // is the one problem where the remote half is the diagnosis — whether
-    // the declared server still answers is exactly what the user needs.
     let mut drift_problem: Option<String> = None;
     let dest = match project.destination() {
         Ok(d) => {
@@ -187,7 +120,6 @@ fn run_compose(mut project: Project, r: &mut Report) -> Result<ExitCode> {
         }
     };
     if !r.problems.is_empty() {
-        // rsync or compose file missing: remote half would only mislead.
         r.section = "server";
         r.finding(
             Verdict::Skip,
@@ -201,7 +133,6 @@ fn run_compose(mut project: Project, r: &mut Report) -> Result<ExitCode> {
     r.problems.extend(service_problem);
     r.problems.extend(drift_problem);
 
-    // ─── SERVER, one batched round ──────────────────────────────────
     let ssh = Ssh::new(&dest)?;
     r.section(
         "server",
@@ -210,11 +141,7 @@ fn run_compose(mut project: Project, r: &mut Report) -> Result<ExitCode> {
             s.bold, s.off, s.dim, s.off
         ),
     );
-    // Not `?`. A dead destination used to abort the report right here, so
-    // every server row AND the `doctor: N problem(s)` summary with its rerun
-    // line were skipped — the report simply stopped, which is what made a
-    // destroyed server feel like a broken tool rather than a diagnosis.
-    // Mirrors the footprint branch below.
+    // Not `?`: a dead server is a row and a problem, and the summary still prints.
     let facts = match fetch_facts(&ssh) {
         Ok(facts) => facts,
         Err(e) => {
@@ -235,9 +162,7 @@ fn run_compose(mut project: Project, r: &mut Report) -> Result<ExitCode> {
         return finish(&project, r);
     }
 
-    // ─── COMPOSE FOOTPRINT ──────────────────────────────────────────
-    // Resolving comes BEFORE the pre-flight push: the footprint is what
-    // decides which paths the push may even touch.
+    // Resolved before the pre-flight push: the footprint decides which paths the push may touch.
     let mut footprint = match footprint::resolve(&project, &ssh) {
         Ok((fp, _)) => fp,
         Err(e) => {
@@ -251,8 +176,7 @@ fn run_compose(mut project: Project, r: &mut Report) -> Result<ExitCode> {
     };
     r.section = "compose";
     r.finding(Verdict::Pass, "compose model", "resolved on the server");
-    // Before the pre-flight push, because the push writes the
-    // manifest and the manifest carries the identity.
+    // Before the push, because the push writes the manifest and the manifest carries the identity.
     project.adopt(&mut footprint);
     let (_, deletions_pending) = sync::push_no_delete(&project, &footprint, &ssh)?;
     if let Some((recorded, why)) = crate::invocation::pending(&project.state_key(&dest)) {
@@ -290,9 +214,6 @@ fn run_compose(mut project: Project, r: &mut Report) -> Result<ExitCode> {
         .iter()
         .map(|r| r.source.as_str())
         .collect();
-    // One round for everything the SERVER has to answer for: paths that
-    // are not synced, plus the networks and volumes compose expects to
-    // find already there.
     let existing = check_server_side(&ssh, &server_paths, &externals)?;
     let swallowed = ignored_entries(&project, &footprint);
 
@@ -317,8 +238,6 @@ fn run_compose(mut project: Project, r: &mut Report) -> Result<ExitCode> {
     for line in &outcome.rows {
         r.say(line);
     }
-    // The table speaks from the anchor; every sentence that sends somebody
-    // to ulak.toml names paths the way it reads them, from the project.
     let as_written = |p: &str| walk::as_written(&project.inv.project_dir, &footprint.anchor, p);
 
     if !outcome.writable_shared.is_empty() {
@@ -332,9 +251,6 @@ fn run_compose(mut project: Project, r: &mut Report) -> Result<ExitCode> {
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
-        // Only an empty, absent or excluded directory reads as the
-        // container's own; one whose files came home from the server
-        // looks like this, so both answers are given.
         ui::dim(
             "if the container owns all of it (a database's data directory), protect it whole; otherwise protect only the sub-path the container owns (e.g. a data/ inside it) — protecting your own files would stop your edits reaching the server",
         );
@@ -420,7 +336,6 @@ fn run_compose(mut project: Project, r: &mut Report) -> Result<ExitCode> {
 
     if !outcome.ignored.is_empty() {
         r.say("");
-        // Spelled the way the protect/include it suggests has to be.
         let written: Vec<String> = outcome.ignored.iter().map(|p| as_written(p)).collect();
         let err = fail!(
             "{} referenced path(s) are excluded from the sync, so the server would only get an EMPTY directory: {}",
@@ -456,10 +371,6 @@ fn run_compose(mut project: Project, r: &mut Report) -> Result<ExitCode> {
         ));
     }
 
-    // Compose reports these as `external: true` with the resolved name;
-    // when they are absent, compose's own failure names neither the
-    // resource nor the fix. ulak does not create them — docker would
-    // not either — but it says exactly what to run.
     let missing_external: Vec<&compose::External> = externals
         .iter()
         .filter(|e| !existing.get(&external_key(e)).copied().unwrap_or(false))
@@ -519,9 +430,6 @@ fn run_compose(mut project: Project, r: &mut Report) -> Result<ExitCode> {
         ));
     }
 
-    // The service brings the ports to localhost, which reads as "nothing
-    // is exposed". A port published without a host IP is open on the
-    // server's PUBLIC interface — on a VPS, to the internet.
     let public = compose::public_ports(&model);
     if !public.is_empty() {
         r.say("");
@@ -574,10 +482,6 @@ fn run_compose(mut project: Project, r: &mut Report) -> Result<ExitCode> {
     finish(&project, r)
 }
 
-/// The server's tools and resources from one round of facts: the rows a
-/// Compose check, and the `--host` pre-check, judge a server by. `false`
-/// when a TOOL is missing — that gates the model half; a resource shortage
-/// is a problem but no gate.
 fn server_tools(r: &mut Report, facts: &Facts, dest: &str) -> bool {
     let mut tools_ok = true;
     let mut server_check = |ok: bool, label: &str, good: String, bad: &str, now: &str| -> bool {
@@ -599,11 +503,8 @@ fn server_tools(r: &mut Report, facts: &Facts, dest: &str) -> bool {
         } else {
             "installed, but the daemon is not reachable without sudo"
         },
+        // Not `apt-get install docker-ce`: that needs Docker's apt repo; distros ship `docker.io`.
         if facts.docker.is_empty() {
-            // Not `apt-get install docker-ce`: that package only exists
-            // once docker's own apt repo has been added (measured on
-            // Ubuntu 26.04 — the distro ships `docker.io` instead, and
-            // its compose is a different package again).
             "install docker engine + compose v2: https://docs.docker.com/engine/install/"
         } else {
             "sudo usermod -aG docker $USER, then log out and back in — or start it: sudo systemctl enable --now docker"
@@ -626,9 +527,7 @@ fn server_tools(r: &mut Report, facts: &Facts, dest: &str) -> bool {
         "missing or older than 3.2",
         "install it: apt-get install -y rsync (or your distro's equivalent)",
     );
-    // A gate like the others, not only a row: the pre-flight push below
-    // surveys through baseline.py, so without python3 it would end the
-    // report at its `?` instead of reaching the summary.
+    // A gate, not only a row: the pre-flight push surveys through baseline.py.
     tools_ok &= match python_check(&facts.python_path, &facts.python, dest) {
         Ok(detail) => server_check(true, "python3", detail, "", ""),
         Err((bad, now)) => server_check(false, "python3", String::new(), &bad, &now),
@@ -662,8 +561,6 @@ fn server_tools(r: &mut Report, facts: &Facts, dest: &str) -> bool {
     tools_ok
 }
 
-/// The `ssh` row and problem for a server that did not answer. Never the
-/// end of the report: the summary and its rerun line still follow.
 fn unreachable_row(r: &mut Report, dest: &str, e: &anyhow::Error) {
     r.bad_fix(
         "ssh",
@@ -674,15 +571,10 @@ fn unreachable_row(r: &mut Report, dest: &str, e: &anyhow::Error) {
         .push(format!("{dest} could not be reached (details above)"));
 }
 
-/// `ulak doctor --host <HOST>` with no project or workspace around it: is
-/// this machine and that server ready for Ulak, before anything points at
-/// it. Nothing is written on either side.
 fn run_server(host: &str, r: &mut Report) -> Result<ExitCode> {
     run_server_with(host, r, fetch_facts)
 }
 
-/// `run_server` with the one round trip as an argument, so a test can hand
-/// it a server's facts, or its silence, without a server.
 fn run_server_with(
     host: &str,
     r: &mut Report,
@@ -697,8 +589,6 @@ fn run_server_with(
     local_rsync_row(r);
     r.ok("server", &format!("{host} (from --host)"));
 
-    // Not gated on the local half, unlike a project check: there is no
-    // model to mislead, and whether the server is ready is the question.
     let ssh = Ssh::new(host)?;
     r.section(
         "server",
@@ -740,9 +630,6 @@ fn finish_server(r: &mut Report, host: &str) -> Result<ExitCode> {
     Ok(ExitCode::FAILURE)
 }
 
-/// The server pre-check's closing words and its next command, apart from
-/// the printing: `init` in a project once the server is ready, this same
-/// check again until then.
 fn server_verdict(problems: &[String], host: &str) -> (String, String) {
     let host = sh_quote(host);
     if problems.is_empty() {
@@ -777,9 +664,6 @@ fn local_rsync_row(r: &mut Report) {
     }
 }
 
-/// General workspace/server preflight when Compose is not part of the
-/// project yet. Compose-specific model, mounts and external resources
-/// are deliberately skipped rather than treated as missing.
 fn run_workspace(workspace: Workspace, r: &mut Report) -> Result<ExitCode> {
     let s = ui::style_stdout();
     r.say(format!(
@@ -818,8 +702,6 @@ fn run_workspace(workspace: Workspace, r: &mut Report) -> Result<ExitCode> {
             s.bold, s.off, s.dim, s.off
         ),
     );
-    // The same shape as `run_compose`: a server that does not answer is a
-    // row and a problem, never the end of the report.
     let facts = match fetch_facts(&ssh) {
         Ok(facts) => facts,
         Err(e) => {
@@ -852,7 +734,6 @@ fn run_workspace(workspace: Workspace, r: &mut Report) -> Result<ExitCode> {
         r.problems
             .push("remote rsync is missing or older than 3.2".into());
     }
-    // A build syncs its context through the same survey as a Compose stack.
     match python_check(&facts.python_path, &facts.python, &dest) {
         Ok(detail) => r.ok("python3", &detail),
         Err((bad, now)) => {
@@ -894,8 +775,6 @@ fn finish_workspace(r: &mut Report) -> Result<ExitCode> {
     Ok(ExitCode::FAILURE)
 }
 
-/// A workspace check's rerun: bare, or with the `--server-profile` and
-/// `--host` it was given, so the rerun checks the server this one did.
 fn rerun_command() -> String {
     rerun_in(crate::config::Typed {
         host: crate::config::host_flag(),
@@ -943,26 +822,10 @@ fn finish(project: &Project, r: &mut Report) -> Result<ExitCode> {
     Ok(ExitCode::FAILURE)
 }
 
-/// The pure half of the note below: an identity declared for this run
-/// while this machine holds no claim of its own is the wiped-runner
-/// shape. It self-clears — once a claim survives locally, the state
-/// directory is durable and there is nothing to warn about.
 fn state_looks_ephemeral(declared: bool, recorded: bool) -> bool {
     declared && !recorded
 }
 
-/// What an ephemeral state directory means for deletions.
-///
-/// Declaring the workspace identity is what lets a wiped runner sync at
-/// all (see `config::declared_workspace_uuid`). It does not bring the
-/// LEDGER back, and the ledger is the only record of what this machine
-/// put on the server — so with nothing to claim, nothing is ever
-/// retired: a file deleted from the checkout stays up there and the
-/// workspace grows every run.
-///
-/// That is the safe direction, and it is deliberate, but silent is not
-/// the same as safe. It self-clears: once a claim survives locally the
-/// state is durable and the note stops.
 fn ephemeral_state_note(r: &mut Report, workspace_id: &str) {
     let declared = matches!(crate::config::declared_workspace_uuid(), Ok(Some(_)));
     let recorded = crate::invocation::recorded_uuid(workspace_id).is_some();
@@ -979,12 +842,6 @@ fn ephemeral_state_note(r: &mut Report, workspace_id: &str) {
     }
 }
 
-/// The words, apart from the printing: what the note SAYS is the point
-/// of it, and the printer reaches them only on a machine that declares
-/// an identity and holds no claim of its own.
-///
-/// The first line is the `state` check's detail, on stdout; the rest are
-/// the dim lines under it, on stderr, indented to hang off it.
 fn ephemeral_state_note_lines(declared: bool, recorded: bool) -> &'static [&'static str] {
     if !state_looks_ephemeral(declared, recorded) {
         return &[];
@@ -997,8 +854,6 @@ fn ephemeral_state_note_lines(declared: bool, recorded: bool) -> &'static [&'sta
     ]
 }
 
-/// Not a problem either way: a command the link does not carry still
-/// runs, as an ssh session of its own.
 fn link_row(r: &mut Report, ssh: &Ssh) {
     match crate::link::state(&ssh.control_path()) {
         Some(Ok(())) => r.ok("link", "one connection, each command a channel in it"),
@@ -1010,25 +865,12 @@ fn link_row(r: &mut Report, ssh: &Ssh) {
     }
 }
 
-// ─── the report, printed or recorded ────────────────────────────────
-
-/// Where doctor's findings go. Printed, the report is what it always
-/// was: its rows on stdout as they are found. With `--json` nothing
-/// reaches stdout until `emit` writes the one document — every row, and
-/// every finding the printed report only warns about on stderr, is
-/// recorded as a check instead. stderr keeps its warnings either way.
 struct Report {
     json: bool,
-    /// The heading the next check falls under: `local`, `server` or
-    /// `compose`.
     section: &'static str,
-    /// What was checked: the Compose project or the workspace. Both stay
-    /// `None` when doctor was refused before it found either.
     target: Option<String>,
-    /// `compose`, `workspace`, or `server` for `--host` outside a project.
     kind: Option<&'static str>,
     checks: Vec<Check>,
-    /// The summary list: `ok` is its emptiness, and so is the exit code.
     problems: Vec<String>,
 }
 
@@ -1044,9 +886,6 @@ enum Verdict {
 #[derive(Debug, PartialEq, Serialize)]
 struct Check {
     section: &'static str,
-    /// The section and the row's label as one key: `compose v2` under
-    /// SERVER is `server.compose_v2`. Both halves, because rsync is
-    /// checked on this machine and on the server.
     id: String,
     name: String,
     status: Verdict,
@@ -1054,7 +893,6 @@ struct Check {
     fix: Option<String>,
 }
 
-/// `ulak doctor --json`.
 #[derive(Debug, Serialize)]
 struct Document<'a> {
     target: Option<&'a str>,
@@ -1062,7 +900,6 @@ struct Document<'a> {
     ok: bool,
     checks: &'a [Check],
     problems: Vec<Problem>,
-    /// What to run next: the stack's `up` when ready, doctor again when not.
     next: Option<String>,
 }
 
@@ -1084,7 +921,6 @@ impl Report {
         }
     }
 
-    /// A report line, on stdout, only when printing.
     fn say(&self, line: impl std::fmt::Display) {
         if !self.json {
             println!("{line}");
@@ -1100,12 +936,10 @@ impl Report {
         self.row(Verdict::Pass, label, detail, None);
     }
 
-    /// A passing row whose caveat the dim lines under it explain.
     fn caveat(&mut self, label: &str, detail: &str, fix: &str) {
         self.row(Verdict::Warn, label, detail, Some(fix.to_string()));
     }
 
-    /// Printed as an `ok` row: nothing is wrong, it was not checked.
     fn skip(&mut self, label: &str, detail: &str) {
         self.row(Verdict::Skip, label, detail, None);
     }
@@ -1118,9 +952,6 @@ impl Report {
         self.row(Verdict::Fail, label, detail, fix);
     }
 
-    /// A row of the printed table, recorded as a check. Only `Fail`
-    /// prints as BAD: the printed report has two words, and a warned or
-    /// skipped row has always read `ok`.
     fn row(&mut self, status: Verdict, label: &str, detail: &str, fix: Option<String>) {
         let s = ui::style_stdout();
         if status == Verdict::Fail {
@@ -1131,8 +962,6 @@ impl Report {
         self.record(status, label, detail, fix);
     }
 
-    /// A check with no row: what the printed report says on stderr, or
-    /// does not say at all.
     fn finding(&mut self, status: Verdict, label: &str, detail: &str) {
         self.record(status, label, detail, None);
     }
@@ -1141,8 +970,6 @@ impl Report {
         self.record(status, label, detail, fix);
     }
 
-    /// A finding the printed report renders as an error, split into its
-    /// message and its steps.
     fn failure(&mut self, label: &str, err: &anyhow::Error) {
         let (summary, fix) = split_now(&ui::flatten(err));
         self.record(Verdict::Fail, label, &summary, fix);
@@ -1159,8 +986,6 @@ impl Report {
         });
     }
 
-    /// Write the document and return the exit code the printed report
-    /// would have: failure exactly when there are problems.
     fn emit(&self, next: Option<String>) -> Result<ExitCode> {
         ui::print_json(&self.document(next))?;
         Ok(if self.problems.is_empty() {
@@ -1189,7 +1014,6 @@ impl Report {
     }
 }
 
-/// `compose v2` → `compose_v2`, `network shared` → `network_shared`.
 fn check_id(label: &str) -> String {
     label
         .chars()
@@ -1203,8 +1027,6 @@ fn check_id(label: &str) -> String {
         .collect()
 }
 
-/// A problem line is `<what> — now: <step>`, the shape `ui::flatten`
-/// writes; its halves become `summary` and `fix`.
 fn split_now(line: &str) -> (String, Option<String>) {
     match line.split_once(" — now: ") {
         Some((summary, fix)) => (summary.to_string(), Some(fix.to_string())),
@@ -1212,21 +1034,15 @@ fn split_now(line: &str) -> (String, Option<String>) {
     }
 }
 
-/// Just the step of a problem line, for the row it belongs to.
 fn fix_of(line: &str) -> Option<String> {
     split_now(line).1
 }
-
-// ─── remote facts, one ssh round ────────────────────────────────────
 
 struct Facts {
     user: String,
     arch: String,
     rsync: String,
-    /// Where `python3` resolves on the server's PATH; empty when it
-    /// resolves nowhere.
     python_path: String,
-    /// What `python3` printed for its version; empty when there is none.
     python: String,
     docker: String,
     daemon_ok: bool,
@@ -1235,12 +1051,7 @@ struct Facts {
     mem_gb: Option<f64>,
 }
 
-/// Tools and resources only. The model no longer rides along: it is
-/// resolved from the BOOTSTRAP directory (footprint.rs), which works
-/// before the workspace exists — the old order could only ask a workspace that
-/// had already been filled, which is backwards.
 fn fetch_facts(ssh: &Ssh) -> Result<Facts> {
-    // The workspace lives under $HOME — measure the disk it actually uses.
     let script = format!(
         "echo '==ULAK:user=='; id -un\n\
          echo '==ULAK:arch=='; uname -m\n\
@@ -1267,9 +1078,6 @@ fn fetch_facts(ssh: &Ssh) -> Result<Facts> {
             ssh.dest
         )
         .now(format!("test it by hand: ssh {} true", ssh.dest))
-        // Doctor is the first command a user runs when a server stops
-        // answering, and this error is built here rather than in ssh.rs,
-        // so the retirement step ssh.rs offers has to be offered here too.
         .maybe_now(crate::management::retirement_step(&ssh.dest))
         .into_err());
     }
@@ -1318,18 +1126,7 @@ fn parse_df_avail_gb(df_line: &str) -> Option<u64> {
     Some(kb / (1024 * 1024))
 }
 
-/// The memory the server can use: the smaller of what the machine has
-/// and what its cgroup allows.
-///
-/// A server that is itself a container reads its HOST's `/proc/meminfo`.
-/// Measured on Docker 29.6.2, cgroup v2, with
-/// `docker run --rm -m 2g busybox sh -c 'cat /sys/fs/cgroup/memory.max;
-/// grep MemTotal /proc/meminfo'`: `2147483648`, then
-/// `MemTotal: 7931960 kB` — a 2 GiB server reported as 7.6G. Without
-/// `-m` the file says `max`, and on the host itself, where
-/// `/sys/fs/cgroup` is the root cgroup, it does not exist; both read
-/// here as no limit. A cgroup v1 server keeps its limit elsewhere and is
-/// still reported from meminfo.
+// A containerized server's /proc/meminfo shows its host; its limit is cgroup v2 memory.max.
 fn usable_mem_gb(meminfo: &str, cgroup_max: &str) -> Option<f64> {
     let host: Option<f64> = meminfo
         .split_whitespace()
@@ -1347,27 +1144,17 @@ fn usable_mem_gb(meminfo: &str, cgroup_max: &str) -> Option<f64> {
     Some((kb / (1024.0 * 1024.0) * 10.0).round() / 10.0)
 }
 
-/// Every sync runs baseline.py on the server, and baseline.py refuses an
-/// older python3 before it reads anything. A test pins the two together;
-/// scripts/check-server.sh carries the same floor.
+// baseline.py's refusal and scripts/check-server.sh carry the same floor; a test pins them.
 const PYTHON_FLOOR: (u32, u32) = (3, 7);
 
-/// The remote change index (observer.rs) also needs this, on Linux. Below
-/// it the service compares in full instead, which is slower, not broken,
-/// so doctor notes it on a passing row rather than counting a problem.
+// The change index (observer.rs) needs this on Linux; below it the service compares in full.
 const PYTHON_INDEX: (u32, u32) = (3, 9);
 
-/// Run by the server's python3 in `fetch_facts`. `%`, not an f-string
-/// (3.6+), and not `--version`, which Pythons before 3.4 print to stderr:
-/// an interpreter too old to sync must still say which version it is, or
-/// the row would call it missing.
+// `%`, not an f-string, and not `--version` (stderr before 3.4): an interpreter too old to
+// sync must still say which version it is.
 const PYTHON_PROBE: &str = "import sys; print(\"%d.%d.%d\" % sys.version_info[:3])";
 
-/// The python3 lines of `fetch_facts`'s script. Where the name resolves
-/// is asked apart from what it prints: a pyenv or asdf shim with no
-/// version chosen, or a venv whose interpreter is gone, is on PATH and
-/// prints nothing, and reading that silence as "not installed" sent users
-/// to a package install that changes nothing.
+// Where python3 resolves is asked apart: a pyenv shim with no version chosen prints nothing.
 fn python_probe() -> String {
     format!(
         "echo '==ULAK:python3-path=='; command -v python3 2>/dev/null\n\
@@ -1376,8 +1163,6 @@ fn python_probe() -> String {
     )
 }
 
-/// `PYTHON_PROBE` prints `major.minor.micro`; anything else, including the
-/// silence of a missing or failing interpreter, is `None`.
 fn parse_python_version(text: &str) -> Option<(u32, u32)> {
     let mut parts = text.trim().split('.');
     let major = parts.next()?.parse().ok()?;
@@ -1385,9 +1170,6 @@ fn parse_python_version(text: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
-/// The python3 row apart from the printing: `Ok` is a passing row's
-/// detail, `Err` the failing row's detail and the step that fixes it.
-/// `on_path` is where the name resolved and `probe` what it printed.
 fn python_check(
     on_path: &str,
     probe: &str,
@@ -1397,7 +1179,6 @@ fn python_check(
     let on_path = on_path.trim();
     let dotted = |(major, minor): (u32, u32)| format!("{major}.{minor}");
     match parse_python_version(found) {
-        // An install would report python3 as already there.
         None if !on_path.is_empty() => Err((
             format!(
                 "on PATH at {on_path} but did not run — syncing needs Python {} or later",
@@ -1417,9 +1198,6 @@ fn python_check(
         )),
         Some(version) if version < PYTHON_FLOOR => Err((
             format!("{found} — syncing needs {} or later", dotted(PYTHON_FLOOR)),
-            // Not "install python3": on the distros that ship an older one,
-            // that command reports it is already there. What has to change
-            // is which interpreter the name resolves to over ssh.
             format!(
                 "install Python {} or later as the server's python3 — ulak runs the one a non-interactive ssh finds first on PATH",
                 dotted(PYTHON_FLOOR)
@@ -1433,14 +1211,11 @@ fn python_check(
     }
 }
 
-/// Key an external resource by kind so a network and a volume with the
-/// same name cannot answer for each other.
 fn external_key(e: &compose::External) -> String {
     format!("{}:{}", e.kind, e.name)
 }
 
-/// Batched existence check for everything server-side — ONE round, and
-/// printf (not echo: dash/zsh echo eats backslashes) for the replies.
+// printf, not echo: dash/zsh echo eats backslashes.
 fn check_server_side(
     ssh: &Ssh,
     paths: &[&str],
@@ -1490,12 +1265,6 @@ fn check_server_side(
     Ok(result)
 }
 
-// ─── classification (pure — snapshot-tested) ────────────────────────
-
-/// Footprint entries whose path the ignore rules swallow whole: compose
-/// asks for them, rsync will not send them, and docker then creates an
-/// empty directory on the server. Silent in the prototype — a reported
-/// problem now.
 fn ignored_entries(project: &Project, fp: &Footprint) -> Vec<String> {
     let build = fp.build_filter();
     let rules = project.sync_rules();
@@ -1513,18 +1282,9 @@ fn ignored_entries(project: &Project, fp: &Footprint) -> Vec<String> {
 
 struct Classified {
     rows: Vec<String>,
-    /// Writable mounts that look container-OWNED: worth a ready-to-paste
-    /// protect line.
     unprotected_writable: Vec<String>,
-    /// Writable mounts that carry OUR files too (source mounted rw for
-    /// hot reload). Protecting them would stop the sync, so they get a
-    /// caveat, never a suggestion.
     writable_shared: Vec<String>,
     ignored: Vec<String>,
-    /// Referenced paths that will arrive with nothing in them AND whose
-    /// consumer needs content: a read-only mount, a build context, a
-    /// config/secret file. A writable volume that is not there yet is
-    /// NOT in here — docker creating it is the normal case.
     hollow: Vec<String>,
     missing_server: usize,
 }
@@ -1553,17 +1313,9 @@ fn classify(
         if swallowed_here && !protected {
             ignored.push(rel.clone());
         }
-        // "writable bind mount" is NOT the same thing as "data the
-        // container owns". Suggesting protect for a file the repo
-        // tracks (supabase's roles.sql — seen for real) would stop it
-        // being pushed and break the stack. Only a DIRECTORY that holds
-        // nothing of ours is a real candidate: empty, absent, or
-        // already excluded from the sync.
-        //
-        // The project directory itself — `.` from where ulak.toml is read,
-        // whatever the anchor — can never be protected whole, and is
-        // named that way however wide a sibling's profile made the anchor.
         if e.writable && !protected {
+            // Protecting a writable mount of tracked files would stop them being pushed: only a
+            // directory holding nothing of ours is a protect candidate.
             let container_owned = e.is_dir && (!e.exists || e.empty || swallowed_here);
             let whole_project = project_dir.starts_with(&e.local);
             if whole_project {
@@ -1575,11 +1327,7 @@ fn classify(
             }
         }
 
-        // Docker CREATES a missing bind source, so "not here yet" is
-        // only a problem when something has to read content out of it.
-        // A watch path is a trigger, not a mount: `compose watch` waits
-        // for one that is absent or empty, and nothing reads it until
-        // then.
+        // Docker creates a missing bind source, and `compose watch` waits for an absent watch path.
         let needs_content = match e.why {
             Why::Volume => !e.writable,
             Why::Watch => false,
@@ -1587,8 +1335,6 @@ fn classify(
         };
         let mut notes: Vec<String> = Vec::new();
         let tag = if protected {
-            // Server-owned by declaration: what it looks like locally is
-            // beside the point, and it must never read as a problem.
             notes.push(format!("{}server-owned · protected{}", s.green, s.off));
             ("SYNC      ", s.green)
         } else if !e.exists && e.why == Why::Watch {
@@ -1650,8 +1396,6 @@ fn classify(
                 s.dim,
                 s.off
             )),
-            // The same trigger rule as a local watch path: `compose
-            // watch` waits for it, so its absence is not a failure.
             _ if r.why == Why::Watch => rows.push(format!(
                 "  {}ABSENT {}  {:<10} {:<8} {:<26} {}not on the server — compose watch has nothing to watch{}",
                 s.blue,
@@ -1694,10 +1438,6 @@ fn classify(
 
 #[cfg(test)]
 mod tests {
-
-    /// The note exists for the wiped runner and must not nag anyone else.
-    /// It self-clears: a claim that survives locally means the state
-    /// directory is durable, so there is nothing left to say.
     #[test]
     fn the_ephemeral_state_note_speaks_only_to_a_runner_with_no_record() {
         assert!(
@@ -1715,13 +1455,6 @@ mod tests {
         assert!(!state_looks_ephemeral(false, true));
     }
 
-    /// The note is the only place anyone is told that a wiped runner
-    /// stops reconciling deletions — the workspace grows every job and
-    /// nothing else explains why. Its body was reachable only by
-    /// printing a whole `doctor` run, so any of these lines could have
-    /// been dropped or reworded past the point of usefulness with every
-    /// test still green. The way out is named on purpose: a note that
-    /// only states the cost leaves a CI user with nothing to do.
     #[test]
     fn the_ephemeral_state_note_names_the_cost_and_the_way_out() {
         let said: &[&str] = &[
@@ -1784,8 +1517,6 @@ mod tests {
                 entry("prober", Why::Build, "app", false, true),
                 entry("app_conf", Why::Config, "configs/app.conf", false, true),
                 entry("ghost", Why::Volume, "not-here", false, false),
-                // A writable volume that is not there yet is normal:
-                // docker creates it. It must NOT read as a problem.
                 entry("db", Why::Volume, "pgdata", true, false),
             ],
             vec![
@@ -1805,16 +1536,10 @@ mod tests {
             vec!["not-here"],
             "only the read-only ref is hollow"
         );
-        // `pgdata` is absent locally → container-owned → protect it.
-        // `data` holds our files → a suggestion there would break the
-        // sync, so it only gets the caveat.
         assert_eq!(out.unprotected_writable, vec!["pgdata"]);
         assert_eq!(out.writable_shared, vec!["data"]);
     }
 
-    /// A watch path is a trigger `compose watch` waits on, not a mount
-    /// something reads: absent or empty, it is reported for what it is
-    /// and never turns a passing doctor into a failing one.
     #[test]
     fn an_absent_or_empty_watch_path_is_not_a_problem() {
         let mut empty = entry("web", Why::Watch, "web/src", false, true);
@@ -1841,7 +1566,6 @@ mod tests {
         assert!(out.rows[1].contains("SYNC"), "{}", out.rows[1]);
         assert!(out.rows[2].contains("SYNC"), "{}", out.rows[2]);
 
-        // The same rule for a watch path the server owns.
         let mut absent = server("web", "/srv/abs");
         absent.why = Why::Watch;
         let f = fp(vec![], vec![absent, server("web", "/opt/certs")]);
@@ -1853,7 +1577,6 @@ mod tests {
 
     #[test]
     fn a_whole_project_mount_is_synced_not_server_side() {
-        // `.:/app` and `build: .` resolve to the anchor itself.
         let f = Footprint {
             anchor: PathBuf::from("/m"),
             entries: vec![Entry {
@@ -1877,9 +1600,6 @@ mod tests {
         assert_eq!(out.unprotected_writable, vec!["."]);
     }
 
-    /// A profile that mounts a sibling widens the anchor above the
-    /// project; a writable mount of the project itself is still the whole
-    /// project, named `.`, and never a protect candidate spelled `/`.
     #[test]
     fn the_whole_project_stays_the_whole_project_under_a_wider_anchor() {
         let f = fp(
@@ -1914,9 +1634,6 @@ mod tests {
 
     #[test]
     fn a_writable_file_mount_is_never_a_protect_candidate() {
-        // The real case: supabase mounts ./volumes/db/roles.sql writable.
-        // Suggesting protect for it would stop the file being pushed and
-        // break the stack.
         let f = fp(
             vec![entry("db", Why::Volume, "volumes/db/roles.sql", true, true)],
             vec![],
@@ -1931,8 +1648,6 @@ mod tests {
 
     #[test]
     fn dot_slash_protect_entries_match() {
-        // sync normalizes "./data/" — doctor must agree (was a
-        // confirmed divergence).
         let f = fp(vec![entry("db", Why::Volume, "data", true, true)], vec![]);
         let out = classify(
             &f,
@@ -1947,9 +1662,6 @@ mod tests {
 
     #[test]
     fn a_reference_the_ignores_swallow_is_reported_not_hidden() {
-        // The prototype's silence: compose mounts ./cache, an exclude
-        // hides it, the server grows an empty directory and nobody says
-        // a word.
         let f = fp(
             vec![entry("app", Why::Volume, "cache", false, true)],
             vec![],
@@ -1964,8 +1676,6 @@ mod tests {
         assert_eq!(out.ignored, vec!["cache"]);
         assert!(out.rows[0].contains("IGNORED"), "{:?}", out.rows);
 
-        // …unless the user already declared it server-owned, which is
-        // exactly what protect MEANS.
         let out = classify(
             &f,
             Path::new("/m"),
@@ -1994,28 +1704,17 @@ mod tests {
         assert_eq!(usable_mem_gb("MemTotal:  8123456 kB", ""), Some(7.7));
     }
 
-    /// A server that is a container sees its host's meminfo; its own
-    /// limit is in `memory.max`. The smaller of the two is what a stack
-    /// can use, and everything that is not a number is no limit at all.
     #[test]
     fn a_cgroup_memory_limit_below_the_host_total_is_the_memory_reported() {
         let host = "MemTotal:        7931960 kB\n";
-        // What `docker run -m 2g` leaves in /sys/fs/cgroup/memory.max.
         assert_eq!(usable_mem_gb(host, "2147483648\n"), Some(2.0));
-        // No limit set, and the root cgroup, which has no such file.
         assert_eq!(usable_mem_gb(host, "max\n"), Some(7.6));
         assert_eq!(usable_mem_gb(host, ""), Some(7.6));
-        // A limit the machine cannot honour anyway is not the answer.
         assert_eq!(usable_mem_gb(host, "17179869184\n"), Some(7.6));
-        // No meminfo at all: the limit is still worth saying, and with
-        // neither there is nothing to say.
         assert_eq!(usable_mem_gb("", "2147483648\n"), Some(2.0));
         assert_eq!(usable_mem_gb("", "max\n"), None);
     }
 
-    /// The version is read as numbers: 3.10 is newer than 3.7, which a
-    /// comparison of strings gets backwards. A missing python3 prints
-    /// nothing, and that must read as no version rather than as 0.0.
     #[test]
     fn a_python_version_is_read_as_numbers_and_silence_is_no_version() {
         assert_eq!(parse_python_version("3.12.3\n"), Some((3, 12)));
@@ -2025,11 +1724,6 @@ mod tests {
         assert_eq!(parse_python_version("3"), None);
     }
 
-    /// baseline.py refuses anything older than 3.7, so the row passes from
-    /// 3.7 on and fails below it or with no python3 at all. Both halves are
-    /// pinned: a floor one minor too high sends users to upgrade a server
-    /// that syncs fine, and one too low calls ready a server whose first
-    /// sync stops. 3.7 and 3.8 pass with the index note and 3.9 without.
     #[test]
     fn python3_passes_from_3_7_and_fails_below_it_or_when_missing() {
         for (probe, noted) in [
@@ -2067,10 +1761,6 @@ mod tests {
         assert!(python_check("/usr/bin/python3", "2.7.18", "box").is_err());
     }
 
-    /// A pyenv shim with no version chosen is on PATH and prints no
-    /// version. Doctor called it "not installed" and sent the user to
-    /// apt-get, which answers that python3 is already there. The row names
-    /// where the name resolved and how to see the interpreter's own error.
     #[test]
     fn a_python3_on_path_that_prints_no_version_did_not_run_and_is_not_missing() {
         let shim = "/home/me/.pyenv/shims/python3";
@@ -2086,15 +1776,9 @@ mod tests {
             "the step must show the error and not offer an install: {now}"
         );
 
-        // A version wins over the path, whatever `command -v` said.
         assert_eq!(python_check("", "3.12.3", "box").unwrap(), "3.12.3");
     }
 
-    /// The probe runs through a shell on the server and the row reads its
-    /// sections, so the real lines are run here against three PATHs: one
-    /// with no python3, one whose python3 fails the way a pyenv shim does,
-    /// and this machine's. A probe the parser cannot read would call
-    /// python3 missing on every server.
     #[test]
     fn the_probe_tells_a_working_python3_from_a_failing_one_and_from_none() {
         use std::os::unix::fs::PermissionsExt;
@@ -2128,8 +1812,6 @@ mod tests {
             "{bad}"
         );
 
-        // Asserts python3 is on this machine, naming the fix, instead of
-        // letting the shell's "not found" read as a parse failure.
         let _python3 = crate::stream::python();
         let path = std::env::var_os("PATH").unwrap_or_default();
         let detail = probe(&path).unwrap_or_else(|(bad, _)| panic!("this python3: {bad}"));
@@ -2139,11 +1821,6 @@ mod tests {
         );
     }
 
-    /// Doctor's floors copy what the helpers enforce, so they are read
-    /// back together: baseline.py's refusal, the version observer.rs names
-    /// when the change index is unavailable, and scripts/check-server.sh.
-    /// A drift would have doctor call a server ready that the first sync
-    /// turns away, or fail one that syncs fine.
     #[test]
     fn doctors_python_floors_are_the_ones_the_helpers_and_the_script_use() {
         let refusal = include_str!("baseline.py")
@@ -2174,9 +1851,6 @@ mod tests {
         }
     }
 
-    /// Rows, warnings the printed report keeps on stderr, and refusals all
-    /// land in one document with a verdict each; `ok` is the problem list
-    /// being empty, the same test the exit code takes.
     #[test]
     fn the_doctor_json_shape_is_pinned() {
         let mut r = Report::new(true);
@@ -2239,8 +1913,6 @@ mod tests {
         assert_eq!(check_id("network shared-net"), "network_shared_net");
     }
 
-    /// `--json` reserves stdout for the document: a row recorded in JSON
-    /// mode must not print, so the only way to see it is the document.
     #[test]
     fn json_mode_records_rows_instead_of_printing_them() {
         let mut r = Report::new(true);
@@ -2267,8 +1939,6 @@ mod tests {
         }
     }
 
-    /// The server checks of a `--host` pre-check, apart from this
-    /// machine's own rsync, which a test host may or may not have.
     fn server_checks(r: &Report) -> Vec<(&str, Verdict)> {
         r.checks
             .iter()
@@ -2277,9 +1947,6 @@ mod tests {
             .collect()
     }
 
-    /// `ulak doctor --host` outside a project judges the server by the
-    /// rows a Compose check gates on, in one document headed by the host,
-    /// and a ready server sends you to `init` with that host.
     #[test]
     fn a_host_precheck_reports_a_ready_server_in_json() {
         let mut r = Report::new(true);
@@ -2324,8 +1991,6 @@ mod tests {
         );
     }
 
-    /// Every hard requirement `scripts/check-server.sh` names fails its own
-    /// row, with its fix, and the document says how to check again.
     #[test]
     fn a_host_precheck_fails_each_missing_requirement_with_its_fix() {
         let bare = Facts {
@@ -2369,8 +2034,6 @@ mod tests {
         assert!(!r.document(Some(next)).ok);
     }
 
-    /// A server that does not answer is a row and a problem, and the
-    /// report still reaches its verdict instead of stopping.
     #[test]
     fn a_host_precheck_of_an_unreachable_server_still_ends_in_a_verdict() {
         let mut r = Report::new(true);
@@ -2392,9 +2055,6 @@ mod tests {
         );
     }
 
-    /// The printed pre-check closes the way every doctor does: ready with
-    /// the next command, or the count and the exact rerun, host quoted
-    /// for the shell it is pasted into.
     #[test]
     fn a_printed_host_precheck_closes_with_its_next_command() {
         let (ready, next) = server_verdict(&[], "me@dev-box");
@@ -2407,7 +2067,6 @@ mod tests {
         assert_eq!(failed, "2 problem(s)");
         assert_eq!(next, "ulak doctor --host 'it'\\''s'");
 
-        // The printed path itself: rows on stdout, the same verdict.
         let mut printed = Report::new(false);
         let code = run_server_with("me@dev-box", &mut printed, |_| Ok(ready_facts())).unwrap();
         let expected = if printed.problems.is_empty() {
@@ -2419,8 +2078,6 @@ mod tests {
         assert_eq!(printed.kind, Some("server"));
     }
 
-    /// A workspace check run with `--host` reruns with it, quoted for the
-    /// shell, so the rerun checks the same server.
     #[test]
     fn a_workspace_rerun_keeps_the_typed_host() {
         let host = |h| crate::config::Typed {
@@ -2446,7 +2103,6 @@ mod tests {
         );
     }
 
-    /// A refusal before doctor began still yields one document, not ok.
     #[test]
     fn a_refusal_before_doctor_began_is_still_a_document() {
         let mut r = Report::new(true);

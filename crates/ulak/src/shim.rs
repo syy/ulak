@@ -1,44 +1,4 @@
-//! The stand-in `docker`: how a project's own entry points reach the
-//! server without being edited.
-//!
-//! A project rarely types `docker` at a prompt. Its entry points do — a
-//! start script, a make target, a task runner, an installer — and they
-//! spell it `docker`, because that is its name on the machine they were
-//! written for. Rewriting every one of them is not a trade anybody makes
-//! to try a tool out, so those scripts keep reaching whichever daemon is
-//! local: the exact split this product exists to close, arriving through
-//! the project's own front door.
-//!
-//! So Ulak writes a `docker` of its own and lets the user put it in
-//! front. It is a four-line shell script that calls `ulak docker`, and
-//! that is the entire mechanism — a drop-in replacement, not an
-//! interception layer.
-//!
-//! NOTHING HAPPENS WITHOUT BEING ASKED, and that is the design rather
-//! than a detail. `install` is typed; `uninstall` is typed; a machine
-//! where neither was typed is untouched. The PATH line goes into one
-//! marked block that `uninstall` removes exactly, so "go back to the
-//! local Docker" is never an archaeology exercise in somebody's shell
-//! profile. Ulak edits that profile only after `ui::confirm` says yes,
-//! which means never from a script, because `confirm` answers no without
-//! a terminal. A partial or duplicated fence is refused before any byte
-//! changes; uninstall removes the profile reference before its executable,
-//! and an atomic rewrite follows a dotfile-manager symlink rather than
-//! replacing it. Those three rules keep a failed cleanup from turning the
-//! next shell's `docker` into a dead command or eating the rest of a profile.
-//!
-//! Both spellings are written. The hyphenated one predates the CLI
-//! plugin and survives in installers and older task runners, which is
-//! precisely the kind of script this exists to carry; writing one and
-//! not the other would carry half a project.
-//!
-//! Why there is no defence against recursion. With the directory on a
-//! lasting PATH, a `docker` that Ulak itself spawned would find the
-//! stand-in and loop. It cannot: Ulak reaches Docker over ssh and never
-//! runs a local one. That is an invariant rather than a coincidence, so
-//! it is pinned by a test that reads this crate's own source
-//! (`no_production_code_spawns_a_local_docker`) instead of by a fragile
-//! guard inside the script.
+//! The stand-in `docker` that lets a project's own scripts reach the server unedited.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -49,17 +9,10 @@ use anyhow::Result;
 use crate::ssh::sh_quote;
 use crate::ui::{self, fail};
 
-/// The names a project's own scripts use to reach Docker, and the Ulak
-/// command each one stands for.
 const SPELLINGS: &[(&str, &str)] = &[("docker", ""), ("docker-compose", "compose")];
 
-/// The fences around the lines Ulak owns in a shell profile. `uninstall`
-/// removes exactly what lies between them and nothing else, so a user who
-/// edited the line by hand still gets their file back intact around it.
 const BEGIN: &str = "# >>> ulak shim >>>";
 const END: &str = "# <<< ulak shim <<<";
-
-// ─── the commands ──────────────────────────────────────────────────────
 
 pub fn install() -> Result<ExitCode> {
     let dir = write_stand_ins()?;
@@ -110,13 +63,8 @@ pub fn install() -> Result<ExitCode> {
 
 pub fn uninstall() -> Result<ExitCode> {
     let dir = shim_dir()?;
-    // Not asked again: `uninstall` IS the answer to that question, and
-    // the only lines touched are the ones between Ulak's own fences.
-    //
-    // The profile goes FIRST. Removing the executable and then failing
-    // to rewrite this file leaves `docker` resolving to a path that no
-    // longer exists in every new shell — worse than an uninstall that
-    // stopped safely and left the working stand-in in place.
+    // The profile goes first: removing the executable and then failing to rewrite the profile
+    // would leave a dead `docker` in every new shell.
     if let Some(shell) = Shell::detect() {
         let rc = shell.rc(&crate::config::home_dir()?);
         let existing = read_or_empty(&rc)?;
@@ -161,10 +109,6 @@ pub fn status() -> Result<ExitCode> {
         println!("  written    {} ({})", dir.display(), written.join(", "));
     }
 
-    // A stand-in names the binary that wrote it, by absolute path. Move
-    // or replace that binary and every `docker` in every script becomes
-    // "not found" — a dead end whose cause is in a file nobody thinks to
-    // open. Say it here instead.
     let stale = std::fs::read_to_string(dir.join("docker"))
         .ok()
         .and_then(|body| target_of(&body))
@@ -183,8 +127,6 @@ pub fn status() -> Result<ExitCode> {
         if on_path { "yes" } else { "no (this shell)" }
     );
 
-    // The question a user actually has, answered the way the shell will
-    // answer it: whatever comes first wins.
     match first_on_path("docker", &path) {
         Some(found) if found.starts_with(&dir) => {
             println!(
@@ -200,7 +142,6 @@ pub fn status() -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// Run one command with the stand-ins in front, installing nothing.
 pub fn run(argv: Vec<OsString>) -> Result<ExitCode> {
     let Some((program, rest)) = argv.split_first() else {
         return Err(fail!("there is no command to run")
@@ -227,13 +168,10 @@ pub fn run(argv: Vec<OsString>) -> Result<ExitCode> {
     crate::docker::status_code(status)
 }
 
-// ─── writing the stand-ins ─────────────────────────────────────────────
-
 fn shim_dir() -> Result<PathBuf> {
     Ok(crate::invocation::state_dir_required()?.join("shim"))
 }
 
-/// Write both stand-ins and return the directory holding them.
 fn write_stand_ins() -> Result<PathBuf> {
     let me = std::env::current_exe().map_err(|e| {
         fail!("cannot locate this ulak binary, so the stand-in has nothing to call: {e}")
@@ -258,10 +196,7 @@ fn write_stand_ins() -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// `write_private` owns the 0600 create; the execute bit is added here
-/// rather than there because every other file Ulak writes is data and
-/// this is the one that has to run. The directory is already 0700, so
-/// widening the file does not widen who can reach it.
+// The directory is already 0700, so widening the file does not widen who can reach it.
 fn write_runnable(path: &Path, body: &str) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     crate::invocation::write_private(path, body.as_bytes())
@@ -273,11 +208,6 @@ fn write_runnable(path: &Path, body: &str) -> Result<()> {
         })
 }
 
-/// One stand-in's body.
-///
-/// `sh_quote` is `ssh.rs`'s, and the reuse is exact rather than
-/// approximate: both jobs are "make one word survive a POSIX shell
-/// verbatim", and a second quoter would be a second answer to it.
 fn script(ulak: &str, subcommand: &str) -> String {
     let mut call = format!("exec {} docker", sh_quote(ulak));
     if !subcommand.is_empty() {
@@ -291,12 +221,7 @@ fn script(ulak: &str, subcommand: &str) -> String {
     )
 }
 
-/// The binary a stand-in calls, read back out of its own `exec` line.
-///
-/// This undoes exactly what `sh_quote` does — a bare word, or a
-/// single-quoted one where an embedded quote is written `'\''` — and
-/// nothing else. It is not a shell parser and must not grow into one:
-/// the only strings it ever reads are ones `script` wrote.
+// Undoes exactly what `sh_quote` does, for lines `script` wrote; not a shell parser.
 fn target_of(body: &str) -> Option<String> {
     let rest = body.lines().find_map(|l| l.strip_prefix("exec "))?;
     let Some(quoted) = rest.strip_prefix('\'') else {
@@ -320,16 +245,11 @@ fn target_of(body: &str) -> Option<String> {
     None
 }
 
-// ─── the shell profile ─────────────────────────────────────────────────
-
-/// The shells Ulak will edit, and the one spelling it falls back to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Shell {
     Zsh,
     Bash,
     Fish,
-    /// Not detected from `$SHELL`: the wording used when telling a user
-    /// to add the line themselves.
     Posix,
 }
 
@@ -357,12 +277,7 @@ impl Shell {
         }
     }
 
-    /// Fish is not a POSIX shell and `export VAR=…` is a syntax error in
-    /// it, so the line is generated rather than templated. The path is a
-    /// shell WORD, never display text: a home directory containing a
-    /// space, quote or `$` must not split, expand or become syntax when
-    /// the next shell starts. `:` is refused because Unix PATH has no
-    /// escape for its separator — quoting does not change that meaning.
+    // `:` is refused because Unix PATH has no escape for its separator.
     fn export_line(&self, dir: &Path) -> Result<String> {
         let raw = profile_path_entry(dir)?;
         Ok(match self {
@@ -403,10 +318,7 @@ fn profile_path_entry(path: &Path) -> Result<&str> {
     Ok(raw)
 }
 
-/// Fish single quotes preserve everything except a quote and a
-/// backslash; those two are escaped inside the quotes. POSIX quoting is
-/// owned by `ssh::sh_quote`, but fish deliberately has different
-/// grammar and therefore a different, tiny encoder.
+// Fish single quotes keep everything but `'` and `\`, which are escaped inside them.
 fn fish_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\\', "\\\\").replace('\'', "\\'"))
 }
@@ -423,13 +335,7 @@ struct BlockSpan {
     end: usize,
 }
 
-/// Locate exactly one complete block without changing a byte.
-///
-/// A missing end fence is not "the block runs to EOF": the rest of a
-/// shell profile belongs to the user. The old line-walker made that
-/// assumption in both install and uninstall and silently discarded
-/// everything after a stray begin fence. More than one block is also
-/// refused; choosing one to keep would be another guess about user data.
+// A missing end fence is not "the block runs to EOF": the rest of the profile is the user's.
 fn block_span(existing: &str) -> std::result::Result<Option<BlockSpan>, &'static str> {
     let mut offset = 0;
     let mut open: Option<(usize, usize)> = None;
@@ -468,16 +374,10 @@ fn block_span(existing: &str) -> std::result::Result<Option<BlockSpan>, &'static
     Ok(found)
 }
 
-/// The line Ulak currently owns in this file, if any.
 fn block_of(existing: &str) -> std::result::Result<Option<&str>, &'static str> {
     Ok(block_span(existing)?.map(|span| existing[span.body_start..span.body_end].trim()))
 }
 
-/// Replace Ulak's block if it is there, append it if it is not.
-///
-/// Idempotent on purpose: `install` is the command people run again after
-/// moving the binary, and a second block would leave the older PATH entry
-/// winning while the newer one looked correct.
 fn with_block(existing: &str, line: &str) -> std::result::Result<String, &'static str> {
     let fresh = block(line);
     if let Some(span) = block_span(existing)? {
@@ -489,26 +389,20 @@ fn with_block(existing: &str, line: &str) -> std::result::Result<String, &'stati
     }
     let mut out = existing.to_string();
     if !out.is_empty() {
-        // One added newline is enough: after an existing newline it is
-        // the blank separator; after a non-newline it only terminates
-        // that last line. The distinction lets `without_block` restore
-        // whether the original file ended in a newline.
+        // One added newline, so `without_block` can restore whether the file ended in one.
         out.push('\n');
     }
     out.push_str(&fresh);
     Ok(out)
 }
 
-/// Remove Ulak's block and the blank line it was given, leaving every
-/// other line exactly where it was.
 fn without_block(existing: &str) -> std::result::Result<String, &'static str> {
     let Some(span) = block_span(existing)? else {
         return Ok(existing.to_string());
     };
     let mut start = span.start;
     let before = &existing[..start];
-    // `with_block` gives an appended block one empty separator line.
-    // Take back exactly that one, never every blank line the user kept.
+    // Take back exactly the separator `with_block` added, never the user's blank lines.
     if before.ends_with("\r\n\r\n") {
         start -= 2;
     } else if before.ends_with('\n') {
@@ -537,10 +431,7 @@ fn read_or_empty(path: &Path) -> Result<String> {
     match std::fs::read_to_string(path) {
         Ok(text) => Ok(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // `read_to_string` says NotFound for both an absent profile
-            // and a dangling symlink. The first may be created; replacing
-            // the second would silently destroy the link and leave the
-            // dotfiles file it was meant to name untouched.
+            // NotFound also means a dangling symlink; replacing it would silently destroy the link.
             match std::fs::symlink_metadata(path) {
                 Err(meta) if meta.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
                 Ok(meta) if meta.file_type().is_symlink() => Err(fail!(
@@ -560,17 +451,11 @@ fn read_or_empty(path: &Path) -> Result<String> {
     }
 }
 
-/// Write a file somebody else owns: tmp plus rename so a shell starting
-/// mid-write never sources half a profile, and the mode it already had is
-/// kept — a profile is not Ulak's state, and quietly narrowing it to 0600
-/// would be a change nobody asked for.
 fn write_preserving(path: &Path, contents: &str) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-    // Renaming over a symlink replaces the LINK, not the file it names.
-    // Dotfile managers commonly make ~/.zshrc a symlink, so follow it
-    // first and put the atomic sibling beside the real target.
+    // Renaming over a symlink replaces the link (dotfile managers), so follow it first.
     let target = match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(path).map_err(|e| {
             fail!(
@@ -598,18 +483,14 @@ fn write_preserving(path: &Path, contents: &str) -> Result<()> {
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        // The profile may itself be 0600 and contain secrets. Give the
-        // temp its final mode at CREATE time; create-then-chmod leaves a
-        // wider file visible until the second syscall.
+        // Final mode at create time: create-then-chmod leaves a wider file visible meanwhile.
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(mode)
             .open(&tmp)?;
         created = true;
-        // `mode` only affects a newly-created inode. `create_new` makes
-        // that guarantee explicit and also refuses a stale temp or a
-        // symlink at this predictable name rather than following it.
+        // `create_new` refuses a stale temp or a symlink at this predictable name.
         file.set_permissions(std::fs::Permissions::from_mode(mode))?;
         file.write_all(contents.as_bytes())?;
         std::fs::rename(&tmp, &target)
@@ -627,8 +508,6 @@ fn write_preserving(path: &Path, contents: &str) -> Result<()> {
     })
 }
 
-// ─── reading PATH the way the shell reads it ───────────────────────────
-
 fn path_entries(path: &OsStr) -> impl Iterator<Item = PathBuf> + '_ {
     std::env::split_paths(path)
 }
@@ -644,7 +523,6 @@ fn path_with_shim(
     std::env::join_paths(entries)
 }
 
-/// The first entry a shell would run for `name`, or `None`.
 fn first_on_path(name: &str, path: &OsStr) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     path_entries(path).find_map(|dir| {
@@ -660,9 +538,6 @@ fn first_on_path(name: &str, path: &OsStr) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    /// The stand-in must call Ulak, not whatever `docker` the PATH would
-    /// have found next — otherwise it forwards to the local daemon, which
-    /// is the failure this command exists to remove.
     #[test]
     fn a_stand_in_calls_ulak_rather_than_the_next_docker_on_the_path() {
         let body = script("/opt/ulak", "");
@@ -670,9 +545,6 @@ mod tests {
         assert!(!body.contains("exec docker"), "{body}");
     }
 
-    /// The hyphenated spelling is a different command word, not a
-    /// different binary: it has to become `docker compose`, or every
-    /// script written before the plugin loses its subcommand.
     #[test]
     fn the_hyphenated_spelling_becomes_the_compose_subcommand() {
         let body = script("/opt/ulak", "compose");
@@ -682,9 +554,6 @@ mod tests {
         );
     }
 
-    /// A path with a space in it is one word to the shell only if it is
-    /// quoted; unquoted, the stand-in calls a program that is not there
-    /// and the script sees "not found" for a Docker that exists.
     #[test]
     fn a_binary_path_with_a_space_survives_the_shell() {
         let body = script("/Applications/My Tools/ulak", "");
@@ -694,11 +563,6 @@ mod tests {
         );
     }
 
-    /// `status` warns when the binary a stand-in calls is gone, and it
-    /// can only do that by reading the path back out. Round-tripping it
-    /// through `sh_quote` is the half that could silently rot: a quoter
-    /// change would make every stand-in look stale, or worse, a stale one
-    /// look fine.
     #[test]
     fn the_binary_a_stand_in_calls_can_be_read_back_out_of_it() {
         for path in [
@@ -716,16 +580,12 @@ mod tests {
         assert_eq!(target_of("#!/bin/sh\n"), None);
     }
 
-    /// Both spellings get a file. A project that reaches Docker by the
-    /// older name would otherwise be carried halfway.
     #[test]
     fn both_docker_spellings_get_a_stand_in() {
         let names: Vec<&str> = SPELLINGS.iter().map(|(n, _)| *n).collect();
         assert_eq!(names, vec!["docker", "docker-compose"]);
     }
 
-    /// `export VAR=…` is a syntax error in fish, so a templated line
-    /// would leave that shell printing an error on every startup.
     #[test]
     fn each_shell_gets_the_syntax_it_can_actually_read() {
         let dir = Path::new("/state/ulak/shim");
@@ -747,10 +607,6 @@ mod tests {
         );
     }
 
-    /// A profile is executable shell input. Rendering a path with
-    /// `display()` let `$`, quotes and spaces expand or split the next
-    /// time the shell started; a colon is worse, because no amount of
-    /// quoting can stop PATH from reading it as two entries.
     #[test]
     fn a_path_in_a_profile_is_quoted_for_that_shell_and_never_split_on_a_colon() {
         let odd = Path::new("/state/My Tools/$prod/o'brien\\bin");
@@ -765,8 +621,6 @@ mod tests {
         assert!(Shell::Zsh.export_line(Path::new("/state/a:b")).is_err());
     }
 
-    /// A shell Ulak does not know must not be guessed at: writing bash
-    /// syntax into an unknown startup file is how somebody's login breaks.
     #[test]
     fn an_unknown_shell_is_not_guessed() {
         assert_eq!(Shell::from_name("zsh"), Some(Shell::Zsh));
@@ -774,9 +628,6 @@ mod tests {
         assert_eq!(Shell::from_name("tcsh"), None);
     }
 
-    /// Running `install` twice is how people refresh the stand-ins after
-    /// moving the binary. A second block would leave the older PATH entry
-    /// winning while the newer one looked correct.
     #[test]
     fn installing_twice_replaces_the_block_rather_than_adding_one() {
         let rc = "export EDITOR=vim\n";
@@ -788,9 +639,6 @@ mod tests {
         assert!(twice.contains("export EDITOR=vim"), "{twice}");
     }
 
-    /// Uninstall must give back the file the user had. Anything it
-    /// touches outside its own fences is somebody's shell configuration
-    /// that Ulak was never asked to edit.
     #[test]
     fn uninstall_removes_the_block_and_leaves_every_other_line_alone() {
         let rc = "export EDITOR=vim\nalias ll='ls -la'\n";
@@ -806,16 +654,12 @@ mod tests {
         );
     }
 
-    /// A file that is nothing but the block comes back empty rather than
-    /// as a stray blank line.
     #[test]
     fn a_profile_that_held_only_the_block_comes_back_empty() {
         let installed = with_block("", "export PATH=\"/a:$PATH\"").unwrap();
         assert_eq!(without_block(&installed).unwrap(), "");
     }
 
-    /// `install` recognises its own line so a user who runs it twice is
-    /// told nothing changed instead of being asked to confirm a no-op.
     #[test]
     fn the_line_already_in_place_is_recognised() {
         let line = "export PATH=\"/a:$PATH\"";
@@ -824,10 +668,6 @@ mod tests {
         assert_eq!(block_of("export EDITOR=vim\n").unwrap(), None);
     }
 
-    /// A hand-edited or interrupted block is ambiguous ownership, not a
-    /// licence to treat the rest of somebody's profile as Ulak's. The
-    /// old walker read a missing end fence as "through EOF" and both
-    /// install and uninstall silently deleted every line after it.
     #[test]
     fn an_incomplete_or_duplicated_block_is_refused_without_rewriting_a_profile() {
         let broken = [
@@ -843,10 +683,6 @@ mod tests {
         }
     }
 
-    /// Atomic replacement must target the file a dotfile-manager link
-    /// names, not replace the link itself. Replacing ~/.zshrc with a
-    /// regular file leaves the real dotfiles checkout unchanged and
-    /// silently disconnects future updates from it.
     #[test]
     fn updating_a_symlinked_profile_keeps_the_link_and_the_targets_mode() {
         use std::os::unix::fs::{PermissionsExt, symlink};
@@ -877,9 +713,6 @@ mod tests {
         );
     }
 
-    /// `shim run` must prepend one PATH entry, not build PATH by string
-    /// concatenation. A colon in the state path cannot be escaped in the
-    /// Unix format and therefore has to fail before the child runs.
     #[test]
     fn a_one_command_path_is_joined_as_entries_and_refuses_an_unrepresentable_one() {
         let path = path_with_shim(
@@ -898,10 +731,6 @@ mod tests {
         assert!(path_with_shim(Path::new("/state/a:b"), None).is_err());
     }
 
-    /// The profile block must be removed before its executable. If a
-    /// profile write then fails (permissions, a broken symlink, a full
-    /// disk), keeping the stand-in leaves `docker` working; the reverse
-    /// order leaves every new shell pointing at a command that vanished.
     #[test]
     fn uninstall_never_removes_the_executable_before_the_profile_reference() {
         let mine = include_str!("shim.rs");
@@ -920,8 +749,6 @@ mod tests {
         );
     }
 
-    /// `status` answers with whatever the shell would run, so it has to
-    /// walk PATH in order and skip an entry that is not executable.
     #[test]
     fn the_first_runnable_entry_on_the_path_is_the_one_reported() {
         use std::os::unix::fs::PermissionsExt;
@@ -929,7 +756,6 @@ mod tests {
         let (first, second) = (root.join("first"), root.join("second"));
         std::fs::create_dir_all(&first).unwrap();
         std::fs::create_dir_all(&second).unwrap();
-        // A file that is not executable is not what the shell would pick.
         std::fs::write(first.join("docker"), "").unwrap();
         std::fs::write(second.join("docker"), "").unwrap();
         std::fs::set_permissions(
@@ -947,11 +773,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The stand-in carries no guard against calling itself, because Ulak
-    /// reaches Docker over ssh and never runs a local one. If that ever
-    /// stops being true, a `docker` on the user's PATH becomes an
-    /// infinite loop the moment `ulak shim install` is typed — so the
-    /// invariant is pinned here rather than defended in shell.
     #[test]
     fn no_production_code_spawns_a_local_docker() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -962,11 +783,8 @@ mod tests {
                 continue;
             }
             let text = std::fs::read_to_string(&path).expect("a source file");
-            // Everything from the first test module on belongs to tests.
             let production = text.split("#[cfg(test)]").next().unwrap_or_default();
             for (n, line) in production.lines().enumerate() {
-                // `clap::Command` builds the help tree and spawns nothing;
-                // it is the one place this name is not a process.
                 if line.contains("Command::new(\"docker") && !line.contains("clap::Command") {
                     offenders.push(format!("{}:{}", path.display(), n + 1));
                 }

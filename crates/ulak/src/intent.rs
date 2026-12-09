@@ -1,83 +1,4 @@
-//! The file contract between the CLI and the service.
-//!
-//! Two JSON files per Docker stack, with exactly one writer each:
-//!
-//!   `stacks/<id>/desired.json`   the CLI writes, the service reads
-//!   `stacks/<id>/status.json`    the service writes, the CLI reads
-//!
-//! `stacks/<id>` is keyed by SSH destination plus Docker Compose project
-//! identity. That is Docker's namespace: two `-p` names from one checkout
-//! are two stacks, while the same name on the same daemon is one stack
-//! even when two checkouts address it. `nudge`, the one-shot doorbell the
-//! CLI leaves and the service consumes, and `tunnels.pid` and
-//! `reverse.pid` from `forward.rs` share this directory. An unreadable
-//! `desired.json` is parked here as `desired.bad`.
-//!
-//! File transport has a different owner and therefore a different key.
-//! `workspaces/<id>` is the namespace-aware path hash from `WorkspaceKey`.
-//! Its `uuid` and `anchor` describe this client's claim on the transported
-//! workspace itself. Receipts about one remote copy live below
-//! `destinations/<destination-id>`: `ledger`, `synced`, `pending` and
-//! `pushed`. Two servers already have separate remote filesystems, but
-//! without this local partition a deletion receipt from one retired the
-//! other server's ownership row and let its stale copy come home again.
-//! Several Docker stacks may deliberately share one transported footprint.
-//! Folding the stack and workspace namespaces together made a bare `down`
-//! retire an explicit `-p` stack Docker had left running, and made a second
-//! `-p` stack overwrite the first one's service and tunnels.
-//!
-//! One writer per JSON file is what makes a lock unnecessary here. What
-//! is still necessary is that a reader can never see half a file, so
-//! every write lands in a sibling temp and is renamed into place:
-//! rename within a directory is atomic, and a reader either sees the
-//! whole old file or the whole new one.
-//!
-//! Both files open with `"schema": 3`. Unknown fields are ignored, so a
-//! newer writer cannot break an older reader. A file that will not parse
-//! at all is moved aside to `.bad` and the reader carries on with
-//! nothing — "the intent file is corrupt" must never be the reason a
-//! stack stops being maintained, and a corpse kept on disk is worth more
-//! than one silently overwritten.
-//!
-//! `desired.json` carries the serialized invocation plus four facts the
-//! service must NOT derive later: the destination daemon, Docker project
-//! identity, client namespace and sync workspace selected when the user
-//! declared the stack.
-//! Config and compose files may change while that stack is still running;
-//! re-answering any of those would silently switch the background job to a
-//! different Docker stack or directory. Everything else stays derived:
-//! no port list (the compose model answers that) and no anchor (the
-//! footprint answers that). The service rebuilds the invocation with
-//! `Invocation::rebuild_in`, the same constructor a typed `-f` goes
-//! through, and validates it against the pinned workspace before acting.
-//! Ulak's root management commands may use that same validated declaration;
-//! the Docker command path never does.
-//!
-//! A declaration leaves this directory two ways. `clean` removes it together
-//! with the bytes on the server. `clean --forget-destination` removes it
-//! ALONE, for a server that no longer exists: `retire_declarations` takes
-//! the declaration file and touches nothing under `workspaces/`, because
-//! the receipts there describe bytes that are still wherever they were sent.
-//! Its machine-wide form (`--all`) and `clean --prune`, for a checkout that
-//! no longer exists here, retire through the same body (`retire_where`), so
-//! one place decides which files go and that the tunnel pid records stay.
-//! What counts as a gone checkout is `Desired::gone`: deliberately narrower
-//! than a declaration that no longer rebuilds, because a config mid-edit or
-//! an unreadable directory also fails to rebuild and is nobody's to prune.
-//! Nor is a path recorded with U+FFFD: `Desired::of` writes paths lossily, so
-//! that one may be a non-UTF-8 name that still exists under its real bytes.
-//!
-//! One window is accepted rather than locked away: a retirement reads a
-//! declaration and then removes the file, and a DIFFERENT checkout — its
-//! own workspace lock, the same stack id — could replace that file between
-//! the two syscalls and then finish an `up` before the removal lands. That
-//! takes two checkouts on one stack, a server the user just declared dead
-//! answering an `up`, and the retiring process stalled for the whole of
-//! that `up` between a read and an unlink. What it costs when it happens:
-//! that `up` ends with a running stack and no declaration, so the service
-//! neither tends nor tunnels it until the user runs `up` once more. A
-//! per-stack lock across every writer of `desired.json` is what closing it
-//! would cost, and that is the trade taken.
+//! The file contract between the CLI and the service: one writer per JSON file.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -89,87 +10,48 @@ use crate::invocation::Invocation;
 
 pub const SCHEMA: u32 = 3;
 
-/// What the user asked for. Written by whichever CLI command changed it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Desired {
     pub schema: u32,
-    /// Docker's rule, deliberately: `up` means live until `down`. No
-    /// TTL, no ceiling, no adopt command — the answer to "these pile up"
-    /// is that `status` shows them, not that ulak forgets them.
     #[serde(default)]
     pub live: bool,
-    /// The transported footprint this declaration used. Pinned so
-    /// `clean` can refuse while ANY stack over these bytes is live, even
-    /// if the compose files have since moved or stopped parsing.
     #[serde(default)]
     pub workspace_id: String,
-    /// The client namespace above `workspace_id` on the server. It is
-    /// pinned with the id: a later config edit must not move a live job.
     #[serde(default)]
     pub workspace_namespace: String,
-    /// The Docker daemon this stack lives on. A later config edit must
-    /// not move an already-running stack's background job elsewhere.
     #[serde(default)]
     pub destination: String,
-    /// Docker Compose's resolved project name at declaration time.
     #[serde(default)]
     pub identity: String,
-    /// Where the user stood. Compose resolves relative paths from it, so
-    /// it is part of the invocation, not decoration.
     #[serde(default)]
     pub cwd: String,
-    /// The compose globals in compose's own argv shape.
     #[serde(default)]
     pub argv_globals: Vec<String>,
-    /// The `COMPOSE_*` variables that were in force at the time.
     #[serde(default)]
     pub compose_env: BTreeMap<String, String>,
     #[serde(default)]
     pub updated_unix: u64,
 }
 
-/// What the service last saw. Written by the per-destination worker
-/// (`service::Dest::publish`) — when a probe falls due, when a workspace
-/// was just tended, and after a failed connect — and read by the CLI.
-/// One writer, so the two sides cannot end up looking at different
-/// truths.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Status {
     pub schema: u32,
     #[serde(default)]
     pub updated_unix: u64,
-    /// `up`, `down` or `blocked` — the last thing a probe established.
     #[serde(default)]
     pub connection: String,
-    /// When `connection` last changed, so status can say "for 3 hours"
-    /// instead of repeating a bare word.
     #[serde(default)]
     pub since_unix: u64,
     #[serde(default)]
     pub tunnels: Vec<TunnelState>,
     #[serde(default)]
     pub last_sync_unix: u64,
-    /// Files the service brought back into the repo while nobody was
-    /// looking. The one number a user cannot reconstruct afterwards.
     #[serde(default)]
     pub pulled_total: u64,
-    /// What the service could not do, in one sentence.
     #[serde(default)]
     pub note: Option<String>,
-    /// Workspace-relative files the last reconcile held as sync conflicts
-    /// (`sync::SyncReport::conflicts`), sorted. Kept apart from `note`,
-    /// which carries one sentence and yields to a down link or a stopped
-    /// stack. A new `#[serde(default)]` field, SCHEMA unchanged, for the
-    /// reason on `TunnelState::service_running`: the reader refuses a
-    /// NEWER schema, so bumping it would blank an older `ulak status`,
-    /// and an older file without the field reads as no conflicts.
     #[serde(default)]
     pub conflicts: Vec<String>,
-    /// `[forward] reverse` tunnels, server port → this machine. Apart from
-    /// `tunnels` because nothing about them opens in a browser here and
-    /// every `tunnels` reader means local ports. Never written empty, so a
-    /// stack with none writes the file it always did; `#[serde(default)]`
-    /// and SCHEMA unchanged for the reason on `conflicts`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reverse: Vec<ReverseState>,
 }
@@ -179,54 +61,23 @@ pub struct TunnelState {
     pub port: u32,
     #[serde(default)]
     pub service: String,
-    /// False means the port is taken on this machine: the honest half of
-    /// the tunnel report, and the reason `forward` stopped exiting 0.
     #[serde(default)]
     pub open: bool,
-    /// Whether a running container was behind this tunnel's service at
-    /// the last probe — the THIRD state. An open tunnel is bound the
-    /// moment the stack is declared (deliberately: nothing else keeps
-    /// the local port safe until the service starts), so "open" alone
-    /// reported a never-started service exactly like a running one, and
-    /// the user went debugging a server-side service they had never
-    /// brought up. `service::publish` stamps this from the probe's
-    /// answer. `None` means the writer did not know (an older service's
-    /// file) and must render as it always did — which is also why this
-    /// is a new `#[serde(default)]` field and SCHEMA stays put: the
-    /// reader refuses files from a NEWER schema, so bumping it would
-    /// make an older `ulak status` show no tunnels at all.
+    // `None` means an older writer. New fields never bump SCHEMA: readers refuse newer schemas.
     #[serde(default)]
     pub service_running: Option<bool>,
-    /// The server's published port when `[forward] remap` brought it home
-    /// on another local `port`; `None` when the two are one number. Never
-    /// written as `null`, so a stack nobody remapped writes exactly the
-    /// file it always did, and a new `#[serde(default)]` field for the
-    /// reason on `service_running`: SCHEMA stays put, and an older file —
-    /// or an older reader — sees a plain tunnel.
-    ///
-    /// A `[forward] extra` port has an empty `service` — no Compose
-    /// service owns it — and always carries `remote_port`, since with no
-    /// service name the server's port is the only thing its target says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_port: Option<u32>,
 }
 
-/// One `[forward] reverse` tunnel: the server's 127.0.0.1:`remote_port`
-/// carried back to this machine's 127.0.0.1:`local_port`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReverseState {
     pub remote_port: u32,
     pub local_port: u32,
-    /// False: the server refused the port (something there holds it), or
-    /// the ssh holding it ended; the service retries it.
     #[serde(default)]
     pub open: bool,
 }
 
-/// Where a forwarded port lands, as every report spells it: the service,
-/// and the server's port when `[forward] remap` brought it home on another
-/// number; `server:<port>` for a `[forward] extra` port, which no service
-/// owns. A plain port reads exactly as it did before either existed.
 pub fn forward_target(service: &str, remote_port: Option<u32>) -> String {
     match (service.is_empty(), remote_port) {
         (true, Some(p)) => format!("server:{p}"),
@@ -236,22 +87,11 @@ pub fn forward_target(service: &str, remote_port: Option<u32>) -> String {
     }
 }
 
-// ─── paths ──────────────────────────────────────────────────────────
-
-/// The per-workspace directory. Checkout-wide identity and layout state live
-/// here; destination-specific sync receipts live one level further down.
 pub fn workspace_dir(workspace_id: &str) -> Option<PathBuf> {
     let root = crate::invocation::state_dir()?.join("workspaces");
     workspace_dir_in(&root, workspace_id)
 }
 
-/// Where the per-workspace directory WOULD be, without creating it.
-///
-/// Asking a question must not leave a thing behind. `recorded_uuid` is a
-/// read, and it is asked about ids that may not be ours at all — through
-/// the creating variant, every such question became a directory that
-/// state cleanup then had to carry forever. Measured on this machine: 22
-/// of them, one per `cargo test` run, in the developer's real state dir.
 pub fn workspace_dir_path(workspace_id: &str) -> Option<PathBuf> {
     Some(
         crate::invocation::state_dir()?
@@ -260,24 +100,18 @@ pub fn workspace_dir_path(workspace_id: &str) -> Option<PathBuf> {
     )
 }
 
-/// The same thing with the root handed in, so the tests never have to
-/// reach for a process-wide environment variable — which, with the test
-/// harness running them in one process, would race every other test that
-/// touches the state directory.
 fn workspace_dir_in(root: &Path, workspace_id: &str) -> Option<PathBuf> {
     let dir = root.join(workspace_id);
     crate::invocation::private_dir(&dir).ok()?;
     Some(dir)
 }
 
-/// The receipt directory for one workspace copy on one SSH destination.
 pub(crate) fn workspace_state_dir(key: &WorkspaceStateKey) -> Option<PathBuf> {
     let dir = workspace_state_dir_path(key)?;
     crate::invocation::private_dir(&dir).ok()?;
     Some(dir)
 }
 
-/// Where destination-specific receipts WOULD be, without creating it.
 pub(crate) fn workspace_state_dir_path(key: &WorkspaceStateKey) -> Option<PathBuf> {
     Some(
         workspace_dir_path(key.workspace_id())?
@@ -286,14 +120,11 @@ pub(crate) fn workspace_state_dir_path(key: &WorkspaceStateKey) -> Option<PathBu
     )
 }
 
-/// The per-stack directory. Its opaque id is `stack_id`: the daemon and
-/// Docker Compose project namespace, not the local checkout.
 pub fn stack_dir(stack_id: &str) -> Option<PathBuf> {
     let root = crate::invocation::state_dir()?.join("stacks");
     stack_dir_in(&root, stack_id)
 }
 
-/// Where the per-stack directory WOULD be, without creating it.
 pub fn stack_dir_path(stack_id: &str) -> Option<PathBuf> {
     Some(
         crate::invocation::state_dir()?
@@ -308,9 +139,6 @@ fn stack_dir_in(root: &Path, stack_id: &str) -> Option<PathBuf> {
     Some(dir)
 }
 
-/// Docker's stack namespace is one Compose project name on one daemon.
-/// NUL is an unambiguous separator: neither an SSH destination nor a
-/// Compose project name can contain it.
 pub fn stack_id(destination: &str, identity: &str) -> String {
     let mut key = Vec::with_capacity(destination.len() + identity.len() + 1);
     key.extend_from_slice(destination.as_bytes());
@@ -324,27 +152,7 @@ const DESIRED: &str = "desired.json";
 const STATUS: &str = "status.json";
 const NUDGE: &str = "nudge";
 
-/// Leave a nudge for the service: somebody just ran a compose command
-/// here, or the dashboard just found the server answering (`App::ring`),
-/// so whatever the service believes about this stack is stale.
-///
-/// This is a doorbell, and without it there is none. The service can only
-/// DISCOVER that a stack came up, by asking — and it asks a destination
-/// whose every stack is down once every two minutes, which is exactly the
-/// window a stack comes up in. So the slow cadence is chosen *because*
-/// nothing is running, and the moment something starts running is the
-/// moment least likely to be noticed. Measured on a real project: `up`
-/// returned 82 seconds before the ports came home.
-///
-/// A file, because that is the entire channel between the two halves —
-/// there is no socket to ring, by design. Not a field in `desired.json`:
-/// the intent did not change (a `restart` changes nothing about what the
-/// user wants), and that file's stamp has one-second resolution, so a
-/// command that finished inside a second would move nothing at all.
 pub fn nudge(stack_id: &str) {
-    // A command against a stack with no declaration has no background
-    // job to wake. Creating a directory for every one-off `-p … ps`
-    // would turn questions into permanent catalog entries.
     if read_desired(stack_id).is_none() {
         return;
     }
@@ -353,25 +161,10 @@ pub fn nudge(stack_id: &str) {
     }
 }
 
-/// Take the nudge, if there is one.
-///
-/// Consuming it is the whole design: a nudge that stayed would turn one
-/// typed command into a permanently fast cadence, which is the cost
-/// `SILENT_PROBE_EVERY` exists to avoid. The read side deliberately does
-/// NOT create the workspace directory — asking a question must not leave a
-/// thing behind.
-///
-/// Racing a second `nudge` can only cost one extra probe (0.27 s for the
-/// whole destination, measured on Docker 29.6.2 over a warm control
-/// socket), never a missed one: the file is written
-/// after the command, and the command is what changed the world.
 pub fn take_nudge(stack_id: &str) -> bool {
     stack_dir_path(stack_id).is_some_and(|d| take_nudge_in(&d))
 }
 
-/// The two halves with the directory handed in, so the tests never reach
-/// for a process-wide state directory — and so they can never write into
-/// the developer's own.
 fn nudge_in(dir: &Path) {
     let _ = crate::invocation::write_private(&dir.join(NUDGE), b"");
 }
@@ -380,7 +173,6 @@ fn take_nudge_in(dir: &Path) -> bool {
     std::fs::remove_file(dir.join(NUDGE)).is_ok()
 }
 
-/// Every Docker stack this machine keeps lifecycle state for.
 pub fn stack_ids() -> Vec<String> {
     let Some(root) = crate::invocation::state_dir().map(|s| s.join("stacks")) else {
         return Vec::new();
@@ -397,9 +189,6 @@ pub fn stack_ids() -> Vec<String> {
     ids
 }
 
-/// The stacks and what each was last asked to be. A stack with no
-/// readable intent is left out: "there is nothing to maintain here" is
-/// the same answer a fresh machine gives.
 pub fn catalog() -> Vec<(String, Desired)> {
     stack_ids()
         .into_iter()
@@ -409,8 +198,6 @@ pub fn catalog() -> Vec<(String, Desired)> {
         })
         .collect()
 }
-
-// ─── read / write ───────────────────────────────────────────────────
 
 pub fn read_desired(stack_id: &str) -> Option<Desired> {
     read(&stack_dir_path(stack_id)?.join(DESIRED))
@@ -427,7 +214,6 @@ pub fn write_desired(stack_id: &str, desired: &Desired) -> std::io::Result<()> {
     write_atomic(&dir.join(DESIRED), desired)
 }
 
-/// The service's half of the contract.
 pub fn write_status(stack_id: &str, status: &Status) -> std::io::Result<()> {
     let dir = stack_dir(stack_id).ok_or_else(|| {
         std::io::Error::other("HOME is not set, so ulak has nowhere to keep its state")
@@ -435,13 +221,6 @@ pub fn write_status(stack_id: &str, status: &Status) -> std::io::Result<()> {
     write_atomic(&dir.join(STATUS), status)
 }
 
-/// Forget every remote copy's sync state and every stack that referred to
-/// the checkout.
-///
-/// Test-only: ordinary `clean` removes one destination through the
-/// narrower function below, and nothing in production discards a whole
-/// checkout's claim. Kept as the contrast those tests measure the narrow
-/// delete against.
 #[cfg(test)]
 pub fn forget_workspace(workspace_id: &str) {
     if let Some(dir) =
@@ -458,15 +237,9 @@ pub fn forget_workspace(workspace_id: &str) {
     }
 }
 
-/// What one offline retirement removed, and what it could not.
-///
-/// `#[must_use]`: the receipt is the only thing that tells a user which
-/// declarations went and which removals failed, and a declaration still on
-/// disk still wedges every root command.
 #[derive(Debug, Default, PartialEq, Eq)]
 #[must_use]
 pub struct Retired {
-    /// One per declaration removed, sorted by identity — it reaches output.
     pub stacks: Vec<RetiredStack>,
     pub failures: Vec<Trouble>,
 }
@@ -474,13 +247,8 @@ pub struct Retired {
 #[derive(Debug, PartialEq, Eq)]
 pub struct RetiredStack {
     pub identity: String,
-    /// The server it was declared on; a machine-wide retirement spans
-    /// several, and the receipt has to say which.
     pub destination: String,
-    /// The directory that declared it, as recorded.
     pub cwd: String,
-    /// Still declared live when it went. The service was keeping this
-    /// stack and now stops — the half worth saying out loud.
     pub live: bool,
 }
 
@@ -490,41 +258,12 @@ pub struct Trouble {
     pub why: String,
 }
 
-/// Retire every declaration one checkout made on one destination, without
-/// contacting it.
-///
-/// DECLARATIONS ONLY. Nothing under `workspaces/<id>/destinations/<dest>` —
-/// not the ledger, not `synced`, `pushed` or `pending` — and neither `uuid`
-/// nor `anchor`. The wedge this ends is made entirely of
-/// `stacks/<id>/desired.json`: `management::locate`'s declaration rung, the
-/// service worker and `Fleet::reload` read that file and nothing under
-/// `workspaces/`. The ledger stays because the bytes it describes stay: a
-/// ledger retired while its remote copy still exists would be the first
-/// such state in this product, and `pull_back`'s creating pass — which
-/// excludes exactly the rows in that ledger — would plant every file the
-/// user had deleted locally straight back into the checkout if the server
-/// ever answered again. `clean` remains the one thing that retires a
-/// ledger, because it is the one thing that removes those bytes.
-///
-/// The declaration FILE, not the directory. `tunnels.pid` stays where it
-/// is: the service learns of a retirement at its next catalog read, and a
-/// service killed inside that window leaves an ssh tunnel child behind
-/// whose only record is that file — `forward::sweep_orphans` finds it
-/// there at the next start, and a `remove_dir_all` would have made the
-/// orphan permanent, holding a localhost port against every later stack.
-/// The directory itself goes only once nothing is left in it; one that
-/// stays has no `desired.json`, which `catalog` skips for good.
 pub fn retire_declarations(workspace_id: &str, destination: &str) -> Retired {
     retire_where(|_, desired| {
         desired.workspace_id == workspace_id && desired.destination == destination
     })
 }
 
-/// Retire every declaration `select` accepts, wherever it was made — the
-/// machine-wide `--forget-destination --all` and `--prune`. `select` sees
-/// the stack id and the declaration as read NOW, so a caller that listed
-/// and asked first can insist on exactly what the user agreed to. The same
-/// files go, and stay, as in `retire_declarations`.
 pub fn retire_where(select: impl Fn(&str, &Desired) -> bool) -> Retired {
     let Some(root) = crate::invocation::state_dir().map(|dir| dir.join("stacks")) else {
         return Retired::default();
@@ -532,8 +271,6 @@ pub fn retire_where(select: impl Fn(&str, &Desired) -> bool) -> Retired {
     retire_where_in(&root, select)
 }
 
-/// The same with the stacks root handed in, so tests never touch the
-/// process-wide state root every other unit test in this binary shares.
 #[cfg(test)]
 fn retire_declarations_in(root: &Path, workspace_id: &str, destination: &str) -> Retired {
     retire_where_in(root, |_, desired| {
@@ -553,9 +290,6 @@ fn retire_where_in(root: &Path, select: impl Fn(&str, &Desired) -> bool) -> Reti
         .collect();
     dirs.sort();
     for dir in dirs {
-        // Read, never recompute: `read` is the one place that decides what
-        // "unreadable" means, and a declaration it sets aside as .bad is
-        // nobody's to retire.
         let Some(desired) = read::<Desired>(&dir.join(DESIRED)) else {
             continue;
         };
@@ -565,11 +299,10 @@ fn retire_where_in(root: &Path, select: impl Fn(&str, &Desired) -> bool) -> Reti
         if !select(stack_id, &desired) {
             continue;
         }
+        // Only the declaration goes: receipts under `workspaces/` stay, and so does
+        // `tunnels.pid`, the orphan sweep's only record of a live tunnel.
         match std::fs::remove_file(dir.join(DESIRED)) {
             Ok(()) => {
-                // A nudge is a doorbell for a stack that no longer exists,
-                // and the status is the service's report about it; neither
-                // is a recovery record. The pid file is, and it is kept.
                 let _ = std::fs::remove_file(dir.join(NUDGE));
                 let _ = std::fs::remove_file(dir.join(STATUS));
                 let _ = std::fs::remove_dir(&dir);
@@ -593,24 +326,11 @@ fn retire_where_in(root: &Path, select: impl Fn(&str, &Desired) -> bool) -> Reti
     report
 }
 
-/// Forget only the local receipts and retired lifecycle records belonging to
-/// one remote filesystem copy.
-///
-/// `clean` removes one destination's remote workspace. The UUID and anchor
-/// stay checkout-wide, and another destination's ledger must survive even
-/// when it currently has no live stack; otherwise its stale files can be
-/// mistaken for server-born data on the next pull.
 pub fn forget_workspace_destination(key: &WorkspaceStateKey, destination: &str) {
     if let Some(dir) = workspace_state_dir_path(key) {
         let _ = std::fs::remove_dir_all(&dir);
-        // `destinations/` empties only when the LAST remote copy is gone,
-        // so `remove_dir` succeeding is the signal — and then the UUID
-        // and anchor underneath it own nothing. Keeping them is not
-        // harmless: `settle_uuid` only asks who owns a workspace when no
-        // UUID is recorded, so a retained claim silently skips the
-        // ambiguity check the next sync owes a deliberately shared
-        // namespace, and the checkout would adopt another machine's
-        // workspace instead of refusing it.
+        // UUID and anchor go with the last destination: a kept claim would skip
+        // `settle_uuid`'s ownership check and adopt another machine's workspace.
         if let Some(parent) = dir.parent()
             && std::fs::remove_dir(parent).is_ok()
             && let Some(workspace) = workspace_dir_path(key.workspace_id())
@@ -628,17 +348,10 @@ pub fn forget_workspace_destination(key: &WorkspaceStateKey, destination: &str) 
     }
 }
 
-/// Parse, or set the file aside and report nothing.
-///
-/// A truncated or hand-edited file is not an emergency and must not be
-/// one: the caller's whole answer is "there is no intent here", which is
-/// the same answer a fresh machine gives. It is moved rather than
-/// deleted so the evidence survives the incident.
 fn read<T: serde::de::DeserializeOwned + HasSchema>(path: &Path) -> Option<T> {
     let bytes = std::fs::read(path).ok()?;
     match serde_json::from_slice::<T>(&bytes) {
-        // A file from a NEWER ulak is not corrupt, it is just not
-        // ours to read. Leave it exactly where it is.
+        // A newer ulak's file is not corrupt: leave it where it is.
         Ok(v) if v.schema() > SCHEMA => None,
         Ok(v) => Some(v),
         Err(_) => {
@@ -652,10 +365,6 @@ fn read<T: serde::de::DeserializeOwned + HasSchema>(path: &Path) -> Option<T> {
     }
 }
 
-/// Write through a sibling temp + rename, so a reader never sees a half
-/// file. The temp carries the pid: two writers would be a bug (one
-/// writer per file is the whole reason there is no lock here), but if it
-/// ever happens they must not corrupt each other's temp.
 fn write_atomic<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
     let json = serde_json::to_vec_pretty(value)?;
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
@@ -665,8 +374,6 @@ fn write_atomic<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
     })
 }
 
-/// So the reader can refuse a file from a newer ulak without knowing
-/// which of the two shapes it is holding.
 trait HasSchema {
     fn schema(&self) -> u32;
 }
@@ -681,12 +388,7 @@ impl HasSchema for Status {
     }
 }
 
-// ─── the intent itself ──────────────────────────────────────────────
-
 impl Desired {
-    /// Serialize the RESOLVED invocation, not the argv the user typed —
-    /// see `Invocation::globals_argv`. What goes in is exactly what
-    /// `Desired::rebuild` takes back out, and the round trip is the point.
     pub fn of(
         project: &crate::config::Project,
         destination: &str,
@@ -708,18 +410,6 @@ impl Desired {
         }
     }
 
-    /// Rebuild the invocation this file describes. The service and the
-    /// CLI go through the same constructor, so no second way to derive a
-    /// path, a port or an identity can grow anywhere in the codebase.
-    ///
-    /// Untrusted input by contract: the file is plain JSON on disk
-    /// that a service with the user's ssh keys will act on, so its
-    /// paths get the same checking a typed `-f` gets — which is what
-    /// going through `Invocation::rebuild_in` buys: the same `build()` a
-    /// typed `-f` runs. Invocation construction is stateless; only this
-    /// stack-owned declaration persists. The service and Ulak's root
-    /// management commands may recover it, but it never becomes input to a
-    /// later Docker command.
     fn rebuild(&self) -> anyhow::Result<Invocation> {
         Invocation::rebuild_in(
             Path::new(&self.cwd),
@@ -728,10 +418,6 @@ impl Desired {
         )
     }
 
-    /// Rebuild and bind an on-disk declaration to the stack directory
-    /// where it was found. The state file is untrusted input used by a
-    /// service holding SSH keys, so every caller goes through this one
-    /// validation rather than independently trusting its paths or host.
     pub(crate) fn rebuild_for_stack(&self, found_as: &str) -> anyhow::Result<Rebuilt> {
         let inv = self.rebuild()?;
         let workspace_key = match crate::config::WorkspaceKey::from_namespace(
@@ -743,10 +429,6 @@ impl Desired {
         };
         if self.workspace_id.is_empty()
             || self.workspace_namespace.is_empty()
-            // Not `is_empty`: the destination reaches OpenSSH and rsync as
-            // an argv word. Checked HERE rather than where it is used so the
-            // remedy names the stack file it came from — `config`'s own
-            // refusal would offer to edit a TOML layer that never held it.
             || crate::config::validate_ssh_dest(&self.destination).is_err()
             || self.identity.is_empty()
             || self.stack_id() != found_as
@@ -757,8 +439,6 @@ impl Desired {
         Ok(Rebuilt { inv, workspace_key })
     }
 
-    /// Turn one already-validated declaration into the historical project
-    /// both the background service and root management commands must use.
     pub(crate) fn project_from_rebuilt(
         &self,
         rebuilt: Rebuilt,
@@ -772,8 +452,6 @@ impl Desired {
         Ok(project)
     }
 
-    /// Validate and rebuild in one step for callers that do not need to
-    /// inspect the invocation while choosing among declarations.
     pub(crate) fn project_for_stack(
         &self,
         found_as: &str,
@@ -785,20 +463,8 @@ impl Desired {
         stack_id(&self.destination, &self.identity)
     }
 
-    /// The first recorded path this declaration stands on that no longer
-    /// exists: the directory it was made from, then each listed `-f` file.
-    /// A deleted checkout or worktree, a renamed Compose file.
-    ///
-    /// Only `NotFound` counts. A path this process may not read, a parent
-    /// that turned into a file, a globals argv that no longer parses, or a
-    /// relative `cwd` are all "cannot tell", and the answer to "cannot tell"
-    /// is that the declaration stays: `--prune` acts without the server, so
-    /// nothing else would ever catch a wrong guess.
-    ///
-    /// So is a recorded path holding U+FFFD (`recorded_lossily`): the name
-    /// on disk may not be UTF-8, the recorded one is then a different name,
-    /// and `NotFound` for it says nothing about the checkout. A lossy `cwd`
-    /// decides nothing at all, since every listed file is joined to it.
+    // Only `NotFound` counts: `--prune` acts without the server, so "cannot tell" (unreadable,
+    // unparsable, relative, or a U+FFFD lossy name) keeps the declaration.
     pub fn gone(&self) -> Option<PathBuf> {
         if recorded_lossily(&self.cwd) {
             return None;
@@ -819,10 +485,6 @@ impl Desired {
     }
 }
 
-/// Whether a recorded path may not be the path that was declared. Paths
-/// reach a declaration through `to_string_lossy`, which writes U+FFFD for
-/// every byte that is not UTF-8. A name that really contains U+FFFD reads
-/// the same and is kept too: the cost is one declaration `--prune` leaves.
 fn recorded_lossily(path: &str) -> bool {
     path.contains(char::REPLACEMENT_CHARACTER)
 }
@@ -850,14 +512,6 @@ pub(crate) struct Rebuilt {
     pub(crate) workspace_key: crate::config::WorkspaceKey,
 }
 
-/// Record what the user asked for, and hand back the whole declaration
-/// that was there before.
-///
-/// The WHOLE value is load-bearing now that one Docker stack can be
-/// addressed from different checkouts. A failed `up` from checkout B
-/// must restore checkout A's workspace, files and destination, not just
-/// copy A's `live` bit onto B's declaration. Otherwise the service
-/// abandons the bytes the still-running stack actually uses.
 pub fn declare(desired: &Desired) -> Option<Desired> {
     let id = desired.stack_id();
     let previous = read_desired(&id);
@@ -865,19 +519,11 @@ pub fn declare(desired: &Desired) -> Option<Desired> {
     previous
 }
 
-/// Put one whole declaration back after a command failed.
-///
-/// Only over a declaration that is still there. `declare` wrote one before
-/// the command ran, so its absence means a `clean` or an offline retirement
-/// removed the stack underneath this command — and writing the old
-/// declaration back would resurrect the exact wedge the retirement ended,
-/// under a receipt that said it was over. `stack_dir_path` rather than
-/// `stack_dir` for the same reason: a rollback must not recreate the
-/// directory it is asking about.
 pub fn restore(stack_id: &str, desired: &Desired) {
     let Some(dir) = stack_dir_path(stack_id) else {
         return;
     };
+    // A missing declaration was retired under this command; restoring it would resurrect it.
     if dir.join(DESIRED).is_file() {
         restore_in(&dir, desired);
     }
@@ -898,23 +544,12 @@ pub fn now_unix() -> u64 {
 mod tests {
     use super::*;
 
-    /// A stack directory under a temp root — no environment variable is
-    /// touched, so these run beside every other test instead of racing
-    /// them for a process-wide XDG_STATE_HOME.
     fn sandbox() -> (tempfile::TempDir, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
         let dir = stack_dir_in(&tmp.path().join("stacks"), "m").unwrap();
         (tmp, dir)
     }
 
-    /// The doorbell rings ONCE. Both halves of that matter and both were
-    /// reasoned about, not guessed:
-    ///   * it has to survive being left — the service may read the
-    ///     catalog a moment before the command finishes, or not be
-    ///     running at all;
-    ///   * it has to be spent when read — a nudge that stayed would turn
-    ///     one typed command into a permanently fast probe cadence, which
-    ///     is the whole cost `SILENT_PROBE_EVERY` exists to avoid.
     #[test]
     fn a_nudge_is_taken_exactly_once() {
         let (_tmp, dir) = sandbox();
@@ -928,7 +563,6 @@ mod tests {
             "and it is GONE — otherwise every catalog read would probe again, forever"
         );
 
-        // Ringing twice before anyone answers is still one answer.
         nudge_in(&dir);
         nudge_in(&dir);
         assert!(take_nudge_in(&dir));
@@ -959,10 +593,6 @@ mod tests {
         write_atomic(&dir.join(DESIRED), &desired).unwrap();
     }
 
-    /// The accepting case, which is the whole feature: a server that no
-    /// longer exists is retired from this machine alone. Written first,
-    /// because the refusals are the easy half — the user who reported this
-    /// could reach every refusal in the product and none of them ended.
     #[test]
     fn retiring_a_destination_removes_its_declarations_and_leaves_every_other_one() {
         let (_tmp, root) = stacks_root();
@@ -993,8 +623,6 @@ mod tests {
             ],
             "sorted by identity, and the live bit survives into the receipt"
         );
-        // The two that must survive: another server, and another checkout
-        // on the same dead one. Both are somebody else's answer to give.
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
         let left = retire_declarations_in(&root, "checkout-a", "live-server");
         assert_eq!(left.stacks.len(), 1, "the live server's declaration stayed");
@@ -1006,9 +634,6 @@ mod tests {
         );
     }
 
-    /// A live tunnel's pid file is the one record an orphan sweep has, so
-    /// retiring the declaration must leave it — and the directory that
-    /// holds it — in place. Everything else about the stack goes.
     #[test]
     fn retiring_a_declaration_keeps_the_tunnel_pid_record_for_the_orphan_sweep() {
         let (_tmp, root) = stacks_root();
@@ -1039,9 +664,6 @@ mod tests {
         );
     }
 
-    /// A different spelling is a different host, and silence would read as
-    /// success. `declared_on` refuses first in production; this pins the
-    /// half that would otherwise delete the wrong thing.
     #[test]
     fn a_destination_that_matches_nothing_retires_nothing() {
         let (_tmp, root) = stacks_root();
@@ -1056,10 +678,6 @@ mod tests {
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
     }
 
-    /// A stacks root that never existed is the fresh-machine answer, and a
-    /// plain file in it is not a declaration: neither may be counted as a
-    /// retirement, because the receipt is what tells the user the wedge is
-    /// over.
     #[test]
     fn litter_in_the_stacks_root_is_neither_retired_nor_a_failure() {
         let (_tmp, root) = stacks_root();
@@ -1077,7 +695,6 @@ mod tests {
         assert_eq!(missing, Retired::default());
     }
 
-    /// A declaration made from `cwd` through `files`, written under `root`.
     fn declare_from(
         root: &Path,
         workspace: &str,
@@ -1111,7 +728,6 @@ mod tests {
         (id, desired)
     }
 
-    /// Every file below `root` with its bytes.
     fn files_under(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
         let mut out = Vec::new();
         let mut pending = vec![root.to_path_buf()];
@@ -1129,10 +745,6 @@ mod tests {
         out
     }
 
-    /// `--forget-destination <HOST> --all`: one dead server, retired for
-    /// every checkout on the machine — a worktree already deleted among
-    /// them — while another server's declarations and every receipt under
-    /// `workspaces/` stay byte for byte.
     #[test]
     fn a_machine_wide_retirement_takes_one_server_from_every_checkout_and_nothing_else() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1190,8 +802,6 @@ mod tests {
         );
     }
 
-    /// `--prune` keys by stack id, and re-reads under the lock: a stack
-    /// that changed after the user agreed is not what they agreed to.
     #[test]
     fn a_retirement_by_stack_id_takes_only_the_unchanged_declarations_it_was_given() {
         let (_tmp, root) = stacks_root();
@@ -1200,8 +810,6 @@ mod tests {
         let (_, shared) = declare_from(&root, "aaaa", "box", "same-workspace", &gone, &[]);
         let agreed: BTreeMap<String, Desired> = [(dead_id.clone(), dead)].into();
 
-        // `same-workspace` shares the workspace and the server, and is still
-        // not taken: only what was listed goes.
         let mut changed = shared.clone();
         changed.updated_unix = 2;
         let report = retire_where_in(&root, |id, d| agreed.get(id) == Some(d));
@@ -1209,7 +817,6 @@ mod tests {
         assert_eq!(report.stacks[0].identity, "dead");
         assert!(read::<Desired>(&stack_dir_path_in(&root, &shared.stack_id())).is_some());
 
-        // Re-declared between the listing and the removal: stays.
         let rewritten = stack_dir_in(&root, &shared.stack_id()).unwrap();
         write_atomic(&rewritten.join(DESIRED), &changed).unwrap();
         let stale: BTreeMap<String, Desired> = [(shared.stack_id(), shared)].into();
@@ -1222,9 +829,6 @@ mod tests {
         root.join(id).join(DESIRED)
     }
 
-    /// What `--prune` calls gone: the declaring directory, or a listed
-    /// Compose file, reported missing by the filesystem — and nothing it
-    /// merely cannot read or parse.
     #[test]
     fn a_checkout_is_gone_only_when_its_directory_or_a_compose_file_is_not_found() {
         let (tmp, root) = stacks_root();
@@ -1255,12 +859,10 @@ mod tests {
             "the directory is named first"
         );
 
-        // A relative -f is the declaring directory's.
         let mut relative = alive.clone();
         relative.argv_globals = vec!["-f".into(), "missing.yaml".into()];
         assert_eq!(relative.gone(), Some(here.join("missing.yaml")));
 
-        // Cannot tell: kept.
         let mut unparsable = alive.clone();
         unparsable.argv_globals = vec!["-f".into()];
         assert_eq!(unparsable.gone(), None, "an argv that does not parse");
@@ -1276,10 +878,6 @@ mod tests {
         );
     }
 
-    /// A path written with U+FFFD stands for bytes that were not UTF-8, so
-    /// the recorded name is not the one on disk and its absence proves
-    /// nothing: `--prune` keeps the declaration. A path that IS readable and
-    /// missing still decides, lossy neighbours or not.
     #[test]
     fn a_path_recorded_with_a_replacement_character_is_never_called_gone() {
         let (tmp, root) = stacks_root();
@@ -1315,9 +913,6 @@ mod tests {
         );
     }
 
-    /// A declaration `up` would write for a real project directory, so
-    /// every OTHER check in `rebuild_for_stack` passes and a refusal can
-    /// only come from the field under test.
     fn declaration_for(project_dir: &Path, destination: &str) -> Desired {
         std::fs::write(project_dir.join("compose.yaml"), "services: {}\n").unwrap();
         let inv = Invocation::capture_in(project_dir, &[], BTreeMap::new()).unwrap();
@@ -1338,12 +933,6 @@ mod tests {
         Desired::of(&project, destination, "api", true)
     }
 
-    /// The declaration is untrusted input a process holding SSH keys acts
-    /// on. A destination that could not have come through `config` is
-    /// refused where the remedy can name the file it came from. The
-    /// accepting control comes first: a first draft of this test used a
-    /// made-up workspace id, so the refusal fired from the wrong arm and
-    /// the destination check was never exercised at all.
     #[test]
     fn a_declaration_whose_destination_could_never_reach_ssh_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1364,10 +953,6 @@ mod tests {
         );
     }
 
-    /// A rollback that recreates a declaration somebody retired underneath
-    /// the command puts the wedge straight back, under a receipt that said
-    /// it was over. The accepting half: a declaration still there is put
-    /// back whole, which is the rollback's entire job.
     #[test]
     fn a_rollback_never_resurrects_a_declaration_that_was_retired_underneath_it() {
         let previous = Desired {
@@ -1401,10 +986,6 @@ mod tests {
         );
     }
 
-    /// One Docker project may already be live from checkout A when an
-    /// `up` from checkout B fails before changing it. Restoring only the
-    /// old `live` bit pins the surviving stack to B's files; restoring
-    /// the whole declaration keeps its original workspace and argv.
     #[test]
     fn rollback_restores_the_whole_previous_stack_declaration() {
         let (_tmp, dir) = sandbox();
@@ -1438,10 +1019,6 @@ mod tests {
 
     #[test]
     fn a_corrupt_file_is_set_aside_and_the_reader_survives() {
-        // The failure this prevents: a truncated intent file (a full
-        // disk, a kill mid-write) making every command exit 1. The
-        // answer must be the one a fresh machine gives — "there is no
-        // intent here" — with the evidence kept rather than overwritten.
         let (_tmp, dir) = sandbox();
         let path = dir.join(DESIRED);
         std::fs::write(&path, b"{\"schema\": 1, \"cwd\"").unwrap();
@@ -1462,8 +1039,6 @@ mod tests {
 
     #[test]
     fn a_file_from_a_newer_ulak_is_left_alone() {
-        // Not corruption: an older binary must not eat a newer file, and
-        // must not pretend to understand it either.
         let (_tmp, dir) = sandbox();
         let path = dir.join(DESIRED);
         std::fs::write(&path, br#"{"schema": 99, "cwd": "/x", "live": true}"#).unwrap();
@@ -1518,7 +1093,6 @@ mod tests {
             std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
             0o700
         );
-        // No temp left behind to be mistaken for state later.
         let leftovers: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .flatten()
@@ -1537,12 +1111,6 @@ mod tests {
 
     #[test]
     fn an_invocation_survives_the_round_trip_intact() {
-        // The whole reason desired.json is a serialized INVOCATION and
-        // not a pile of derived facts: the service must rebuild exactly
-        // what the CLI saw. If this drifts, the service and the CLI
-        // disagree about which project they mean — the prototype's bug
-        // that made `down` report success while stopping nothing, except
-        // now with something running 24/7 behind it.
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let proj = root.join("stack");
@@ -1583,7 +1151,6 @@ mod tests {
             inv: original.clone(),
         };
 
-        // Through the file and back.
         let path = stack_dir_in(&root.join("stacks"), "m")
             .unwrap()
             .join(DESIRED);
@@ -1600,8 +1167,6 @@ mod tests {
         assert_eq!(inv.env_files, original.env_files);
         assert_eq!(inv.profiles, original.profiles);
         assert_eq!(inv.compose_env, original.compose_env);
-        // Same workspace, same compose project — the two identities the
-        // service and the CLI must never disagree about.
         assert_eq!(
             inv.workspace_identity_path(),
             original.workspace_identity_path()
@@ -1625,18 +1190,12 @@ mod tests {
             err.to_string().contains("does not match"),
             "an unsafe path segment must be treated as a corrupt declaration: {err}"
         );
-        // The SUBCOMMAND is deliberately not carried: the intent is
-        // "this stack should be live", never "replay `up -d` at me".
         assert!(
             inv.args.is_empty(),
             "the file must not carry a command to run"
         );
     }
 
-    /// Docker names a stack by daemon and Compose project, not by the
-    /// directory from which the command happened to be typed. This is
-    /// the separation that lets one checkout run `-p a` and `-p b`
-    /// without one declaration or tunnel replacing the other.
     #[test]
     fn stack_ids_follow_dockers_daemon_and_project_namespace() {
         assert_ne!(stack_id("server", "a"), stack_id("server", "b"));
@@ -1702,10 +1261,6 @@ mod tests {
         );
     }
 
-    /// A stack with no reverse tunnels writes no `reverse` key at all, an
-    /// older file without one reads as none, and an extra port's target
-    /// names the server since no service owns it — the one spelling every
-    /// report uses.
     #[test]
     fn reverse_tunnels_are_written_only_when_there_are_some() {
         let st = Status {
@@ -1723,9 +1278,6 @@ mod tests {
         assert_eq!(forward_target("", Some(8080)), "server:8080");
     }
 
-    /// A status an older service wrote has no conflict list, and it reads
-    /// as none — at the schema it was written with, which this field did
-    /// not bump.
     #[test]
     fn a_status_without_the_conflict_list_reads_as_no_conflicts() {
         let (_tmp, dir) = sandbox();
@@ -1740,11 +1292,6 @@ mod tests {
         assert_eq!(st.note.as_deref(), Some("x"));
     }
 
-    /// A status written by an OLDER service says nothing about which
-    /// services are alive, and the reader must know the difference
-    /// between "not known" and "known absent": defaulting the missing
-    /// field to `false` would make every port of a mixed-version machine
-    /// read "no container" while the stack runs fine.
     #[test]
     fn a_tunnel_report_without_the_liveness_field_reads_as_unknown() {
         let (_tmp, dir) = sandbox();
@@ -1762,10 +1309,6 @@ mod tests {
         );
     }
 
-    /// The remap field is written only for a remapped tunnel, so a stack
-    /// nobody remapped writes its status byte for byte as before, at the
-    /// same SCHEMA — the reader refuses a newer one, so bumping it would
-    /// blank an older `ulak status`.
     #[test]
     fn only_a_remapped_tunnel_writes_its_server_port() {
         let plain = TunnelState {

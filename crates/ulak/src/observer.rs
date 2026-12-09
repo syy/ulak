@@ -1,21 +1,4 @@
-//! A bounded, read-only remote change index, independent of the writer.
-//!
-//! The helper registers watches before the initial reconcile. Events produced
-//! during that reconcile are retained, closing the scan/subscribe gap. The
-//! registration scan runs while sync.rs surveys both ends — read-only work
-//! on both sides — and is waited for before the first byte is written. The
-//! index is optional: it needs Linux inotify and Python 3.9 or later
-//! (observer.py uses `str.removeprefix`), and any other host retains
-//! periodic full reconciliation.
-//! EOF, malformed input, overflow and watch loss invalidate the whole index.
-//! See observer.py and inotify(7): directory watches are not recursive, and
-//! mmap/hard-link writes need the helper's periodic metadata audit.
-//!
-//! A content digest plus mode and mtime distinguishes our own writes from
-//! server output. A pull may acknowledge only an identical, stable local
-//! observation; taking a fresh stamp alone would swallow an editor save made
-//! during the transfer. The index never authorizes writes or deletion: sync.rs
-//! applies its existing footprint, ignore and ledger rules to the candidates.
+//! Optional remote change index (inotify, Python 3.9+); it hints, never authorizes writes.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -35,8 +18,7 @@ use crate::ssh::{Ssh, sh_quote};
 const HELPER: &str = include_str!("observer.py");
 const LIMIT: usize = 4096;
 const MAX_LINE: usize = 65536;
-// Asset observation is independent of the small-file writer's 1 MiB limit.
-// A 3 MiB PNG must not invalidate every watcher after each ordinary save.
+// Independent of the writer's 1 MiB limit: a large asset must not invalidate the watchers.
 const MAX_FILE: u64 = 8 * 1024 * 1024;
 
 #[derive(Default, Deserialize)]
@@ -128,8 +110,6 @@ fn read_notice(output: &mut impl BufRead) -> std::io::Result<Notice> {
     serde_json::from_slice(&line).map_err(std::io::Error::other)
 }
 
-/// A helper whose registration scan is still running. `ready` turns it
-/// into a `Watcher`; dropping it unasked kills the helper.
 pub struct Pending {
     child: Option<Child>,
     command: Command,
@@ -169,7 +149,7 @@ impl Drop for Pending {
 }
 
 impl Watcher {
-    /// Start the helper; its scan proceeds while the caller works.
+    // Watches register before the reconcile; await `ready` before the first byte is written.
     pub fn start(ssh: &Ssh, root: &str, scope: &serde_json::Value) -> anyhow::Result<Pending> {
         let mut scope = scope.clone();
         scope["max_file"] = serde_json::json!(MAX_FILE);
@@ -302,8 +282,6 @@ mod tests {
         }
     }
 
-    /// Fast echo suppression cannot accept same-size bytes or a later edit
-    /// merely because the filename and mtime still match the server notice.
     #[test]
     fn only_identical_stable_bytes_and_metadata_acknowledge_a_pull() {
         let dir = tempfile::tempdir().unwrap();
@@ -327,7 +305,6 @@ mod tests {
         assert!(n.matches(&path).is_none());
     }
 
-    /// An overflow is a lost observation, never a valid empty queue.
     #[test]
     fn duplicate_notices_coalesce_but_overflow_invalidates_the_index() {
         let mut index = Index::default();
@@ -344,8 +321,6 @@ mod tests {
         assert!(index.failed);
     }
 
-    /// A malformed peer must not turn a relative files-from candidate into
-    /// an absolute path or make an unsupported event disappear.
     #[test]
     fn unsafe_and_incomplete_notices_require_reconciliation() {
         for path in ["", "/abs", "../up", "a/../b", "a//b", "a\nb", "a\0b"] {
@@ -361,8 +336,6 @@ mod tests {
         assert!(read_notice(&mut vec![b'x'; MAX_LINE + 1].as_slice()).is_err());
     }
 
-    /// A deletion has no content digest but must reach sync.rs, which decides
-    /// whether the local file is restored remotely or its ledger is retired.
     #[test]
     fn deletion_notices_reach_the_sync_owner_without_a_digest() {
         let mut index = Index::default();
@@ -375,8 +348,6 @@ mod tests {
         assert!(index.paths["src/removed"].deleted);
     }
 
-    /// Loss of a quiet SSH channel must wake recovery even with no files
-    /// waiting in its queue; a successful handshake is not lasting health.
     #[test]
     fn eof_invalidates_an_initially_ready_watcher() {
         let mut cmd = Command::new("sh");

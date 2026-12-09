@@ -1,33 +1,4 @@
-//! The dashboard's state, and what every input does to it.
-//!
-//! Pure on purpose: no terminal, no network, no clock except the `now`
-//! handed in. `tui.rs` feeds this keys, clicks and `feed::Msg`s and
-//! carries out the `Effect`s that come back; `view.rs` draws it. Every
-//! decision the dashboard makes lives here or in the modules that extend
-//! `App` beside it, which is what lets the tests drive a whole session —
-//! select, stop, confirm, read logs — with no server and no terminal.
-//!
-//! This file keeps the lists, the messages and the routing: `on_key` and
-//! `on_mouse` decide where an input goes. A detail screen (`detail.rs`),
-//! the dialogs (`dialog.rs`) and the localhost ports `o` offers
-//! (`ports.rs`) each keep their own state and what keys do to it.
-//!
-//! Three rules shape it:
-//!
-//! - **The cursor follows the thing, not the row number.** The list is
-//!   re-read every few seconds and containers come and go; selection is
-//!   kept by key (`Sel::key`) and re-found after every change, so a
-//!   restart does not move the cursor onto a neighbour a keypress would
-//!   then act on.
-//! - **Destructive verbs ask first, and No is the default** — the same
-//!   contract as `ui::confirm`. Enter on a fresh dialog cancels, and so
-//!   does a click outside it. A click on a footer hint or a button is
-//!   turned into the key it names (`key_named`) and goes through
-//!   `on_key`, so the mouse can never reach a path the keys do not.
-//! - **The project you opened the dashboard in is always on screen**,
-//!   even with nothing running, because "start it" is the first thing
-//!   anyone wants to do there. Stacks this machine declared on the same
-//!   server are listed with it, so `up` is one key away for those too.
+//! The dashboard's state and what every input does to it: no terminal, network or clock.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -45,24 +16,16 @@ use crate::engine::{
 use crate::feed::{Feed, Local, Msg};
 use crate::verbs::{self, Action, Driver};
 
-/// Stats samples kept per container — two minutes at one a second.
 pub const HISTORY: usize = 120;
-/// Output lines kept per task.
 const TASK_CAP: usize = 2_000;
-/// Finished tasks kept in the list.
 const TASKS_KEPT: usize = 30;
 const TOAST_FOR: Duration = Duration::from_secs(5);
 const BAD_TOAST_FOR: Duration = Duration::from_secs(10);
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
-/// When `docker events` is down, the list is re-read this often instead.
 const BLIND_POLL: Duration = Duration::from_secs(5);
-/// How long running tasks get to stop once asked (`feed::Task::cancel`)
-/// when quitting, before what is left is killed. Waited out here, inside
-/// the loop, so the screen keeps drawing and reading while they stop:
-/// see `App::leave`.
+/// Waited out inside the loop, so the screen keeps drawing and reading keys while tasks stop.
 pub const LEAVE_GRACE: Duration = Duration::from_secs(4);
 const FEED_BACKOFF: &[u64] = &[2, 5, 15, 30];
-/// Lines of the service's log `L` shows: `ulak service logs` has the rest.
 pub const SERVICE_LOG_LINES: usize = 2_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -97,7 +60,6 @@ impl Tab {
         TABS.iter().position(|t| *t == self).unwrap_or(0)
     }
 
-    /// What this tab needs every round, beyond the containers.
     fn interest(self) -> Want {
         match self {
             Tab::Containers => Want::default(),
@@ -120,7 +82,6 @@ impl Tab {
     }
 }
 
-/// The project the dashboard was opened in.
 #[derive(Debug, Clone)]
 pub struct Here {
     pub identity: String,
@@ -131,15 +92,11 @@ pub struct Here {
     pub driver: Driver,
 }
 
-/// One Compose project (or the standalone containers) on this server.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Group {
-    /// The Compose project name; empty for standalone containers.
     pub key: String,
     pub members: Vec<usize>,
-    /// The project this dashboard was opened in.
     pub current: bool,
-    /// This machine declared it; `live` says whether it still wants it up.
     pub declared: Option<Declared>,
     pub driver: Option<Driver>,
 }
@@ -163,17 +120,12 @@ impl Group {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Row {
     Group(usize),
-    /// A container, by index into `App::containers`.
     Container(usize),
-    /// The hint under a group with nothing in it.
     Empty(usize),
     Image(usize),
     Volume(usize),
     Network(usize),
-    /// The project the dashboard was opened in, on the Ulak tab — listed
-    /// before it is declared anywhere, so "up" is one key away.
     Here,
-    /// A declared stack, by index into `Local::catalog`.
     Stack(usize),
 }
 
@@ -182,7 +134,6 @@ pub enum Row {
 pub struct Sel {
     pub index: usize,
     pub key: Option<String>,
-    /// First visible row, kept by the view between frames.
     pub offset: std::cell::Cell<usize>,
 }
 
@@ -197,7 +148,6 @@ pub enum Link {
 pub struct History {
     pub cpu: VecDeque<f64>,
     pub mem: VecDeque<f64>,
-    /// Memory in use, in bytes, beside `mem`'s share of the limit.
     pub used: VecDeque<f64>,
     pub last: Stat,
     pub at: Instant,
@@ -243,34 +193,15 @@ pub struct Toast {
     pub at: Instant,
 }
 
-/// What `tui.rs` must do on the dashboard's behalf. `Ring` rings the
-/// background service's doorbell for these stacks (`intent::nudge`): see
-/// `App::ring`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
-    Run {
-        task: u64,
-        action: Action,
-    },
-    Cancel {
-        task: u64,
-    },
+    Run { task: u64, action: Action },
+    Cancel { task: u64 },
     Shell(Box<Container>),
-    OpenLogs {
-        stream: u64,
-        ids: Vec<String>,
-    },
-    CloseLogs {
-        stream: u64,
-    },
-    Fetch {
-        req: u64,
-        argv: Vec<String>,
-    },
-    /// Read the tail of the service's log on this machine.
-    ServiceLog {
-        req: u64,
-    },
+    OpenLogs { stream: u64, ids: Vec<String> },
+    CloseLogs { stream: u64 },
+    Fetch { req: u64, argv: Vec<String> },
+    ServiceLog { req: u64 },
     Poke(Want),
     Interest(Want),
     Open(String),
@@ -280,24 +211,18 @@ pub enum Effect {
     Ring(Vec<String>),
 }
 
-/// Where the view drew the things a click can hit.
 #[derive(Debug, Clone, Default)]
 pub struct Hits {
     pub tabs: Vec<(Rect, Tab)>,
     pub panes: Vec<(Rect, Pane)>,
-    /// The list body: its area, and the row index drawn at its top.
     pub list: Option<(Rect, usize)>,
-    /// Footer hints, dialog buttons and the back arrow, by the key each
-    /// names: clicking one is pressing that key.
+    /// Hints and buttons by the key each names: a click goes through `on_key`.
     pub keys: Vec<(Rect, String)>,
-    /// A dialog's list (tasks, servers): its area and the row at its top.
     pub picks: Option<(Rect, usize)>,
     /// A dialog's frame; a click outside it is esc, which never confirms.
     pub dialog: Option<Rect>,
 }
 
-/// The key a footer hint or button names, as `on_key` reads it. Hints
-/// for a family of keys ("↑↓", "PgUp/PgDn") are not buttons.
 pub fn key_named(label: &str) -> Option<KeyEvent> {
     let code = match label {
         "⏎" => KeyCode::Enter,
@@ -319,7 +244,6 @@ pub struct App {
     pub dest: String,
     pub era: u64,
     pub here: Option<Here>,
-    /// Servers to offer besides the ones the catalog names.
     pub known: Vec<String>,
 
     pub containers: Vec<Container>,
@@ -331,14 +255,11 @@ pub struct App {
     pub usage: Vec<Usage>,
     pub trouble: Vec<String>,
     pub engine: bool,
-    /// Which sections have arrived at least once on this server.
     pub loaded: Want,
     pub containers_loaded: bool,
     pub stats: BTreeMap<String, History>,
     pub local: Local,
-    /// Whether `local` has been read at least once.
     local_loaded: bool,
-    /// The doorbell is due for this server's live stacks: `App::ring`.
     ring_due: bool,
     pub drivers: BTreeMap<String, Driver>,
     pub groups: Vec<Group>,
@@ -359,7 +280,6 @@ pub struct App {
     pub tasks: Vec<TaskView>,
     pub toasts: Vec<Toast>,
     pub frame: u64,
-    /// Unix seconds, for "synced 4m ago"; the loop sets it each frame.
     pub clock: u64,
     pub quit: bool,
     next_id: u64,
@@ -425,7 +345,6 @@ impl App {
 
     pub fn toast(&mut self, tone: Tone, text: impl Into<String>, now: Instant) {
         let text = text.into();
-        // The same sentence twice in a row is one sentence.
         if let Some(last) = self.toasts.last_mut()
             && last.text == text
         {
@@ -445,8 +364,6 @@ impl App {
         self.tasks.iter().filter(|t| t.running()).count()
     }
 
-    /// Whether something on screen moves by itself — a spinner — so the
-    /// loop knows a frame is due without any input.
     pub fn animating(&self) -> bool {
         let loading = match self.tab {
             Tab::Images => !self.loaded.images,
@@ -465,8 +382,6 @@ impl App {
         self.here.as_ref().is_some_and(|h| h.dest == self.dest)
     }
 
-    /// Every server worth offering: where we are, where the dashboard
-    /// was opened, and every destination this machine declared on.
     pub fn servers(&self) -> Vec<String> {
         let mut all: BTreeSet<String> = self.known.iter().cloned().collect();
         all.insert(self.dest.clone());
@@ -479,10 +394,6 @@ impl App {
         all.into_iter().collect()
     }
 
-    // ─── derived lists ──────────────────────────────────────────────
-
-    /// Rebuild the groups from the containers and what this machine
-    /// declared on this server.
     fn regroup(&mut self) {
         let mut by: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for (i, c) in self.containers.iter().enumerate() {
@@ -562,7 +473,6 @@ impl App {
             .any(|f| contains(f, needle))
     }
 
-    /// The rows of the current tab, in display order.
     pub fn rows(&self) -> Vec<Row> {
         self.rows_of(self.tab)
     }
@@ -685,7 +595,6 @@ impl App {
         }
     }
 
-    /// Re-find every tab's cursor after the lists changed.
     pub(crate) fn fix_selection(&mut self) {
         for tab in TABS {
             let rows = self.rows_of(tab);
@@ -731,7 +640,6 @@ impl App {
         self.select(at.clamp(0, len as isize - 1) as usize);
     }
 
-    /// The group a row belongs to.
     fn group_of(&self, row: Row) -> Option<usize> {
         match row {
             Row::Group(g) | Row::Empty(g) => Some(g),
@@ -740,8 +648,6 @@ impl App {
         }
     }
 
-    /// Every problem the service has names `ulak service install` as its
-    /// fix, which `I` runs: what that would do, or `None` with no problem.
     pub fn service_fix(&self) -> Option<verbs::Install> {
         let local = &self.local;
         local
@@ -759,7 +665,6 @@ impl App {
             .map(|(_, st)| st)
     }
 
-    /// `docker system df`'s row for `kind`: `Images`, `Build Cache`, …
     pub fn usage_of(&self, kind: &str) -> Option<&Usage> {
         self.usage.iter().find(|u| u.kind == kind)
     }
@@ -771,8 +676,6 @@ impl App {
     pub fn history(&self, c: &Container) -> Option<&History> {
         self.stats.get(c.short_id())
     }
-
-    // ─── messages ───────────────────────────────────────────────────
 
     pub fn on_msg(&mut self, msg: Msg, now: Instant) -> Vec<Effect> {
         let mut fx = Vec::new();
@@ -927,20 +830,7 @@ impl App {
         fx
     }
 
-    /// Ring the background service's doorbell for every stack this
-    /// machine keeps live on this server, when one is due: the dashboard
-    /// has just reached the server (opened, switched to it, or back after
-    /// losing it), a task it ran succeeded, or ctrl-r asked for
-    /// everything again.
-    ///
-    /// Each is a moment the service's picture may be stale, and the
-    /// service only learns otherwise by asking. After a failure it asks
-    /// on a ladder that climbs to two minutes, then five; a stack with
-    /// nothing running is asked every two minutes. So a dashboard showing
-    /// a server that plainly answers could sit beside ports that stay
-    /// closed for minutes. The doorbell makes the service ask now and
-    /// start its ladder again. Due before this machine's declarations
-    /// were first read, it waits for them.
+    // Due before this machine's declarations were first read, the doorbell waits for them.
     fn ring(&mut self) -> Option<Effect> {
         if !self.ring_due || !self.local_loaded {
             return None;
@@ -1003,7 +893,6 @@ impl App {
             self.loaded.usage = true;
         }
         self.trouble = snap.trouble;
-        // Samples for containers that are gone are history nobody can see.
         let alive: BTreeSet<&str> = self
             .containers
             .iter()
@@ -1015,8 +904,6 @@ impl App {
         self.fix_selection();
     }
 
-    /// One sample a second at most: the stream ticks twice a second, and
-    /// a sparkline of half-second jitter says less than one of seconds.
     fn take_stat(&mut self, s: Stat, now: Instant) {
         match self.stats.get_mut(&s.id) {
             Some(h) => {
@@ -1054,9 +941,6 @@ impl App {
         }
     }
 
-    /// The UI thread's heartbeat: expire toasts, restart feeds, keep the
-    /// list fresh while live updates are down, and hand over any message
-    /// Ulak's own helpers held back while the dashboard owned the screen.
     pub fn on_tick(&mut self, now: Instant, held: Vec<(crate::ui::Level, String)>) -> Vec<Effect> {
         self.frame = self.frame.wrapping_add(1);
         if let Overlay::Leaving { since } = self.overlay
@@ -1088,7 +972,6 @@ impl App {
             .map(|(f, _, _)| *f)
             .collect();
         for feed in due {
-            // Keep the attempt count; a healthy feed resets it below.
             if let Some(entry) = self.feed_retry.iter_mut().find(|(f, _, _)| *f == feed) {
                 entry.1 = now + Duration::from_secs(3600);
             }
@@ -1110,14 +993,11 @@ impl App {
         fx
     }
 
-    // ─── input ──────────────────────────────────────────────────────
-
     pub fn on_key(&mut self, key: KeyEvent, now: Instant) -> Vec<Effect> {
         let ctrl_c =
             key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
         match self.overlay.clone() {
-            // Read, so that it never reaches the shell, and dropped: only
-            // the quit keys mean anything now, and they mean "do not wait".
+            // Read so it never reaches the shell; only the quit keys mean anything now.
             Overlay::Leaving { .. } => {
                 if ctrl_c || key.code == KeyCode::Char('q') {
                     self.quit = true;
@@ -1127,7 +1007,6 @@ impl App {
             _ if ctrl_c => return self.leave(now),
             Overlay::None => {}
             Overlay::Help { scroll } => {
-                // Scrolling keys page through it; anything else closes it.
                 self.overlay = match key.code {
                     KeyCode::Up | KeyCode::Char('k') => Overlay::Help {
                         scroll: scroll.saturating_sub(1),
@@ -1149,7 +1028,6 @@ impl App {
             Overlay::Servers { selected } => return self.on_servers_key(selected, key, now),
             Overlay::Ports(list) => return self.on_ports_key(list, key, now),
         }
-        // Keys every screen shares.
         match key.code {
             KeyCode::Char('?') => {
                 self.overlay = Overlay::Help { scroll: 0 };
@@ -1224,8 +1102,6 @@ impl App {
                     before: self.filter.clone(),
                 });
             }
-            // The tab's own verbs, so they work with nothing selected: a
-            // filter that matches nothing, or nothing left to list.
             KeyCode::Char('P') if self.tab != Tab::Project => {
                 let action = match self.tab {
                     Tab::Images => verbs::prune_images(self.usage_of("Images")),
@@ -1277,12 +1153,6 @@ impl App {
         fx
     }
 
-    /// Quit, after asking running tasks to stop. While they stop, the
-    /// dashboard stays up, drawn and reading every key, and quits when
-    /// the last one is done, when `LEAVE_GRACE` is up, or at a second `q`
-    /// or Ctrl-C. The wait used to come after the loop, with nobody
-    /// reading: every click and key made during it was left in the
-    /// terminal for the shell.
     pub(crate) fn leave(&mut self, now: Instant) -> Vec<Effect> {
         let running: Vec<u64> = self
             .tasks
@@ -1317,7 +1187,6 @@ impl App {
         Vec::new()
     }
 
-    /// Ask first when the action says so, otherwise run it now.
     fn act(&mut self, action: Action, now: Instant) -> Vec<Effect> {
         if let Some(question) = action.confirm.clone() {
             self.overlay = Overlay::Confirm(Confirm {
@@ -1447,7 +1316,6 @@ impl App {
         }
     }
 
-    /// The verbs a container answers on the list and on its own page.
     pub(crate) fn container_verb(
         &mut self,
         c: &Container,
@@ -1502,7 +1370,6 @@ impl App {
         }
     }
 
-    /// `I`: what the service's problem says to type, asked first.
     fn install_service(&mut self, now: Instant) -> Vec<Effect> {
         let Some(how) = self.service_fix() else {
             let said = if self.local.service_running {
@@ -1527,7 +1394,6 @@ impl App {
         if !self.collapsed.remove(&key) {
             self.collapsed.insert(key);
         }
-        // Collapsing hides the cursor's row; land on the group itself.
         let rows = self.rows();
         if let Some(i) = rows.iter().position(|r| *r == Row::Group(g)) {
             self.select(i);
@@ -1660,7 +1526,6 @@ impl App {
         }
     }
 
-    /// A stack on the Ulak tab: who it is, where, and how to drive it.
     pub fn stack_of(&self, row: Row) -> Option<(String, String, Option<Driver>)> {
         match row {
             Row::Here => self
@@ -1686,7 +1551,6 @@ impl App {
         match key.code {
             KeyCode::Enter if elsewhere => self.switch(dest, now),
             KeyCode::Enter => {
-                // Show it on the containers tab.
                 self.tab = Tab::Containers;
                 if let Some(g) = self.groups.iter().position(|g| g.key == stack) {
                     self.collapsed.remove(&stack);
@@ -1712,7 +1576,6 @@ impl App {
                 };
                 self.act(action, now)
             }
-            // Its ports reach this machine whichever server is shown.
             KeyCode::Char('o') => {
                 let id = crate::intent::stack_id(&dest, &stack);
                 self.open_ports(&id, "", &stack, now)
@@ -1893,9 +1756,7 @@ impl App {
     }
 }
 
-/// What a prune's last line says it freed: `Total reclaimed space:
-/// 3.404GB` from an image, container, volume or system prune, `Total:
-/// 3.532GB` (tab-separated) from a builder prune.
+// `Total reclaimed space: 3.404GB` from most prunes, `Total:\t3.532GB` from a builder prune.
 fn freed(line: &str) -> Option<&str> {
     let line = line.trim();
     let size = line
@@ -2029,7 +1890,6 @@ pub(crate) mod tests {
             Instant::now(),
         );
         assert_eq!(names(&a), vec!["[demo]", "(empty)"]);
-        // `u` on the hint starts it, through Ulak's own compose.
         let fx = a.on_key(key('u'), Instant::now());
         let [Effect::Run { action, .. }] = fx.as_slice() else {
             panic!("{fx:?}");
@@ -2052,8 +1912,6 @@ pub(crate) mod tests {
             panic!("expected a container");
         };
         assert_eq!(a.containers[i].name, "demo-web-1");
-        // A new container sorts in above it; the cursor must not move to
-        // the neighbour a keypress would then act on.
         let mut snap = Snapshot {
             engine: true,
             containers: a.containers.clone(),
@@ -2083,7 +1941,6 @@ pub(crate) mod tests {
         assert!(
             matches!(&fx[..], [Effect::Run { action, .. }] if action.title == "stop demo-db-1")
         );
-        // other-api-1 is exited.
         a.select(4);
         let fx = a.on_key(key('s'), Instant::now());
         assert!(
@@ -2095,7 +1952,7 @@ pub(crate) mod tests {
     #[test]
     fn a_stack_nobody_declared_here_gets_container_verbs_not_compose() {
         let mut a = app();
-        a.select(3); // [other]
+        a.select(3);
         assert_eq!(a.selected(), Some(Row::Group(1)));
         assert!(a.on_key(key('D'), Instant::now()).is_empty());
         assert!(
@@ -2105,7 +1962,6 @@ pub(crate) mod tests {
                 .text
                 .contains("not started from this machine")
         );
-        // `s` still works: plain `docker start` on its containers.
         let fx = a.on_key(key('s'), Instant::now());
         assert!(
             matches!(&fx[..], [Effect::Run { action, .. }] if matches!(&action.plan, verbs::Plan::Daemon(argv) if argv[0] == "start")),
@@ -2176,7 +2032,6 @@ pub(crate) mod tests {
         assert!(a.tasks[0].failed());
     }
 
-    /// A restart of the second row, started and still running.
     fn running_task(a: &mut App) -> u64 {
         a.on_key(code(KeyCode::Down), Instant::now());
         let fx = a.on_key(key('r'), Instant::now());
@@ -2239,7 +2094,6 @@ pub(crate) mod tests {
             assert_eq!(a.overlay, waiting, "{k:?}");
             assert!(!a.quit, "{k:?}");
         }
-        // A click outside the dialog is esc, which does not end it either.
         let hits = Hits {
             dialog: Some(Rect::new(20, 8, 40, 7)),
             ..Hits::default()
@@ -2301,7 +2155,6 @@ pub(crate) mod tests {
         assert!(a.quit);
     }
 
-    /// This machine's declarations: `(identity, server, live)` each.
     fn declarations(stacks: &[(&str, &str, bool)]) -> Msg {
         let catalog = stacks
             .iter()
@@ -2345,8 +2198,6 @@ pub(crate) mod tests {
             ("idle", "box", false),
             ("far", "elsewhere", true),
         ];
-        // The fixture's first snapshot came before the declarations were
-        // read: the ring waited for them.
         let fx = a.on_msg(declarations(&mine), now);
         assert_eq!(
             rung(&fx),
@@ -2440,7 +2291,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// The service as `agent::health` would report it.
     pub(crate) fn service(a: &mut App, problem: Option<&str>, running: bool, installed: bool) {
         let mut local = a.local.clone();
         local.service_problem = problem.map(str::to_string);
@@ -2518,7 +2368,6 @@ pub(crate) mod tests {
 
     #[test]
     fn i_asks_what_installing_does_to_the_service_there_is_and_its_button_agrees() {
-        // (running, installed): how the question opens, and the button.
         let kinds = [
             (
                 false,
@@ -2825,7 +2674,6 @@ pub(crate) mod tests {
             ["compose up -d --build (demo)"]
         );
         assert_eq!(ran(&a.on_key(key('p'), now)), ["compose pull (demo)"]);
-        // A stack nobody declared here has no files to build or pull from.
         let other = a.groups.iter().position(|g| g.key == "other").unwrap();
         let at = a
             .rows()
@@ -2842,7 +2690,6 @@ pub(crate) mod tests {
                 "{k}"
             );
         }
-        // `P` on the Containers tab is the tab's own prune, whatever is selected.
         a.on_key(key('P'), now);
         assert!(
             matches!(&a.overlay, Overlay::Confirm(c) if matches!(&c.then, Then::Run(act) if act.title == "prune stopped containers")),

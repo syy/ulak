@@ -1,19 +1,4 @@
 //! The detail screen's state, and what keys do on it.
-//!
-//! One thing's own page: a container's logs, inspect and stats, a
-//! stack's merged logs, an image's, volume's or network's inspect, or
-//! the service's log. `app.rs` routes input here once a detail screen
-//! is up (`App::on_detail_key`) and `panes.rs` draws what this keeps.
-//! Pure, like `app.rs`: lines arrive as `feed::Msg`s and leave as
-//! `Effect`s.
-//!
-//! - **A reader's place is kept.** Lines are merged in by Docker's
-//!   timestamp as they arrive (`LogView::push`), and once the reader has
-//!   scrolled up, a line landing below what they see does not move their
-//!   text; only `f` or scrolling to the bottom follows again.
-//! - **What is shown is what can be shared.** A container's inspect
-//!   opens as a summary with variables' values hidden (`summary_lines`);
-//!   `v` swaps in the raw document for whoever asks.
 
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -25,7 +10,6 @@ use crate::dialog::{Input, Overlay, Prompt};
 use crate::engine;
 use crate::verbs;
 
-/// Log lines kept per view; older ones are dropped and counted.
 pub const LOG_CAP: usize = 20_000;
 
 #[derive(Debug, Clone)]
@@ -49,14 +33,11 @@ pub struct LogView {
     pub lines: VecDeque<LogLine>,
     pub dropped: u64,
     pub follow: bool,
-    /// Logical lines between the newest line and the bottom of the view.
     pub scroll: usize,
     pub wrap: bool,
     pub timestamps: bool,
     pub search: Option<String>,
-    /// The line the last search jump landed on, drawn marked.
     pub hit: Option<usize>,
-    /// Rows the view last drew, so a jump can show a match mid-screen.
     pub page: std::cell::Cell<usize>,
 }
 
@@ -77,10 +58,7 @@ impl LogView {
         }
     }
 
-    /// Lines arrive per container and per pipe: stdout and stderr are read
-    /// apart, so even one container's backlog lands as two bursts. Each
-    /// line is merged in by Docker's fixed-width stamp, scanning back only
-    /// as far as it must.
+    // stdout and stderr are read apart, so each line is merged in by Docker's fixed-width stamp.
     pub(crate) fn push(&mut self, source: usize, raw: &str) {
         let (stamp, text) = engine::split_timestamp(raw);
         let line = LogLine {
@@ -109,8 +87,7 @@ impl LogView {
             *hit += 1;
         }
         if !self.follow && at >= self.lines.len() - 1 - self.scroll.min(self.lines.len() - 1) {
-            // Keep a reader's place: a line landing below what they see
-            // must not scroll the text out from under them.
+            // A line landing below what the reader sees must not scroll their text.
             self.scroll += 1;
         }
         if self.lines.len() > LOG_CAP {
@@ -127,8 +104,6 @@ impl LogView {
         self.follow = next == 0;
     }
 
-    /// Jump to the next match older or newer than the last one — or,
-    /// before any, than the bottom line — and show it mid-screen.
     pub(crate) fn jump(&mut self, older: bool) -> bool {
         let Some(term) = self.search.as_ref().map(|s| s.to_lowercase()) else {
             return false;
@@ -157,8 +132,6 @@ impl LogView {
 }
 
 impl LogView {
-    /// Which match the marked line is, oldest first, and how many lines
-    /// match the search; `None` without a search.
     pub fn tally(&self) -> Option<(Option<usize>, usize)> {
         let term = self.search.as_ref()?.to_lowercase();
         let mut nth = None;
@@ -175,37 +148,28 @@ impl LogView {
     }
 }
 
-/// How a `TextView`'s lines read, and so how the view colours them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Format {
-    /// `docker inspect`, pretty-printed.
     #[default]
     Json,
-    /// A container's ports, mounts and variables: `summary_lines`.
     Summary,
-    /// The service's log, as it wrote it.
     Log,
 }
 
-/// A scrollable text: an inspect document, or the service's log.
 #[derive(Debug, Clone, Default)]
 pub struct TextView {
     pub req: u64,
     pub lines: Vec<String>,
     pub format: Format,
-    /// The other reading of the same document — the raw JSON behind a
-    /// summary, or the summary behind the JSON — which `v` swaps in.
     pub other: Vec<String>,
     pub scroll: usize,
     pub loading: bool,
     pub error: Option<String>,
     pub search: Option<String>,
-    /// Rows the view last drew, so a log can open on its newest lines.
     pub page: std::cell::Cell<usize>,
 }
 
 impl TextView {
-    /// `v`: the summary and the raw JSON trade places.
     fn swap(&mut self) -> bool {
         let format = match self.format {
             Format::Summary => Format::Json,
@@ -219,7 +183,6 @@ impl TextView {
         true
     }
 
-    /// The document as it arrived, read the way its subject asks.
     pub(crate) fn land(&mut self, subject: &Subject, text: &str) {
         self.scroll = 0;
         self.other.clear();
@@ -228,7 +191,6 @@ impl TextView {
             Subject::ServiceLog => {
                 self.format = Format::Log;
                 self.lines = text.lines().map(str::to_string).collect();
-                // Newest last, and that is what anyone opens it for.
                 let page = self.page.get().max(1);
                 self.scroll = self.lines.len().saturating_sub(page);
             }
@@ -282,7 +244,6 @@ pub enum Pane {
     Stats,
 }
 
-/// What a detail screen is about.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Subject {
     Container(String),
@@ -290,12 +251,10 @@ pub enum Subject {
     Image(String),
     Volume(String),
     Network(String),
-    /// The background service's log on this machine: `L` on the Ulak tab.
     ServiceLog,
 }
 
 impl Subject {
-    /// Docker's object type, for `docker inspect --type`.
     fn kind(&self) -> Option<&'static str> {
         match self {
             Subject::Container(_) => Some("container"),
@@ -350,7 +309,6 @@ impl App {
         fx
     }
 
-    /// Start whatever the pane shows, if it has not started yet.
     fn load_pane(&mut self, detail: &mut Detail) -> Vec<Effect> {
         match (detail.pane, &detail.subject) {
             (Pane::Logs, Subject::Container(id)) if detail.logs.is_none() => {
@@ -468,13 +426,11 @@ impl App {
         if let Some(fx) = self.on_pane_key(pane, key) {
             return fx;
         }
-        // The subject's own verbs, as on the list.
         match subject {
             Subject::Container(id) => match self.container_by_id(&id).cloned() {
                 Some(c) => self.container_verb(&c, key, now),
                 None => Vec::new(),
             },
-            // Read it again: the service keeps writing.
             Subject::ServiceLog if key.code == KeyCode::Char('L') => {
                 self.open(Subject::ServiceLog, "service log".into(), Pane::Inspect)
             }
@@ -506,8 +462,6 @@ impl App {
         fx
     }
 
-    /// Scrolling and toggles inside a pane; `None` when the key is not
-    /// the pane's, so the subject's verbs get a turn.
     fn on_pane_key(&mut self, pane: Pane, key: KeyEvent) -> Option<Vec<Effect>> {
         let Screen::Detail(detail) = &mut self.screen else {
             return None;
@@ -573,7 +527,6 @@ impl App {
     }
 }
 
-/// Pretty-print a JSON document; anything else is shown as it came.
 fn pretty(text: &str) -> String {
     serde_json::from_str::<serde_json::Value>(text)
         .ok()
@@ -581,11 +534,7 @@ fn pretty(text: &str) -> String {
         .unwrap_or_else(|| text.to_string())
 }
 
-/// A container's inspect as a person reads it: a heading per section,
-/// its entries indented under it. Variables keep their names and lose
-/// their values, the rule the audit trail keeps (`audit::hide_value`):
-/// a summary is what ends up on a shared screen, and `v` shows the raw
-/// document, values and all, to whoever asks for it.
+// Values hidden, as the audit trail does: a summary ends up on shared screens.
 pub fn summary_lines(s: &engine::Inspected) -> Vec<String> {
     let none = || "  none".to_string();
     let mut out = vec!["Ports".to_string()];
@@ -697,7 +646,6 @@ mod tests {
                 ended: None,
             }],
         );
-        // The stdout reader drains its burst before the stderr reader runs.
         view.push(0, "2026-10-12T21:00:01.000000000Z tick 1");
         view.push(0, "2026-10-12T21:00:03.000000000Z tick 2");
         view.push(0, "2026-10-12T21:00:05.000000000Z tick 3");
@@ -766,8 +714,6 @@ mod tests {
         assert!(!view.jump(true), "nothing older");
         assert!(view.jump(false));
         assert_eq!(view.scroll, 1);
-        // With a page drawn, the match lands mid-screen, and the next
-        // jump starts from the match, not from the bottom.
         view.page.set(4);
         view.hit = None;
         view.scroll = 0;
@@ -779,7 +725,6 @@ mod tests {
         );
         assert!(view.jump(true));
         assert_eq!((view.hit, view.scroll), (Some(1), 1));
-        // A line arriving keeps the mark on the same text.
         view.push(0, "later");
         assert_eq!(view.lines[view.hit.unwrap()].text, "ERROR one");
     }
@@ -822,7 +767,6 @@ mod tests {
             d.inspect.scroll, 6,
             "the last page shows, newest line at the bottom"
         );
-        // The service keeps writing: L reads it again.
         let fx = a.on_key(key('L'), now);
         let [Effect::ServiceLog { req }] = fx[..] else {
             panic!("{fx:?}");
@@ -905,7 +849,6 @@ mod tests {
             panic!("no detail screen");
         };
         assert_eq!(d.inspect.format, Format::Summary);
-        // The container's own verbs still answer on its page.
         assert_eq!(ran(&a.on_key(key('r'), now)), ["restart demo-db-1"]);
     }
 
@@ -921,7 +864,6 @@ mod tests {
         assert_eq!(view.lines, ["Error: No such container"]);
         assert!(!view.swap());
 
-        // Unparseable JSON fails closed to a placeholder so env values stay hidden until `v`.
         let mut view = TextView::default();
         view.land(
             &Subject::Container("x".into()),

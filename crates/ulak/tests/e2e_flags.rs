@@ -1,24 +1,4 @@
-//! The compose flags real projects actually type, end to end.
-//!
-//! Every one of these is forwarded mechanically, and that is exactly why
-//! they were untested: there is no ulak code to point at. What these
-//! scenarios protect is that the forwarding STAYS mechanical — a flag
-//! silently dropped, reordered or answered locally looks like nothing at
-//! all from this machine, which is this product's whole failure class.
-//!
-//! The regressions name the concrete shapes they were measured in. The
-//! original three were:
-//!
-//!   * a wrapper that only ever spells `-f`, because the project is
-//!     named in the file
-//!     (`a_wrapper_that_only_ever_names_files_still_addresses_one_stack`);
-//!   * `up --wait`, which is DEFINED to exit nonzero on a partial start
-//!     (`an_up_that_only_half_succeeded_keeps_its_stack_live`);
-//!   * a container writing into a bind mount that is not here yet
-//!     (`a_bind_source_that_is_not_here_is_named_before_the_command_runs`).
-//!
-//! Every scenario names its server-side resources after itself: these
-//! share one server with every other suite.
+//! Every scenario names its server-side resources after itself: suites share one server.
 
 mod common;
 
@@ -27,29 +7,16 @@ use std::time::{Duration, Instant};
 
 use common::{Service, TestServer, Workspace, desired, desired_for};
 
-/// A service that does nothing but stay alive, and asks the server for
-/// as little as possible while doing it.
-///
-/// `network_mode: "none"` is the frugal half and it is load-bearing on a
-/// SHARED server: compose creates a `<project>_default` bridge per
-/// project unless no service wants one, and docker's predefined address
-/// pools are finite. Measured — a full-workspace run against a real host
-/// died on `all predefined address pools have been fully subnetted`,
-/// with nineteen `<project>_default` networks left behind by earlier
-/// runs. Nothing in this suite is about networking, so nothing here
-/// spends a subnet on it. The same reasoning as `needs_image`: a suite
-/// whose colour depends on a shared resource it did not have to consume
-/// is a suite people learn to re-run instead of read.
+// `network_mode: "none"`: per-project default bridges exhaust docker's address pools on a
+// shared server.
 const IDLE: &str =
     "image: alpine:3.20\n    network_mode: \"none\"\n    command: [\"sleep\", \"600\"]\n";
 
-/// A server-side name no other scenario can collide with. The pid alone
-/// is not enough — these run in parallel inside ONE process.
+// The pid alone is not enough: scenarios run in parallel inside one process.
 fn scenario_project(what: &str) -> String {
     format!("ulak-e2e-{what}-{}", std::process::id())
 }
 
-/// Container ids compose has for this project, running or not.
 fn containers(server: &TestServer, project: &str) -> Vec<String> {
     ids(
         server,
@@ -65,8 +32,6 @@ fn container_labels(server: &TestServer, project: &str) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// The same, narrowed to one service — which is how `--no-deps` is
-/// checked without parsing a table.
 fn containers_of(server: &TestServer, project: &str, service: &str) -> Vec<String> {
     ids(
         server,
@@ -107,16 +72,8 @@ fn second_checkout(ws: &Workspace, server: &TestServer, name: &str, compose: &st
     checkout
 }
 
-/// `down` the stack and take its workspace off the server. Runs on the
-/// failure path too, so nothing here may panic.
-///
-/// `--profile '*'` is not decoration, and it was measured here before it
-/// was written: a plain `down` leaves every profile-GATED container
-/// running, prints nothing and exits 0 — the caveat `compose.rs`'s
-/// `remote_prefix` already records, met from the other side. The first
-/// run of this suite left two containers on the shared server for
-/// exactly that reason. It is also the reset line real projects write,
-/// which is how the caveat gets found in the first place.
+// Runs on the failure path, so it must not panic. A plain `down` leaves profile-gated
+// containers running, hence `--profile '*'`.
 fn tear_down(server: &TestServer, ws: &Workspace, project: &str) {
     let _ = ws
         .ulak(server)
@@ -126,13 +83,6 @@ fn tear_down(server: &TestServer, ws: &Workspace, project: &str) {
     ws.forget_on_server(server);
 }
 
-// ─── regressions ───────────────────────────────────────────────────
-
-/// The implicit `.env` is absent when the first footprint cache entry is
-/// written, so there is no file stamp that can notice its later creation.
-/// Both appearance and removal must force a fresh server-side Compose model;
-/// otherwise the stale cached project name steers the next command at the
-/// wrong Docker stack.
 #[test]
 fn creating_or_removing_implicit_dot_env_invalidates_the_footprint_cache() {
     let Some(server) = TestServer::shared() else {
@@ -177,22 +127,6 @@ fn creating_or_removing_implicit_dot_env_invalidates_the_footprint_cache() {
     ws.forget_on_server(&server);
 }
 
-/// A wrapper script spells its `-f` list on every line and never spells
-/// `-p` at all:
-///
-///     compose -f base.yaml -f extra.yaml up -d
-///     compose -f base.yaml --profile '*' down --remove-orphans
-///
-/// Both lines must address one stack, and under docker they do — because
-/// the project is named in the FILE, with a top-level `name:`. That is
-/// docker's rung 4, and ulak walked straight past it: nothing read the
-/// YAML, and every call carried a `-p <dir>-<12 hex>` of ulak's own
-/// making that overruled whatever the file said. So a project that had
-/// named itself was renamed behind its back, and the two lines above
-/// could only agree by accident.
-///
-/// Nothing local computes this name — it can only have come off the
-/// server's own `docker compose config`, which is the point.
 #[test]
 fn a_wrapper_that_only_ever_names_files_still_addresses_one_stack() {
     let Some(server) = TestServer::shared() else {
@@ -225,9 +159,7 @@ fn a_wrapper_that_only_ever_names_files_still_addresses_one_stack() {
         said(&up)
     );
 
-    // The reset line: one `-f`, still no `-p`. Measured on Compose
-    // v5.3.1, a file that declares no name does not clear one, so
-    // dropping `extra.yaml` keeps `base.yaml`'s.
+    // Compose v5.3.1: a file that declares no name does not clear one.
     let down = ws
         .ulak(&server)
         .args(["docker", "compose", "-f", "base.yaml", "down"])
@@ -241,10 +173,7 @@ fn a_wrapper_that_only_ever_names_files_still_addresses_one_stack() {
         said(&down)
     );
 
-    // And the other half of being a drop-in: Docker does not remember
-    // the `-f` list either. There is deliberately no compose.yaml in this
-    // directory, so a bare command must fail instead of silently reviving
-    // the stack from Ulak's last invocation.
+    // No compose.yaml here on purpose: a bare command must fail, not revive the last stack.
     let bare = ws
         .ulak(&server)
         .args(["docker", "compose", "up", "-d"])
@@ -264,16 +193,6 @@ fn a_wrapper_that_only_ever_names_files_still_addresses_one_stack() {
     tear_down(&server, &ws, &project);
 }
 
-/// The other half of that faithfulness, and the one a memory would
-/// break: a `-p` is NOT remembered for the next command.
-///
-/// Measured on Compose v5.3.1 with no ulak involved: `compose -p chosen
-/// up -d` followed by a plain `compose up -d` in the same directory
-/// starts a SECOND stack named after the directory, and the `down` after
-/// it removes only that one while `chosen-web-1` keeps running. Docker
-/// resolves the name from scratch every time. Anything else is ulak
-/// addressing containers docker would have left alone, which is this
-/// product's own stated failure class pointed the other way.
 #[test]
 fn a_p_is_not_remembered_for_the_command_after_it() {
     let Some(server) = TestServer::shared() else {
@@ -312,13 +231,6 @@ fn a_p_is_not_remembered_for_the_command_after_it() {
     tear_down(&server, &ws, &project);
 }
 
-/// Docker allows two Compose project names from one checkout at once.
-/// Their files are one sync workspace, but their lifecycle, service
-/// status and tunnels are two independent things. The service used to
-/// make that last distinction impossible: retiring either logical stack
-/// unsubscribed notify's path-wide watcher and silently blinded the one
-/// that survived. A compose edit must still cross inside the idle
-/// reconcile interval after the first stack goes down.
 #[test]
 fn two_p_names_from_one_checkout_keep_independent_lifecycles() {
     let Some(server) = TestServer::shared() else {
@@ -367,9 +279,7 @@ fn two_p_names_from_one_checkout_keep_independent_lifecycles() {
         "retiring one stack retired the other stack's service and tunnels"
     );
 
-    // Catalog retirement runs every five seconds. Once it has removed
-    // the first logical watcher, the second must still own the shared
-    // physical subscription.
+    // Catalog retirement runs every five seconds; wait past one pass.
     std::thread::sleep(Duration::from_secs(7));
     let changed =
         format!("services:\n  api:\n    {IDLE}# the surviving stack still watches this file\n");
@@ -399,12 +309,6 @@ fn two_p_names_from_one_checkout_keep_independent_lifecycles() {
     tear_down(&server, &ws, &second);
 }
 
-/// `clean` removes the shared sync workspace, not merely the currently
-/// addressed Docker project. An explicit stack may still use those bytes
-/// even though a bare identity has no containers, so every live intent
-/// over the workspace must veto deletion. Docker's labels are the
-/// independent answer after local state is reset, including for a
-/// stopped container that can be started over the same bind mounts.
 #[test]
 fn clean_refuses_while_an_explicit_p_stack_uses_the_workspace() {
     let Some(server) = TestServer::shared() else {
@@ -449,10 +353,7 @@ fn clean_refuses_while_an_explicit_p_stack_uses_the_workspace() {
         "clean deleted or changed the bytes the explicit stack still uses"
     );
 
-    // Simulate the exact case a separate server-side Ulak ledger was
-    // proposed for: local lifecycle state is gone, while Docker still
-    // owns the authoritative paths in its Compose labels. Stop rather
-    // than down so the container remains able to start over those bytes.
+    // Stop rather than down so the container can still start over those bytes.
     std::fs::remove_dir_all(ws.stacks_dir()).unwrap();
     ws.ulak(&server)
         .args(["docker", "compose", "-p", &project, "stop"])
@@ -483,10 +384,6 @@ fn clean_refuses_while_an_explicit_p_stack_uses_the_workspace() {
     tear_down(&server, &ws, &project);
 }
 
-/// `clean` owns an already-transported directory, not the current
-/// Compose model. Re-resolving that model first made a syntax error a
-/// permanent doorstop: the stack could be down and the workspace safe to
-/// remove, yet cleanup failed before it reached either ownership check.
 #[test]
 fn clean_can_remove_an_idle_workspace_after_the_compose_file_breaks() {
     let Some(server) = TestServer::shared() else {
@@ -512,8 +409,7 @@ fn clean_can_remove_an_idle_workspace_after_the_compose_file_breaks() {
         .ssh(&format!("test ! -e {remote_root}"))
         .status
         .success();
-    // Failure-path hygiene without making the assertion green: record
-    // the answer first, then remove whatever the scenario left behind.
+    // Record the answer before cleanup, so failure-path hygiene cannot make it green.
     ws.forget_on_server(&server);
     assert!(
         cleaned.status.success(),
@@ -526,10 +422,6 @@ fn clean_can_remove_an_idle_workspace_after_the_compose_file_breaks() {
     );
 }
 
-/// Docker deliberately treats the same `-p` on one daemon as one stack,
-/// even when two checkouts address it. Once checkout B has recreated
-/// that stack over B's workspace, cleaning the unused workspace from A
-/// must not run a project-wide `down` and destroy B's containers.
 #[test]
 fn cleaning_an_old_checkout_does_not_down_the_same_project_from_a_new_checkout() {
     let Some(server) = TestServer::shared() else {
@@ -582,9 +474,6 @@ fn cleaning_an_old_checkout_does_not_down_the_same_project_from_a_new_checkout()
         String::from_utf8_lossy(&labels.stdout)
     );
 
-    // The old checkout no longer has a lifecycle claim. Docker's labels
-    // now point at the current workspace, so only its obsolete bytes are
-    // eligible for removal.
     std::fs::remove_dir_all(old.stacks_dir()).unwrap();
     old.ulak(&server)
         .args(["-p", &project, "clean"])
@@ -609,11 +498,6 @@ fn cleaning_an_old_checkout_does_not_down_the_same_project_from_a_new_checkout()
     old.forget_on_server(&server);
 }
 
-/// A Docker project may already be live from checkout A when checkout B
-/// tries the same `-p`. If B's `up` fails before recreating anything,
-/// the containers found after the failure are A's — their Compose path
-/// labels prove it. Merely seeing a container must not rebind the
-/// service from A's bytes to B's failed invocation.
 #[test]
 fn a_failed_up_from_a_new_checkout_restores_the_old_checkout_lifecycle() {
     let Some(server) = TestServer::shared() else {
@@ -634,8 +518,7 @@ fn a_failed_up_from_a_new_checkout_restores_the_old_checkout_lifecycle() {
         .next()
         .expect("checkout A synced its workspace");
 
-    // A second checkout under the same HOME, so both commands write the
-    // same per-stack lifecycle record just as two real repositories do.
+    // A second checkout under the same HOME shares the per-stack lifecycle record.
     let replacement = ws.project.parent().unwrap().join("replacement");
     std::fs::create_dir_all(&replacement).unwrap();
     std::fs::write(
@@ -682,10 +565,6 @@ fn a_failed_up_from_a_new_checkout_restores_the_old_checkout_lifecycle() {
     tear_down(&server, &ws, &project);
 }
 
-/// Compose documents `--no-recreate` as leaving existing containers alone,
-/// and it still exits zero. A successful process therefore cannot prove that
-/// the new checkout owns the running stack; Docker's path labels must keep
-/// checkout A's declaration in place.
 #[test]
 fn a_successful_no_recreate_keeps_the_workspace_the_containers_still_use() {
     let Some(server) = TestServer::shared() else {
@@ -742,9 +621,6 @@ fn a_successful_no_recreate_keeps_the_workspace_the_containers_still_use() {
     tear_down(&server, &ws, &project);
 }
 
-/// An orphan from checkout A and a newly-created service from checkout B
-/// share one Docker project name but not one workspace. A successful `up`
-/// must report that split and must not assign the whole stack to B.
 #[test]
 fn a_successful_up_never_assigns_a_mixed_orphan_stack_to_the_new_workspace() {
     let Some(server) = TestServer::shared() else {
@@ -804,9 +680,6 @@ fn a_successful_up_never_assigns_a_mixed_orphan_stack_to_the_new_workspace() {
     tear_down(&server, &ws, &project);
 }
 
-/// The failed branch used `any(new_workspace)` and therefore handed a mixed
-/// project to B as soon as one service started. The old orphan and the new
-/// unhealthy services must instead preserve A's declaration.
 #[test]
 fn a_failed_up_with_only_some_new_containers_never_claims_the_mixed_stack() {
     let Some(server) = TestServer::shared() else {
@@ -869,14 +742,6 @@ fn a_failed_up_with_only_some_new_containers_never_claims_the_mixed_stack() {
     tear_down(&server, &ws, &project);
 }
 
-/// `up --wait` is DEFINED to exit nonzero when any container fails to
-/// become healthy, and hardened install scripts put it on every `up`.
-/// Rolling the intent back on that exit code treated "twenty-four of
-/// twenty-five services are running" as "the stack never came up": the
-/// service dropped the workspace from its job list, and dropping a
-/// `Live` closes its tunnels. The ports went away while the containers
-/// ran on — and silently, because `agent::stack_complaint` says
-/// nothing about a workspace that is not declared live.
 #[test]
 fn an_up_that_only_half_succeeded_keeps_its_stack_live() {
     let Some(server) = TestServer::shared() else {
@@ -907,7 +772,6 @@ fn an_up_that_only_half_succeeded_keeps_its_stack_live() {
         !out.status.success(),
         "the fixture's healthcheck must fail, or this scenario proves nothing:\n{text}"
     );
-    // Compose's own verdict still reaches the user untouched.
     let running = containers(&server, &project);
     assert!(
         !running.is_empty(),
@@ -928,7 +792,6 @@ fn an_up_that_only_half_succeeded_keeps_its_stack_live() {
         "the stack stayed live and nothing said so:\n{text}"
     );
 
-    // …and `down` still ends it, which is the only thing that may.
     ws.ulak(&server)
         .args(["docker", "compose", "-p", &project, "down"])
         .assert()
@@ -937,13 +800,6 @@ fn an_up_that_only_half_succeeded_keeps_its_stack_live() {
     tear_down(&server, &ws, &project);
 }
 
-/// The ordinary containerized backup, and the direction that makes it
-/// one: the CONTAINER writes the file, into a bind mount whose source
-/// is on this machine.
-///
-/// Asserted on the bytes rather than on the exit status, because an exit
-/// status of 0 is exactly what this used to report while the dump sat on
-/// the server.
 #[test]
 fn a_bind_source_the_container_writes_into_comes_home() {
     let Some(server) = TestServer::shared() else {
@@ -952,8 +808,7 @@ fn a_bind_source_the_container_writes_into_comes_home() {
     server.needs_image("alpine:3.20");
     let ws = Workspace::new();
     ws.set_host(&server.alias);
-    // A NARROW footprint on purpose: a project that mounts `.` gets
-    // everything home anyway, so it could not tell this apart.
+    // A narrow footprint: a project mounting `.` would bring everything home anyway.
     ws.write("compose.yaml", &format!("services:\n  box:\n    {IDLE}"));
     std::fs::create_dir_all(ws.project.join("backup")).unwrap();
 
@@ -978,14 +833,6 @@ fn a_bind_source_the_container_writes_into_comes_home() {
     ws.forget_on_server(&server);
 }
 
-/// The same shape one step earlier: the bind source is not here yet.
-///
-/// Docker creates a missing bind source itself, on the SERVER, and the
-/// container then fills a directory this machine never hears about. The
-/// warning for it existed but was unreachable — it was keyed on
-/// `Direction::Write`, and `composepaths` fixes a `-v` at
-/// `Direction::Read` because there the direction answers "may I
-/// canonicalize the last component", not "who writes into it".
 #[test]
 fn a_bind_source_that_is_not_here_is_named_before_the_command_runs() {
     let Some(server) = TestServer::shared() else {
@@ -1016,11 +863,6 @@ fn a_bind_source_that_is_not_here_is_named_before_the_command_runs() {
     ws.forget_on_server(&server);
 }
 
-// ─── the flags themselves ───────────────────────────────────────────
-
-/// Repeated `--profile` is how a developer stack turns its optional
-/// halves on, and a profile silently dropped looks exactly like a
-/// service that failed to start.
 #[test]
 fn a_profile_gated_service_starts_only_when_its_profile_is_named() {
     let Some(server) = TestServer::shared() else {
@@ -1066,13 +908,7 @@ fn a_profile_gated_service_starts_only_when_its_profile_is_named() {
         );
     }
 
-    // The other half of the same faithfulness, and the reason projects
-    // spell their reset line `--profile '*'`: a plain `down` walks past
-    // every gated container, prints nothing and exits 0. Ulak is
-    // faithful there — `compose.rs`'s `remote_prefix` records the same
-    // measurement — and a command that reports success while stopping
-    // nothing is worth an assertion wherever it is legitimate, so that
-    // the day it stops being compose's behaviour this says so.
+    // A plain `down` walks past every profile-gated container and exits 0; pin that.
     let out = ws
         .ulak(&server)
         .args(["docker", "compose", "-p", &project, "down"])
@@ -1087,7 +923,6 @@ fn a_profile_gated_service_starts_only_when_its_profile_is_named() {
         said(&out)
     );
 
-    // …and the reset line that does end it.
     let out = ws
         .ulak(&server)
         .args(["docker", "compose", "-p", &project, "--profile", "*"])
@@ -1108,11 +943,6 @@ fn a_profile_gated_service_starts_only_when_its_profile_is_named() {
     tear_down(&server, &ws, &project);
 }
 
-/// Two `--env-file` flags on one command line, which is how a hardened
-/// install script layers its own defaults under the operator's
-/// overrides. Both have to travel, and the LAST one has to win — read
-/// off the rendered model rather than off a container, so the assertion
-/// is about interpolation and nothing else.
 #[test]
 fn the_last_env_file_wins_and_both_reach_the_server() {
     let Some(server) = TestServer::shared() else {
@@ -1155,13 +985,6 @@ fn the_last_env_file_wins_and_both_reach_the_server() {
     ws.forget_on_server(&server);
 }
 
-/// `restart` and `up --force-recreate` are the two ways to give a
-/// service a fresh start, and they differ in exactly one observable:
-/// whether the container survives. Asserted together so the difference
-/// itself is what is pinned.
-///
-/// `--no-deps` rides along because it belongs to the same command and
-/// answers the same way: the dependency must NOT be started.
 #[test]
 fn restart_keeps_the_container_force_recreate_replaces_it_and_no_deps_leaves_the_rest() {
     let Some(server) = TestServer::shared() else {
@@ -1179,7 +1002,6 @@ fn restart_keeps_the_container_force_recreate_replaces_it_and_no_deps_leaves_the
         ),
     );
 
-    // `--no-deps`: web alone, db untouched.
     let out = ws
         .ulak(&server)
         .args(["docker", "compose", "-p", &project])
@@ -1195,7 +1017,6 @@ fn restart_keeps_the_container_force_recreate_replaces_it_and_no_deps_leaves_the
         said(&out)
     );
 
-    // `restart`: same container, new start time.
     let started_before = inspect(&server, &web[0], "{{.State.StartedAt}}");
     let out = ws
         .ulak(&server)
@@ -1217,7 +1038,6 @@ fn restart_keeps_the_container_force_recreate_replaces_it_and_no_deps_leaves_the
         said(&out)
     );
 
-    // `--force-recreate`: a different container.
     let out = ws
         .ulak(&server)
         .args(["docker", "compose", "-p", &project])
@@ -1249,13 +1069,7 @@ fn inspect(server: &TestServer, id: &str, template: &str) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-/// `compose pull` on a stack whose images are already on the daemon.
-///
-/// `--policy missing` is not decoration here: this suite may not reach a
-/// registry (`ULAK_TEST_E2E_HUB=block` audits exactly that), and the image
-/// was handed over from this machine by `needs_image`. So what is being
-/// asserted is the routing — the verb reaches the server's daemon and
-/// answers about the server's images — not a download.
+// `--policy missing`: no registry; the image was seeded by `needs_image`.
 #[test]
 fn compose_pull_reaches_the_servers_daemon_and_asks_only_for_what_is_missing() {
     let Some(server) = TestServer::shared() else {
@@ -1281,8 +1095,6 @@ fn compose_pull_reaches_the_servers_daemon_and_asks_only_for_what_is_missing() {
     ws.forget_on_server(&server);
 }
 
-/// `logs --tail=N` is the default shape of everyday debugging, and the
-/// only one whose answer can be counted exactly.
 #[test]
 fn logs_tail_returns_exactly_the_lines_it_was_asked_for() {
     let Some(server) = TestServer::shared() else {
@@ -1304,8 +1116,6 @@ fn logs_tail_returns_exactly_the_lines_it_was_asked_for() {
         .assert()
         .success();
 
-    // The container writes its ten lines and stays up; poll for the last
-    // one rather than sleeping a guessed amount.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let out = ws
@@ -1346,19 +1156,7 @@ fn logs_tail_returns_exactly_the_lines_it_was_asked_for() {
     tear_down(&server, &ws, &project);
 }
 
-/// `exec -it` is the interactive shell, and the flags it carries are the
-/// CONTAINER's, not Ulak's.
-///
-/// Ulak decides its own `ssh -t` from the terminals it was handed —
-/// `stdin.is_terminal() && stdout.is_terminal()` — and a test's stdio
-/// are pipes, so it must add none. What the user typed still has to
-/// reach compose verbatim: rewriting `-it` here would either take away
-/// the shell they asked for or, worse, put the shared terminal into raw
-/// mode behind a backgrounded child.
-///
-/// Read off the audit trail rather than a terminal, because the trail is
-/// the product's own record of what it ran — no test seam, and it says
-/// both halves in one line.
+// Ulak's own `ssh -t` needs both stdin and stdout to be terminals; a test's are pipes.
 #[test]
 fn an_interactive_exec_forwards_its_own_flags_and_adds_no_tty_of_its_own() {
     let Some(server) = TestServer::shared() else {
@@ -1375,9 +1173,7 @@ fn an_interactive_exec_forwards_its_own_flags_and_adds_no_tty_of_its_own() {
         .assert()
         .success();
 
-    // Not asserted successful: compose refuses `-t` without a tty, and
-    // being faithful about that IS the behaviour. What must not happen
-    // is a hang, or a rewrite.
+    // Not asserted successful: compose refuses `-t` without a tty. A hang or rewrite must not.
     let _ = ws
         .ulak(&server)
         .args(["docker", "compose", "-p", &project])
@@ -1401,9 +1197,6 @@ fn an_interactive_exec_forwards_its_own_flags_and_adds_no_tty_of_its_own() {
     tear_down(&server, &ws, &project);
 }
 
-/// The ssh argv of the last compose command this workspace ran, exactly
-/// as the audit trail recorded it (the final element is the redacted
-/// remote command).
 fn last_ssh_argv(ws: &Workspace) -> Option<Vec<String>> {
     let state = ws.home.join(".local/state/ulak");
     let mut newest: Option<(u64, Vec<String>)> = None;
@@ -1436,19 +1229,7 @@ fn last_ssh_argv(ws: &Workspace) -> Option<Vec<String>> {
     newest.map(|(_, argv)| argv)
 }
 
-/// A real `up --wait` waits for a whole stack to become healthy, which
-/// on a hardened install is minutes. Nothing in Ulak may put a clock on
-/// it: the two sync legs each carry their own `proc::Budget`, on purpose
-/// two rather than one, and the compose command that runs between them
-/// is charged for neither.
-///
-/// The fixture waits about twenty seconds — past `proc::PROBE` and past
-/// every per-leg budget except the two long ones — so a refactor that
-/// "adds the missing budget" to the compose child goes red here instead
-/// of cutting somebody's install off in its third minute with the stack
-/// half up. `passthrough.rs`'s
-/// `the_compose_child_runs_under_no_clock_of_ulaks_own` pins the same
-/// rule in source, where it costs nothing.
+// The fixture waits ~20 s, past `proc::PROBE` and the per-leg budgets: compose runs unclocked.
 #[test]
 fn an_up_that_waits_longer_than_a_budget_is_not_cut_off() {
     let Some(server) = TestServer::shared() else {

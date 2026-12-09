@@ -1,17 +1,4 @@
 //! Which localhost ports the dashboard offers, and what `o` does.
-//!
-//! The ports come from the background service's own report
-//! (`intent::Status::tunnels`, `[forward] extra` ports included), and
-//! count only while their stack is
-//! declared live and a service is running, the way `ulak status` reads
-//! it, because a port shown from history connects to nothing. `o` opens
-//! the only port straight away and lists anything else (`PortKey`), so
-//! a port that something on this machine holds is explained before it
-//! is opened.
-//!
-//! `[forward] reverse` tunnels (`intent::Status::reverse`) are read under
-//! the same rule by `App::reverses`, for the stack preview only: they end
-//! on this machine, so `o` has nothing to open for them.
 
 use std::time::Instant;
 
@@ -20,40 +7,25 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use crate::app::{App, Effect, Tone};
 use crate::dialog::{Overlay, Ports};
 
-/// A port Ulak forwards to this machine, as the ports list shows it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Forward {
     pub port: u32,
     pub service: String,
-    /// `TunnelState::open`. When false, something on this machine holds
-    /// the port, and opening it would reach that instead.
+    /// When false, something on this machine holds the port, and opening it would reach that.
     pub open: bool,
-    /// `TunnelState::service_running`: `Some(false)` when no container
-    /// answers behind it.
     pub running: Option<bool>,
-    /// `TunnelState::remote_port`: the server's port when `[forward]
-    /// remap` brought it home on another local `port`.
     pub remote_port: Option<u32>,
 }
 
-/// What `o` does with a stack's ports, or one service's: `App::port_key`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PortKey {
-    /// The only port, and it is tunneled: straight to the browser.
     Open(u32),
-    /// Several, or one that is not tunneled: the ports list, which says why.
     List,
 }
 
 impl App {
-    /// What Ulak forwards for a stack, by its id, or for one service of
-    /// it, from the service's own report. Only while the stack is
-    /// declared live, because a report about a stack nobody keeps is
-    /// history.
     pub fn forwards(&self, stack: &str, service: &str) -> Vec<Forward> {
-        // A tunnel no running service holds open is history too, the way
-        // `ulak status` reads it, and a port shown from history is one
-        // that connects to nothing.
+        // A tunnel no running service holds open is history, the way `ulak status` reads it.
         if !self.kept_live(stack) || !self.local.service_running {
             return Vec::new();
         }
@@ -77,9 +49,7 @@ impl App {
         forwards
     }
 
-    /// A stack's `[forward] reverse` tunnels, under `forwards`' rule: only
-    /// while it is declared live and a service holds them. Never part of
-    /// `forwards`, so `o` cannot offer a port that points back here.
+    // Never part of `forwards`, so `o` cannot offer a port that points back here.
     pub fn reverses(&self, stack: &str) -> Vec<crate::intent::ReverseState> {
         if !self.kept_live(stack) || !self.local.service_running {
             return Vec::new();
@@ -103,7 +73,6 @@ impl App {
             .any(|(sid, d)| sid == stack && d.live)
     }
 
-    /// The localhost ports that reach this container's service.
     pub fn ports_home(&self, project: &str, service: &str) -> Vec<u32> {
         if project.is_empty() {
             return Vec::new();
@@ -116,7 +85,6 @@ impl App {
             .collect()
     }
 
-    /// What `o` does here; the footer names the same thing.
     pub fn port_key(&self, stack: &str, service: &str) -> Option<PortKey> {
         match self.forwards(stack, service).as_slice() {
             [] => None,
@@ -256,16 +224,12 @@ mod tests {
             a.ports_home("demo", "web").is_empty(),
             "history is not a port"
         );
-        // `o` on the web row opens it while live.
         declare(&mut a, "demo", true, &[(8080, "web", true)]);
         a.select(2);
         let fx = a.on_key(key('o'), Instant::now());
         assert_eq!(fx, vec![Effect::Open("http://localhost:8080".into())]);
     }
 
-    /// Reverse tunnels follow `forwards`' rule — live stack, running
-    /// service — and an extra port, which no service owns, is never one
-    /// of a container's ports home.
     #[test]
     fn reverse_tunnels_and_extras_are_read_under_the_same_liveness_rule() {
         let mut a = app();

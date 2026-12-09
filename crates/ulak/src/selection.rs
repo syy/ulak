@@ -1,17 +1,7 @@
-//! Exact path selection for a pull. Ownership is a set membership question,
-//! not tens of thousands of ordered rsync glob rules. The ledger supplies FILE
-//! rows: rejecting a claimed file must not reject server-born siblings.
-//!
-//! A selection is only a candidate list. `--existing` / `--ignore-existing`
-//! still decide whether a receiving path may be written at transfer time;
-//! an earlier filesystem snapshot cannot replace that decision.
-
 use std::collections::BTreeSet;
 
-/// Identity as well as nanosecond times: an editor's rename-over save
-/// must remain visible even if it preserves the old length and mtime.
-/// Serialized as hashcache.rs's key to a recorded digest, which is why
-/// every field is here and none is derived.
+// Identity and nanosecond times: a rename-over save may keep length and mtime.
+// hashcache.rs keys recorded digests on it, so every field is stored, none derived.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Stamp {
     dev: u64,
@@ -40,15 +30,11 @@ impl Stamp {
         }
     }
 
-    /// The later of the file's mtime and ctime: the moment its bytes or
-    /// its inode last changed, whichever a writer could not avoid moving.
     pub fn last_change(&self) -> (i64, i64) {
         self.modified.max(self.changed)
     }
 }
 
-/// Literal excludes cover a path and descendants. Unlike an rsync rule
-/// list, lookup visits only the components of the candidate path.
 pub struct Excludes(BTreeSet<Vec<u8>>);
 
 impl Excludes {
@@ -75,8 +61,7 @@ impl Excludes {
     }
 }
 
-/// Listing output is NUL-delimited. No decoding happens until after raw
-/// byte excludes, so an ignored non-UTF8 filename remains harmless.
+// Byte excludes apply before any decoding, so an ignored non-UTF-8 name stays harmless.
 pub fn unclaimed(
     listing: &[u8],
     claimed: &[Vec<u8>],
@@ -116,8 +101,6 @@ pub fn unclaimed(
 mod tests {
     use super::*;
 
-    /// Ownership is per file: a generated sibling must still come home,
-    /// including names that look like filter syntax.
     #[test]
     fn claimed_files_do_not_hide_generated_siblings() {
         let listing = b"./src/a\0./src/new\0./src/[a]*\0./src/new\0./cache/db\0./cache2/db\0";
@@ -137,8 +120,6 @@ mod tests {
         );
     }
 
-    /// Refusing unsafe names after exclusions keeps ignored byte names
-    /// usable without ever converting them to replacement characters.
     #[test]
     fn ignored_byte_names_are_filtered_before_decoding() {
         let excludes = Excludes::new([b"ignored".to_vec()]);
