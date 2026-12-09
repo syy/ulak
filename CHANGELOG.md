@@ -4,6 +4,84 @@ Notable changes to Ulak. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## 0.4.0
+
+### Changed
+
+- **Every local path Compose builds from or watches now travels.**
+  Directories named in `build.additional_contexts` and every local
+  `develop.watch` path are synchronized, so those builds and
+  `docker compose watch` on the server see your files. Each build context is
+  narrowed only by the `.dockerignore` at its own root: a nested context
+  without one no longer loses what an outer context's `.dockerignore` drops.
+- **Point the background service at the new version:** `ulak service
+  install`. When the upgrade replaced the binary at the same path,
+  `ulak service restart` is enough; Ulak says when the service runs another
+  binary.
+- `ulak ui` is no longer in beta.
+- `ulak sync --dry-run` compares file contents on both machines, as a real
+  sync does, and lists what it would pull and hold as well as what it would
+  push and delete.
+- A host written as a URI, such as `ssh://me@box:2222`, is refused, since
+  ssh and rsync read it differently. The refusal gives the spelling that
+  works and never repeats a password.
+- `commands.jsonl`, the local audit log, rotates at 16 MiB and is readable
+  only by you.
+
+### Added
+
+- **Server profiles.** `[profiles.<name>]` in any config file names a server
+  and the settings that belong to it; `--server-profile <name>` or
+  `ULAK_PROFILE` selects one.
+- `--host <ssh-host>` before any command picks the server for that command.
+  `ulak doctor --host <ssh-host>` checks a server outside any project, and
+  read-only commands such as `ulak docker ps` work in any directory once a
+  server is set.
+- **More port forwarding** in `[forward]`: `remap` brings a server port home
+  on another local port, `extra` forwards ports Compose does not report, and
+  `reverse` forwards a port from the server to this machine, such as a
+  debugger's. A foreground `ulak docker run -p …` gets a tunnel while it
+  runs.
+- **Settling conflicts.** `ulak sync --keep-local <path>` and
+  `--keep-remote <path>` keep one copy. Files the background service holds
+  as conflicts are listed by `ulak status`, shown in the dashboard's stack
+  preview and named by `ulak docker compose` commands.
+- `ulak volume copy <volume> --from <ssh-host> --to <ssh-host>` copies a
+  named Docker volume to another server.
+- `ulak clean --forget-destination <ssh-host> --all` retires what every
+  checkout on this machine declared on a server, and `ulak clean --prune`
+  retires stacks whose checkout or Compose file was deleted. Neither
+  contacts a server.
+- `ulak service status`, `ulak service logs [-n N] [-f]` and
+  `ulak service restart`.
+- `--json` on `ulak status`, `ulak doctor` and `ulak service status`.
+- In the dashboard, `i` summarizes a container's ports, mounts and variable
+  names (`v` shows the raw `docker inspect`), `B` and `p` on a stack run
+  `compose up -d --build` and `compose pull`, `L` on the Ulak tab shows the
+  service log, and the header warns when the disk Docker uses runs low.
+- `buildx policy eval`, `buildx policy test` and `buildx history trace`, and
+  their `builder` spellings, run on the server; the trace viewer comes home
+  over a tunnel.
+
+### Fixed
+
+- On Linux, the background service no longer keeps itself busy by noticing
+  its own reads of the project.
+- Tunnels, probes and retries outside the shared SSH connection use the
+  configured `ULAK_SSH_KEY`, `ULAK_SSH_KEY_FILE` and `ULAK_KNOWN_HOSTS`.
+- A background service stopped by `SIGTERM` or `SIGINT` closes its tunnels
+  and exits with 128+n, so launchd or systemd starts it again.
+- An unknown host key and a changed one get different next steps.
+- A deletion the server refuses, for example for a file's permissions or a
+  read-only mount, is reported as such instead of blamed on the deletion
+  limit; `ulak sync --dry-run` lists those files.
+- `ulak doctor` counts a server's memory as the smaller of the machine's and
+  its cgroup limit.
+- With systemd, `ulak service install --no-start` no longer promises a start
+  at the next login.
+- With no service running, a script is pointed to
+  `ulak service run --foreground` instead of to an install.
+
 ## 0.3.1
 
 No changes to Ulak. 0.3.0 never reached the crates.io index, so
