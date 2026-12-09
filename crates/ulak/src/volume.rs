@@ -1,67 +1,4 @@
-//! `ulak volume copy`: one named Docker volume, from one server's daemon to
-//! another's, for moving a project between servers.
-//!
-//! Ulak never moves server-owned data on its own (`docs/destinations.md`);
-//! this is the explicit command for the one piece a move usually needs. It
-//! takes the volume's real Docker name — a Compose volume `db` of project
-//! `shop` is `shop_db` — and talks to two daemons that know nothing of each
-//! other, so neither a project nor a configured host is involved.
-//!
-//! The bytes are a plain tar from a throwaway helper container on the
-//! source (volume mounted read-only), piped through this machine into a
-//! helper on the destination. They are not gzipped: both legs ride the
-//! shared SSH connection, which already compresses (`ssh::LINK_OPTS`).
-//! The helper image must already be on both servers; every helper run says
-//! `--pull never`, so a missing image is a refusal before anything moves,
-//! never a download.
-//!
-//! The destination is never left half-written. The archive lands in
-//! `STAGE`, a directory inside the destination volume, and only after
-//! BOTH ends exited 0 does a second step move it into place. A failed or
-//! interrupted transfer therefore leaves the destination's own contents
-//! as they were (a volume this run created is removed again). A source
-//! that dies mid-stream can look like a clean end of archive to the
-//! receiving tar, which is why success is never the receiving side's word
-//! alone.
-//!
-//! A destination that does not exist is created with the source's labels.
-//! Measured with Compose 5.5.0 on Docker 29.8.2: `compose up` over a volume
-//! re-created with Compose's own labels says nothing, and over a bare
-//! `docker volume create` of the same name it warns that the volume "already
-//! exists but was not created by Docker Compose". Under `--to-name` the
-//! labels still name the source's project and volume.
-//!
-//! Consent. A destination that already holds files, a destination some
-//! running container mounts, and a source some running container mounts
-//! (a copy taken while it is written may be inconsistent) each need it:
-//! `--force` is the scripted consent, a terminal is asked (No by default),
-//! and anything else is refused with the `--force` command to type. With
-//! consent a non-empty destination is REPLACED, not merged: merging a
-//! database directory into another one's files is a corrupt database.
-//! Two spellings of one server are caught by the daemon's ID, not the
-//! host string, so a volume is never copied onto itself; a side that does
-//! not report its ID could be the other one, so the same name is refused.
-//!
-//! Supervision. The facts are bounded scripts (`Ssh::run_script`). The
-//! transfer and the promotion are not given a deadline: they last as long
-//! as the volume is large, which no constant can know. Unlike the
-//! foreground streams `proc.rs` exempts, nothing is on screen meanwhile,
-//! so the command says before it starts that it runs until done and that
-//! Ctrl-C stops it. Its protection is `ConnectTimeout` on the way in, the
-//! connection's keepalives once bytes flow, and Ctrl-C, which is caught
-//! from just before the destination is created (after the consent prompt)
-//! so the cleanup below still runs. Either end failing
-//! kills the other, and the two streaming helpers are named so the
-//! cleanup can remove them even when their client could not stop them.
-//!
-//! What a busybox tar carries, measured with busybox 1.38.0 on Docker
-//! 29.8.2 by copying a volume and diffing `stat -c '%n %a %u:%g %F %Y %h'`
-//! of every path: contents, modes including setuid, numeric owners (also
-//! of the volume root), symlinks (dangling too), hard links, FIFOs, empty
-//! directories, and file modification times. Not the modification times
-//! of directories and symlinks, and not extended attributes or ACLs; a
-//! volume that relies on them needs `--image` naming an image whose `tar`
-//! keeps them.
+//! `ulak volume copy`: one named Docker volume, from one server's daemon to another's.
 
 use std::collections::BTreeMap;
 use std::process::{Child, ExitCode, ExitStatus, Stdio};
@@ -75,42 +12,22 @@ use crate::docker::{Remote, Tty, remote_line};
 use crate::ssh::sh_quote;
 use crate::ui::{self, Fail, fail};
 
-/// Already used by `clean` and seeded in CI; one image to keep, not two.
 pub const DEFAULT_IMAGE: &str = "busybox";
 
-/// Where the archive lands inside the destination volume before it is
-/// moved into place. Ignored when judging whether a volume is empty: only
-/// an interrupted copy of ours leaves it behind.
 const STAGE: &str = ".ulak-copy-incoming";
 
-/// `$1` is the mounted volume. Prints up to five top-level names as
-/// `entry=` lines, nothing for an empty volume, and exits 3 when the
-/// directory cannot be listed: "could not look" must never read as empty.
+// Exits 3 when the directory cannot be listed: "could not look" must never read as empty.
 const PROBE: &str = r#"l=$(ls -A "$1") || exit 3
 [ -n "$l" ] || exit 0
 printf '%s\n' "$l" | grep -vxF .ulak-copy-incoming | head -n 5 | sed 's/^/entry=/'
 exit 0"#;
 
-/// `$1` is the mounted destination; the archive arrives on stdin. A stage
-/// left by an interrupted copy is ours and goes first. So does one the
-/// SOURCE carried (an interrupted copy into it): left inside this stage,
-/// `PROMOTE` would try to move it onto the stage itself. It is removed
-/// after extraction rather than excluded from the source's tar, because
-/// `--exclude` matching differs between tars (`--image`): bsdtar 3.5.3
-/// given `--exclude=./.ulak-copy-incoming` also dropped a nested
-/// `sub/.ulak-copy-incoming`, which is the volume's own data.
+// A source's own stage is removed after extraction, not `--exclude`d: bsdtar's `--exclude`
+// also drops nested entries of that name, which are the volume's data.
 const SINK: &str = r#"rm -rf "$1/.ulak-copy-incoming" && mkdir "$1/.ulak-copy-incoming" && tar -xf - -C "$1/.ulak-copy-incoming" && rm -rf "$1/.ulak-copy-incoming/.ulak-copy-incoming""#;
 
-/// `$1` is the mounted destination, `$2` is `replace` or `keep`. With
-/// `replace` every top-level entry but the stage is removed first; with
-/// `keep` any such entry is a refusal (something wrote there during the
-/// copy). Then the stage's entries are renamed up — one filesystem, so no
-/// byte is copied twice — and the volume root takes the stage's owner and
-/// mode, which tar set from the archive's `./`: a Postgres data directory
-/// is the volume root, and refuses to start unless it is 999:999 and 0700.
-/// (`stat -f` is BSD's spelling, for the unit tests on macOS; chown before
-/// chmod, since chown clears setuid bits.) Names go through `./` and the stage path, never
-/// bare, so one that starts with `-` is not read as an option.
+// `stat -f` is BSD's spelling (macOS unit tests); chown before chmod, since chown clears
+// setuid bits. Names go through `./`, so one starting with `-` is never an option.
 const PROMOTE: &str = r#"set -e
 cd "$1"
 s=.ulak-copy-incoming
@@ -129,7 +46,6 @@ chown "$o" .
 chmod "$m" .
 rmdir "$s""#;
 
-/// What was typed, before any of it is trusted.
 #[derive(Debug, Clone)]
 pub struct Request {
     pub volume: String,
@@ -140,7 +56,6 @@ pub struct Request {
     pub image: String,
 }
 
-/// The validated copy: two destinations, two volume names, one image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Names {
     from: String,
@@ -148,7 +63,6 @@ struct Names {
     source: String,
     target: String,
     image: String,
-    /// `--to-name` as typed, for the commands a refusal spells.
     to_name: Option<String>,
 }
 
@@ -162,8 +76,6 @@ pub fn run(req: &Request, globals: &[String]) -> Result<ExitCode> {
         );
     }
     let n = names(req)?;
-    // No project is involved, so its trail would be nobody's; the copy gets
-    // its own, as the service does.
     crate::audit::set_context("volume");
     let src = Remote::to(&n.from)?;
     let dst = Remote::to(&n.to)?;
@@ -186,13 +98,8 @@ pub fn run(req: &Request, globals: &[String]) -> Result<ExitCode> {
             return Err(refusal(&plan.concerns, &n).into_err());
         }
     }
-    // From here Ctrl-C must not kill this process before it has cleaned
-    // up: the terminal's SIGINT reaches both ssh children anyway, and the
-    // flag makes a signal sent to this process alone stop them too. Before
-    // the create, so a Ctrl-C right after it cannot leave an empty volume
-    // carrying the source's Compose labels: `supervise` sees the flag on
-    // its first poll, and `abandon` removes what this run created. After
-    // the consent prompt, where Ctrl-C must still mean No.
+    // After the consent prompt (Ctrl-C there means No) and before the create, so an interrupt
+    // right after the create still reaches `abandon`.
     let stop = Arc::new(AtomicBool::new(false));
     for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
         signal_hook::flag::register(signal, Arc::clone(&stop)).map_err(|e| {
@@ -213,8 +120,7 @@ pub fn run(req: &Request, globals: &[String]) -> Result<ExitCode> {
             if !stop.load(Ordering::Relaxed) {
                 return Err(e);
             }
-            // The terminal's Ctrl-C reached that ssh too, so whether the
-            // volume was created is unknown; if it was, it is ours.
+            // The terminal's Ctrl-C reached that ssh too; if the volume was created, it is ours.
             return Err(interrupted_create(&dst, &n, &plan));
         }
     }
@@ -266,9 +172,7 @@ pub fn run(req: &Request, globals: &[String]) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// Docker's own volume-name rule: `[a-zA-Z0-9][a-zA-Z0-9_.-]*`. Strict on
-/// purpose — it also keeps the name from ever being an option, a path or
-/// a `:mode` suffix inside `-v NAME:/v`.
+// Docker's rule, strictly: the name can never be an option, a path or a `:mode` suffix.
 fn validate_volume(flag: &str, raw: &str) -> Result<String> {
     let mut bytes = raw.bytes();
     let ok = bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
@@ -282,8 +186,6 @@ fn validate_volume(flag: &str, raw: &str) -> Result<String> {
         .into_err())
 }
 
-/// An image reference, refused when it could be read as an option or
-/// carries anything a reference cannot.
 fn validate_image(raw: &str) -> Result<String> {
     let ok = !raw.is_empty()
         && !raw.starts_with('-')
@@ -300,7 +202,6 @@ fn validate_image(raw: &str) -> Result<String> {
         .into_err())
 }
 
-/// Everything about the request that can be judged without a connection.
 fn names(req: &Request) -> Result<Names> {
     let from = crate::config::validate_dest_flag("--from", &req.from)?;
     let to = crate::config::validate_dest_flag("--to", &req.to)?;
@@ -330,7 +231,6 @@ fn names(req: &Request) -> Result<Names> {
     })
 }
 
-/// The command as the user would type it again, every value quoted.
 fn spelled(n: &Names, force: bool) -> String {
     let mut words = vec![
         "ulak volume copy".to_string(),
@@ -350,22 +250,13 @@ fn spelled(n: &Names, force: bool) -> String {
     words.join(" ")
 }
 
-// ─── facts ──────────────────────────────────────────────────────────
-
-/// What one server said about the volume, the helper image and its daemon.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Facts {
-    /// `docker info` answered.
     docker: bool,
-    /// The daemon's ID: two host spellings, one daemon, is one server.
     daemon: String,
     volume: Option<Volume>,
-    /// Running containers mounting the volume; `None` when `docker ps`
-    /// could not say, which is not the same as nobody.
     users: Option<Vec<String>>,
     image: bool,
-    /// Top-level names inside an existing volume (at most five), when
-    /// asked for; `Some(Err(()))` when the helper could not look.
     contents: Option<std::result::Result<Vec<String>, ()>>,
 }
 
@@ -375,11 +266,7 @@ struct Volume {
     labels: BTreeMap<String, String>,
 }
 
-/// One bounded script answering every question about one side, so a
-/// server costs one round trip. Lines are `key=value`; `parse_facts`
-/// reads them. Contents are looked at only through the helper image, and
-/// only for a volume that exists: `docker run -v NAME:…` creates a
-/// missing one, and looking must not create.
+// Contents are probed only for an existing volume: `docker run -v NAME:…` creates one.
 fn facts_script(volume: &str, image: &str, probe: bool) -> String {
     let template = r#"if id=$(docker info --format '{{.ID}}' 2>/dev/null); then
   echo docker=up
@@ -416,10 +303,7 @@ fi
     script
 }
 
-/// Read per line from bytes: an `entry=` line carries a file name, which
-/// need not be UTF-8. Such a line is kept, its bytes escaped for display,
-/// because dropping it would read a non-empty destination as empty and
-/// replace it without consent.
+// A non-UTF-8 entry is kept, escaped: dropping it would read a non-empty volume as empty.
 fn parse_facts(stdout: &[u8], probed: bool) -> Facts {
     let mut f = Facts::default();
     let mut users = Vec::new();
@@ -427,7 +311,6 @@ fn parse_facts(stdout: &[u8], probed: bool) -> Facts {
     let mut probe: Option<bool> = None;
     let mut entries = Vec::new();
     for raw in stdout.split(|&b| b == b'\n') {
-        // `str::lines`' rule, kept: a trailing `\r` is not the value's.
         let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
         let line = match std::str::from_utf8(raw) {
             Ok(text) => std::borrow::Cow::Borrowed(text),
@@ -473,9 +356,6 @@ fn facts(remote: &Remote, volume: &str, image: &str, probe: bool) -> Result<Fact
     Ok(parse_facts(&out.stdout, probe))
 }
 
-// ─── decision ───────────────────────────────────────────────────────
-
-/// Something the copy may only do with consent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Concern {
     SourceInUse(Vec<String>),
@@ -503,7 +383,6 @@ impl Concern {
                 n.target,
                 n.to,
                 entries.join(", "),
-                // The probe lists at most five.
                 if entries.len() >= 5 { ", …" } else { "" }
             ),
         }
@@ -512,16 +391,13 @@ impl Concern {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Plan {
-    /// The target does not exist yet and is created with the source's labels.
     create: bool,
     labels: BTreeMap<String, String>,
-    /// The target holds files, which the copy replaces.
     replace: bool,
     concerns: Vec<Concern>,
     warnings: Vec<String>,
 }
 
-/// What the facts allow: a refusal, or a plan with its open concerns.
 fn preflight(n: &Names, src: &Facts, dst: &Facts) -> std::result::Result<Plan, Fail> {
     for (host, side) in [(&n.from, src), (&n.to, dst)] {
         if !side.docker {
@@ -532,9 +408,8 @@ fn preflight(n: &Names, src: &Facts, dst: &Facts) -> std::result::Result<Plan, F
         }
     }
     if n.source == n.target {
-        // An ID either side did not report proves nothing, and guessing
-        // "different" would copy a volume onto itself: the stage lands
-        // inside the source, and `replace` empties it.
+        // An unreported ID could be the other side's: guessing "different" would copy a volume onto
+        // itself, and `replace` would empty it.
         for (host, side) in [(&n.from, src), (&n.to, dst)] {
             if side.daemon.trim().is_empty() {
                 return Err(fail!(
@@ -677,14 +552,7 @@ fn refusal(concerns: &[Concern], n: &Names) -> Fail {
     ))
 }
 
-// ─── remote command lines ───────────────────────────────────────────
-
-/// Every helper run: never a pull, never a network, and no log. Docker logs
-/// an attached container's stdout through its log driver, so without
-/// `--log-driver none` the source's whole archive is also written to the
-/// old server's disk: measured on Docker 29.8.2 with json-file, a
-/// 5,002,240-byte archive left a 9,295,234-byte log, and with `none` the
-/// pipe still carried all 5,002,240 bytes.
+// `--log-driver none`: otherwise Docker logs the whole archive to the source server's disk.
 fn helper(mount: String, image: &str) -> Vec<String> {
     [
         "run",
@@ -703,11 +571,8 @@ fn helper(mount: String, image: &str) -> Vec<String> {
     .collect()
 }
 
-/// The two streaming helpers' container names, so a failed or interrupted
-/// copy can remove them by name. A killed ssh client stops its remote
-/// command over the link (SIGHUP, then SIGKILL), but a SIGKILLed `docker`
-/// client never stops its container, and a plain ssh session sends
-/// nothing at all — a source helper left behind holds the volume mounted.
+// Named, because a SIGKILLed `docker` client never stops its container, and a leftover
+// source helper holds the volume mounted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Helpers {
     source: String,
@@ -728,7 +593,6 @@ impl Helpers {
     }
 }
 
-/// `--name NAME` right after `run --rm`.
 fn named(mut args: Vec<String>, name: &str) -> Vec<String> {
     args.splice(2..2, ["--name".to_string(), name.to_string()]);
     args
@@ -748,7 +612,6 @@ fn source_args(volume: &str, image: &str, name: &str) -> Vec<String> {
 
 fn sink_args(volume: &str, image: &str, name: &str) -> Vec<String> {
     let mut args = named(helper(format!("{volume}:/to"), image), name);
-    // `-i` after `--rm`: the archive arrives on stdin.
     args.insert(2, "-i".into());
     args.extend(["sh", "-c", SINK, "sh", "/to"].map(String::from));
     args
@@ -783,7 +646,6 @@ fn docker_line(args: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// One shell line, every element quoted.
 fn words(argv: &[String]) -> String {
     argv.iter()
         .map(|a| sh_quote(a))
@@ -791,11 +653,7 @@ fn words(argv: &[String]) -> String {
         .join(" ")
 }
 
-// ─── the transfer ───────────────────────────────────────────────────
-
-/// Source helper's stdout into the destination helper's stdin, through a
-/// pipe this process does not keep a copy of: if the receiving end dies,
-/// the sending one must see it.
+// This process keeps no copy of the pipe: if the receiver dies, the sender must see it.
 fn transfer(
     src: &Remote,
     dst: &Remote,
@@ -851,8 +709,6 @@ fn transfer(
     Ok((sent, received))
 }
 
-/// Wait for both ends; the first to fail takes the other down with it, and
-/// so does a stop request (Ctrl-C reaching only this process).
 fn supervise(a: &mut Child, b: &mut Child, stop: &AtomicBool) -> Result<(ExitStatus, ExitStatus)> {
     let (mut sa, mut sb) = (None, None);
     loop {
@@ -880,15 +736,11 @@ fn supervise(a: &mut Child, b: &mut Child, stop: &AtomicBool) -> Result<(ExitSta
     }
 }
 
-/// After a failed transfer: put the destination back as it was, and say
-/// which end failed.
 struct Ends<'a> {
     src: &'a Remote,
     dst: &'a Remote,
 }
 
-/// After a failed or interrupted transfer: remove both helpers, put the
-/// destination back as it was, and say which end failed.
 fn abandon(
     ends: &Ends,
     n: &Names,
@@ -902,7 +754,6 @@ fn abandon(
     } else {
         discard_args(&n.target, &n.image)
     };
-    // Best effort and silent: an exited `--rm` helper is already gone.
     let _ = ends.src.ssh.run_script(&remove_helper(&helpers.source));
     let line = format!(
         "{}\n{}",
@@ -936,14 +787,11 @@ fn abandon(
             sh_quote(&words(&docker_line(&undo)))
         ))
     };
-    // Consent given once (flag or prompt) is still needed the second time.
     let consented = !plan.concerns.is_empty();
     f.now(format!("then run it again: {}", spelled(n, consented)))
         .into_err()
 }
 
-/// Ctrl-C while the destination was being created: remove it, best
-/// effort, since this run is the only one that just made it.
 fn interrupted_create(dst: &Remote, n: &Names, plan: &Plan) -> anyhow::Error {
     let undo = create_undo(n);
     let removed = dst
@@ -973,7 +821,6 @@ fn interrupted_create(dst: &Remote, n: &Names, plan: &Plan) -> anyhow::Error {
     .into_err()
 }
 
-/// Remove a helper container by name, whether or not it still exists.
 fn remove_helper(name: &str) -> String {
     format!(
         "{} >/dev/null 2>&1 || true",
@@ -1017,8 +864,6 @@ mod tests {
         names(&req("shop_db", "old", "new")).unwrap()
     }
 
-    /// A healthy side: Docker up, its own daemon, the helper present,
-    /// nobody using the volume.
     fn side(daemon: &str, volume: bool) -> Facts {
         Facts {
             docker: true,
@@ -1089,10 +934,8 @@ mod tests {
             (got.source.as_str(), got.target.as_str()),
             ("db", "db_copy")
         );
-        // Naming the same volume again is still the same volume.
         r.to_name = Some("db".into());
         assert!(names(&r).is_err());
-        // Two servers, one name: the ordinary move.
         let got = names(&req("db", "old", "new")).unwrap();
         assert_eq!(got.target, "db");
     }
@@ -1125,27 +968,21 @@ mod tests {
 
     #[test]
     fn silence_is_never_read_as_a_safe_answer() {
-        // No `ps=ok`: unknown users, not none.
         let f = parse_facts(b"docker=up\ndaemon=x\nimage=yes\n", false);
         assert_eq!(f.users, None);
-        // An existing volume whose probe failed is unknown, not empty.
         let f = parse_facts(
             b"docker=up\ndriver=local\nlabels=null\nps=ok\nimage=yes\nprobe=failed\n",
             true,
         );
         assert_eq!(f.contents, Some(Err(())));
         assert!(f.volume.unwrap().labels.is_empty());
-        // ...and a probe that never reported is unknown too.
         let f = parse_facts(b"docker=up\ndriver=local\nps=ok\nimage=yes\n", true);
         assert_eq!(f.contents, Some(Err(())));
-        // A missing volume is not probed at all.
         let f = parse_facts(b"docker=up\nps=ok\nimage=yes\n", true);
         assert_eq!((f.volume, f.contents), (None, None));
         assert!(!parse_facts(b"docker=down\n", false).docker);
     }
 
-    /// A file name is bytes, not text: a destination whose only entry is
-    /// not UTF-8 is still not empty, and the name is shown escaped.
     #[test]
     fn a_non_utf8_entry_still_makes_the_destination_non_empty() {
         let out = b"docker=up\r\ndaemon=B\ndriver=local\nlabels=null\nps=ok\nimage=yes\nprobe=ok\nentry=caf\xe9\n";
@@ -1298,15 +1135,11 @@ mod tests {
                 "every refusal has a next step: {text}"
             );
         }
-        // The same daemon is fine when the copy gets another name.
         let mut r = req("shop_db", "old", "new");
         r.to_name = Some("shop_db_copy".into());
         assert!(preflight(&names(&r).unwrap(), &side("A", true), &side("A", false)).is_ok());
     }
 
-    /// An ID a side did not report could be the other side's: under the
-    /// same name that is a copy onto itself, so it is refused; under
-    /// another name nothing is at stake.
     #[test]
     fn an_unknown_daemon_id_is_never_read_as_another_server() {
         let cases = [
@@ -1382,8 +1215,6 @@ mod tests {
         assert!(words(&promote_args("db", "i", false)).ends_with(" sh /to keep"));
     }
 
-    /// The streaming helpers carry names unique to this run, and cleanup
-    /// removes them by name without caring whether they still exist.
     #[test]
     fn streaming_helpers_are_named_per_run_and_removed_quietly() {
         let h = Helpers::new();
@@ -1430,8 +1261,6 @@ mod tests {
         assert!(!script.contains("__VOLUME__") && !script.contains("__IMAGE__"));
     }
 
-    /// The facts script is real shell: run it with a stub `docker` on
-    /// PATH and read back what it reports.
     #[test]
     fn the_facts_script_reports_through_a_stub_docker() {
         let dir = tempfile::tempdir().unwrap();
@@ -1499,7 +1328,6 @@ mod tests {
         assert_eq!(out.status.code(), Some(3), "{out:?}");
     }
 
-    /// Lay out a volume with old contents and a finished stage.
     fn staged(old: bool) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -1567,7 +1395,6 @@ mod tests {
             ["-n", "..x", ".env", "dangling", "data", "link"]
         );
 
-        // Something wrote there during the copy: keep mode moves nothing.
         let dir = staged(false);
         let root = dir.path();
         std::fs::write(root.join("surprise"), "theirs").unwrap();
@@ -1577,10 +1404,6 @@ mod tests {
         assert!(root.join(STAGE).join("data/new").exists());
     }
 
-    /// A source that holds a stage of its own (an interrupted copy INTO
-    /// it) must not break the promotion: the sink drops it from the new
-    /// stage, and only it — a nested directory of that name is the
-    /// volume's data and arrives, and so does the archive's root entry.
     #[test]
     fn a_stage_the_source_carried_is_dropped_and_the_copy_still_promotes() {
         use std::io::Write;
@@ -1591,7 +1414,6 @@ mod tests {
         std::fs::create_dir_all(from.join("sub").join(STAGE)).unwrap();
         std::fs::write(from.join("sub").join(STAGE).join("keep"), "data").unwrap();
         std::fs::write(from.join("f"), "payload").unwrap();
-        // The source helper's own tar words, with the local tar.
         let args = source_args("v", "busybox", "h");
         let tail = &args[args.iter().position(|a| a == "tar").unwrap()..];
         let tar = std::process::Command::new(&tail[0])
@@ -1605,9 +1427,7 @@ mod tests {
             .output()
             .unwrap();
         assert!(tar.status.success(), "{tar:?}");
-        // `PROMOTE` takes the root's owner and mode from the archive's
-        // `./`, so it must still be in it (bsdtar, unlike the helper's
-        // tar run as root, does not apply it to `.` on extraction).
+        // Unlike the helper's tar run as root, bsdtar does not apply `./` to `.` on extraction.
         let archive = src.path().with_extension("tar");
         std::fs::write(&archive, &tar.stdout).unwrap();
         let names = std::process::Command::new("tar")
@@ -1646,10 +1466,6 @@ mod tests {
         );
     }
 
-    /// Ctrl-C is watched from before the destination is created, so an
-    /// interrupt right after the create still reaches `abandon`, which
-    /// removes it — and only after the consent prompt, where Ctrl-C must
-    /// still mean No. Read from the source: the window is one ssh call wide.
     #[test]
     fn ctrl_c_is_watched_from_before_the_create_and_after_the_prompt() {
         let src = include_str!("volume.rs");

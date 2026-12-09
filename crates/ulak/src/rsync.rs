@@ -1,13 +1,3 @@
-//! The local rsync binary, its version floor, and reading what it says.
-//!
-//! ulak prefers Homebrew's rsync explicitly and refuses anything older
-//! than 3.2 (`local_rsync`): on macOS, bare `rsync` can resolve to Apple's
-//! openrsync (protocol 29), which is deliberately refused. The floor also
-//! guarantees the fixed-width `%i` itemize field `parse_itemized` relies
-//! on. A failed pass is mapped to an error with a concrete next step
-//! (`map_rsync_failure`). sync.rs owns every rsync invocation and its
-//! filter chain; this module owns no transfer and no policy.
-
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::OnceLock;
@@ -23,9 +13,7 @@ pub(crate) enum Event {
     Delete(String),
 }
 
-/// The %i itemize field is exactly 11 chars (protocol >= 30, guaranteed
-/// by the rsync >= 3.2 floor) plus one separator space — fixed-width
-/// splitting keeps names with leading spaces intact.
+// `%i` is 11 fixed-width chars plus a space (protocol >= 30, guaranteed by the 3.2 floor).
 pub(crate) fn parse_itemized(stdout: &str) -> Vec<Event> {
     let mut events = Vec::new();
     for line in stdout.lines() {
@@ -40,10 +28,7 @@ pub(crate) fn parse_itemized(stdout: &str) -> Vec<Event> {
             continue;
         }
         let f = flags.as_bytes();
-        // '<' SENT to the remote — ulak always pushes, so this is the
-        // common case and missing it made every sync report "0 changes"
-        // (and watch look asleep). '>' received, 'c' created locally on
-        // the receiver (dirs, symlinks), 'h' hard-linked.
+        // '<' sent (every push), '>' received, 'c' created on the receiver, 'h' hard-linked.
         if matches!(f[0], b'<' | b'>' | b'c' | b'h') {
             // Symlink lines read "name -> target"; keep just the name.
             let path = if f[1] == b'L' {
@@ -76,9 +61,7 @@ pub(crate) fn map_rsync_failure(
             .now(format!("then verify with: {doctor}"))
             .into_err();
     }
-    // 30: rsync's own --timeout=60 fired. The transfer was alive when it
-    // started, so this is a link that went away mid-flight, not a setup
-    // problem — say that instead of sending the user to doctor.
+    // 30 is rsync's own --timeout=60: the link died mid-transfer, not a setup problem.
     if code == Some(30) {
         return fail!(
             "the transfer to {} stalled for 60 seconds and rsync gave up",
@@ -117,9 +100,7 @@ pub(crate) fn map_rsync_failure(
     .into_err()
 }
 
-/// ulak prefers Homebrew's rsync EXPLICITLY: on macOS, bare `rsync`
-/// can resolve to Apple's openrsync (protocol 29 — unusable), and PATH
-/// order differs per shell. Design decision, not an accident.
+// Homebrew first: bare `rsync` on macOS may be Apple's openrsync (protocol 29), refused.
 const RSYNC_CANDIDATES: &[&str] = &["/opt/homebrew/bin/rsync", "/usr/local/bin/rsync", "rsync"];
 
 pub fn local_rsync() -> Result<PathBuf> {
@@ -152,8 +133,7 @@ pub fn rsync_version(bin: &str) -> Option<(u32, u32)> {
 }
 
 pub fn parse_rsync_version(text: &str) -> Option<(u32, u32)> {
-    // "rsync  version 3.4.4  protocol version 32"
-    // openrsync: "openrsync: protocol version 29\nrsync version 2.6.9 ..."
+    // openrsync prints "openrsync: protocol version 29" before an rsync-like version line.
     let line = text.lines().find(|l| l.contains("version"))?;
     if line.contains("openrsync") {
         return Some((0, 0));
@@ -172,10 +152,6 @@ mod tests {
 
     #[test]
     fn itemize_parsing() {
-        // Real push output: rsync marks files it SENDS with '<'. (The
-        // '>' shape here is the pull direction, kept so both are
-        // covered — reading it as the only transfer marker was a
-        // measured bug: every sync reported zero changes.)
         let out = "<f+++++++++ new.txt\n\
                    <f.st......  leading-space.txt\n\
                    >f+++++++++ pulled.txt\n\
@@ -199,8 +175,6 @@ mod tests {
                 _ => None,
             })
             .collect();
-        // .d attr-only line skipped; symlink keeps its name, not target;
-        // fixed-width split preserves the leading space in the name.
         assert_eq!(
             pushes,
             vec![
@@ -214,11 +188,6 @@ mod tests {
         assert_eq!(deletes, vec!["gone.txt", "olddir"]);
     }
 
-    /// An error that only says no is a dead end, and rsync's exit codes
-    /// are where a user is least able to work out the next step alone.
-    /// Every branch here names one, and it has to be the RIGHT one:
-    /// "run doctor" is wrong guidance for a link that died mid-transfer,
-    /// and "install rsync" is wrong for a disk that filled up.
     #[test]
     fn every_rsync_failure_says_what_to_do_next() {
         let ssh = Ssh::new("my-server").expect("an ssh handle");
@@ -239,10 +208,6 @@ mod tests {
         );
         assert!(missing.contains("ulak doctor"), "{missing}");
 
-        // 30 is rsync's own --timeout=60. The transfer was alive when it
-        // started, so this is a link that went away mid-flight — sending
-        // the user to doctor would send them looking for a setup problem
-        // that is not there.
         let stalled = said(Some(30), "io timeout after 60 seconds\n");
         assert!(
             stalled.contains("stalled for 60 seconds") && stalled.contains("ConnectTimeout=10"),
@@ -262,8 +227,6 @@ mod tests {
             protocol.contains("protocol error") && protocol.contains(">= 3.2"),
             "{protocol}"
         );
-        // Version-skew is announced by the message, not the code, on a
-        // server that answers with something else entirely.
         let by_text = said(Some(1), "unknown protocol version\n");
         assert!(by_text.contains("protocol error"), "{by_text}");
 
@@ -276,9 +239,6 @@ mod tests {
             "{full}"
         );
 
-        // Anything else still has to hand over a next step and the
-        // stderr that caused it — this is the branch a user reaches with
-        // an exit code nobody has seen before.
         let other = said(Some(23), "rsync: some files could not be transferred\n");
         assert!(
             other.contains("exit 23")
@@ -287,8 +247,6 @@ mod tests {
                 && other.contains("ulak doctor"),
             "{other}"
         );
-        // A signal death has no code at all, and "exit ?" is still an
-        // answer; an unwrap here would abort the sync with a panic.
         let signalled = said(None, "");
         assert!(signalled.contains("exit ?"), "{signalled}");
     }
@@ -301,7 +259,7 @@ mod tests {
         );
         assert_eq!(
             parse_rsync_version("rsync  version v3.2.7  protocol version 31"),
-            Some((0, 2)) // "v3" fails to parse major — rejected as too old
+            Some((0, 2))
         );
         assert_eq!(
             parse_rsync_version("openrsync: protocol version 29"),

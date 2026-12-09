@@ -1,27 +1,7 @@
-//! Phase 2 e2e: doctor against a real server, driven by the
-//! examples/demo fixture (the 5-mechanism prober project).
-//!
-//! Seven claims, seven verdicts. They used to be one `#[test]` calling
-//! seven scenarios in sequence, which reported "1 passed" for all of
-//! them and aborted the rest at the first failure — so a broken
-//! classification of out-of-root paths hid whether external resources,
-//! public ports, protect candidates and compose blame still worked at
-//! all. Nothing here justified that: every scenario below rewrites the
-//! compose file and asks doctor one question, and the only reason they
-//! were threaded together was the cost of the fixture, which
-//! `TestServer::shared` now pays once for the whole binary.
-//!
-//! What that costs each of them: cargo runs these in PARALLEL, so each
-//! takes its OWN workspace (the compose file being the thing under test,
-//! a shared one would have them overwriting each other's question), and
-//! anything made on the server carries the scenario's name.
-
 mod common;
 
 use common::{TestServer, Workspace};
 
-/// The demo project, pointed at the shared server, in a workspace of
-/// this scenario's own.
 fn demo_workspace(server: &TestServer) -> Workspace {
     let ws = Workspace::new();
     std::fs::remove_file(ws.project.join("compose.yaml")).unwrap();
@@ -40,9 +20,6 @@ fn doctor_output(ws: &Workspace, server: &TestServer) -> (bool, String) {
     (out.status.success(), text)
 }
 
-/// The Compose-free doctor branch used to print the workspace root twice,
-/// once under the misleading `config` label. Verify its real output while
-/// also making the server round trip.
 #[test]
 fn a_compose_free_doctor_names_the_workspace_once() {
     let Some(server) = TestServer::shared() else {
@@ -64,7 +41,6 @@ fn a_compose_free_doctor_names_the_workspace_once() {
     assert!(text.contains("not configured — skipped"));
 }
 
-/// The demo project: everything SYNC, data/ writable → protect hint.
 #[test]
 fn the_demo_project_classifies_clean_and_offers_the_protect_line() {
     let Some(server) = TestServer::shared() else {
@@ -86,9 +62,6 @@ fn the_demo_project_classifies_clean_and_offers_the_protect_line() {
         text.contains("protect = [\"data/\"]") || text.contains("protect = [\"data\"]"),
         "must suggest a ready-to-paste protect line:\n{text}"
     );
-    // Not a bare `up`: the next step names the project it just checked,
-    // spelled as short as reads back to it from here (`-p`, since discovery
-    // already finds this project's compose.yaml).
     let next = text
         .lines()
         .find(|line| line.contains("doctor: ready"))
@@ -105,7 +78,6 @@ fn the_demo_project_classifies_clean_and_offers_the_protect_line() {
     ws.forget_on_server(&server);
 }
 
-/// Adding the suggested protect line removes the warning.
 #[test]
 fn the_suggested_protect_line_silences_the_warning() {
     let Some(server) = TestServer::shared() else {
@@ -128,8 +100,6 @@ fn the_suggested_protect_line_silences_the_warning() {
     ws.forget_on_server(&server);
 }
 
-/// /etc/hostname exists on the server (SERVER); a bogus path does not
-/// (MISSING) and must fail doctor with a create-it suggestion.
 #[test]
 fn an_out_of_root_path_is_the_servers_own_and_a_missing_one_fails() {
     let Some(server) = TestServer::shared() else {
@@ -172,12 +142,7 @@ fn an_out_of_root_path_is_the_servers_own_and_a_missing_one_fails() {
     ws.forget_on_server(&server);
 }
 
-/// Compose declares `external: true` and then fails at `up` with a
-/// message that names neither the resource nor the fix.
-///
-/// Its own compose file, because compose PRUNES external resources no
-/// service uses (measured) — an unused declaration is invisible to the
-/// model, and rightly so.
+// Its own compose file: Compose prunes external resources no service uses.
 #[test]
 fn a_missing_external_resource_is_named_with_the_command_that_makes_it() {
     let Some(server) = TestServer::shared() else {
@@ -210,8 +175,6 @@ fn a_missing_external_resource_is_named_with_the_command_that_makes_it() {
         "must say exactly how to create each:\n{text}"
     );
 
-    // Create them and the complaint disappears — doctor never creates
-    // them itself, because docker would not either (scope guard).
     server.ssh(&format!("docker network create {net} >/dev/null 2>&1"));
     server.ssh(&format!("docker volume create {vol} >/dev/null 2>&1"));
     let (ok, text) = doctor_output(&ws, &server);
@@ -226,9 +189,6 @@ fn a_missing_external_resource_is_named_with_the_command_that_makes_it() {
     ws.forget_on_server(&server);
 }
 
-/// The service brings the ports to localhost, which makes a port feel
-/// private. A port published without a host IP is open on the server's
-/// public interface.
 #[test]
 fn a_port_published_on_every_interface_is_called_out_and_a_loopback_one_is_not() {
     let Some(server) = TestServer::shared() else {
@@ -237,7 +197,7 @@ fn a_port_published_on_every_interface_is_called_out_and_a_loopback_one_is_not()
     let ws = demo_workspace(&server);
 
     let compose = std::fs::read_to_string(ws.project.join("compose.yaml")).unwrap();
-    // The demo binds 127.0.0.1:8080 — a clean doctor must stay quiet.
+    // The demo binds 127.0.0.1:8080, so a clean doctor must stay quiet.
     let (_, quiet) = doctor_output(&ws, &server);
     assert!(
         !quiet.contains("on EVERY interface"),
@@ -256,9 +216,6 @@ fn a_port_published_on_every_interface_is_called_out_and_a_loopback_one_is_not()
     ws.forget_on_server(&server);
 }
 
-/// A writable bind mount is not the same thing as data the container
-/// owns. A tracked FILE must never get a protect line — protecting it
-/// would stop it being pushed and break the stack.
 #[test]
 fn a_writable_file_gets_the_caveat_and_never_a_protect_line() {
     let Some(server) = TestServer::shared() else {
@@ -290,8 +247,6 @@ fn a_writable_file_gets_the_caveat_and_never_a_protect_line() {
     ws.forget_on_server(&server);
 }
 
-/// Broken compose syntax: the error must clearly blame the compose file
-/// (resolved on the server), not ulak's transport.
 #[test]
 fn broken_compose_blames_the_compose_file_and_not_the_transport() {
     let Some(server) = TestServer::shared() else {
@@ -319,28 +274,13 @@ fn broken_compose_blames_the_compose_file_and_not_the_transport() {
     ws.forget_on_server(&server);
 }
 
-/// Doctor puts files on the server before it can answer anything, and
-/// for a long time it CLAIMED none of them.
-///
-/// The pre-flight push carries the compose files and whatever they name,
-/// which is a real transfer into the real workspace. A file that arrives
-/// unclaimed is one the ledger has never heard of, and the ledger is the
-/// only thing that can ever mark it doomed — so deleting it here left it
-/// on the server for good, and the next pull carried it home again.
-///
-/// The CONSEQUENCE is what this asserts, because that is the half a unit
-/// test cannot reach: doctor, then delete, then sync, and the file has to
-/// be gone from the server without reappearing in the repo. `push_no_delete`
-/// needs a real rsync destination, so nothing short of this proves it.
 #[test]
 fn a_file_doctor_pushed_can_still_be_retired() {
     let Some(server) = TestServer::shared() else {
         return;
     };
     let ws = demo_workspace(&server);
-    // Under `site/`, which the demo bind-mounts, so it is part of the
-    // footprint doctor pushes rather than something a later sync
-    // discovers on its own.
+    // Under `site/`, which the demo bind-mounts, so doctor's own push carries it.
     ws.write("site/only-doctor-sent-this.html", "PUSHED-BY-DOCTOR\n");
 
     let (ok, text) = doctor_output(&ws, &server);

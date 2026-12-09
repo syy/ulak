@@ -1,61 +1,4 @@
-//! The service becomes part of the system.
-//!
-//! Everything before this phase still asked for one command:
-//! `ulak service run --foreground`. A local bind mount asks for none,
-//! so neither may we — the goal sentence is "close the lid, open it in
-//! the morning, keep working, **without typing anything**", and the last
-//! word of it is what this module removes.
-//!
-//! **The switch lives in the FILE, not in the code.** The agent runs
-//! `ulak service run` without `--foreground`, and `service::run`'s
-//! first five lines exit 0 when `[service] auto = false`. So the plist
-//! must say `KeepAlive = {SuccessfulExit: false}` and the unit
-//! `Restart=on-failure`: a clean exit means "you were told not to run",
-//! and reviving it is the opposite of obeying. Measured, plain
-//! `KeepAlive = true` against launchd's 10-second minimum runtime is
-//! ~8 640 spawns a day for a service the user switched off.
-//!
-//! **The heartbeat answers two questions with one file.** "Is the
-//! service running?" and "is it the binary I just used?" are the same
-//! lookup, and neither `status.json` (one per Docker stack, written only while
-//! things go well) nor the process table (which cannot say which version
-//! it is) can answer them. A stale heartbeat beside a live pid is the
-//! one thing launchd structurally cannot see: running, and wedged.
-//!
-//! **A version mismatch is SAID, never acted on.** Restarting the
-//! service in the middle of somebody's `up` is worse than the mismatch.
-//! The user acts on it, when nothing is mid-flight. Every problem
-//! `health` reports still names `ulak service install` — the dashboard's
-//! `I` runs exactly the fix a problem names (`verbs::Install`), and
-//! install restarts too — while `ulak service restart` is the shorter
-//! command for a user who already knows the agent is right.
-//!
-//! **Restart never installs.** `restart` relaunches the agent that is
-//! already on disk and nothing else: with no agent it refuses and names
-//! `ulak service install`, the one command that writes a login item, and
-//! that line stays where the user typed it. It refuses with
-//! `[service] auto = false` too — the agent would start, obey the switch
-//! and exit 0, and "restarted" would be a lie — and when the agent names
-//! a binary that is gone, which only `install` can repoint. A restart
-//! runs the binary the agent NAMES, which after an in-place upgrade is
-//! the new one; when that is not the ulak being typed, it says so rather
-//! than quietly bringing an old build back. It is done only once the new
-//! process has beaten: a hand-run `service run --foreground` holds the
-//! service lock, the relaunched agent steps aside for it, and only the
-//! heartbeat can tell those two endings apart.
-//!
-//! **The log is read, never rotated, by `logs`.** The file belongs to
-//! launchd or systemd while the service runs (see `LOG_CAP`); `--follow`
-//! therefore watches for it being cut short or replaced — `install` and
-//! `restart` rotate it aside — and starts the new file from its top.
-//!
-//! **`status` reports and never acts.** Its next step comes from the
-//! same `relaunch` verdict `restart` refuses on, so it never suggests a
-//! restart that would refuse.
-//!
-//! Nothing here is a daemon of ours: `launchctl` and `systemctl` are
-//! ordinary subprocesses with visible argv, recorded like every other
-//! privileged step ulak takes.
+//! Installs the service as a launchd agent or systemd user unit, and reports on it.
 
 use std::fs::File;
 use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
@@ -74,36 +17,18 @@ use crate::invocation::{self, write_private};
 use crate::proc;
 use crate::ui::{self, fail};
 
-/// Reverse-DNS from the owned product domain, because launchd wants a stable label the
-/// user can recognise in `launchctl list`. This is an identifier, not a
-/// documentation URL; the website does not need to exist for it to be valid.
 pub const LABEL: &str = "dev.ulak";
 const UNIT: &str = "ulak.service";
 
-/// The heartbeat is written every 15 s, so a minute of silence is four
-/// missed beats — long enough that a busy tick never looks like death,
-/// short enough that "it is running" is a fresh claim and not a memory.
 const STALE: u64 = 60;
 pub const BEAT_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// A service that runs for months writes to one file forever. Rotation
-/// while it runs is not ours to do — launchd opened that fd before our
-/// first instruction and a rename would take our own stderr with it — so
-/// the moment we DO own is the install, and the size is said out loud
-/// everywhere else.
 const LOG_CAP: u64 = 8 * 1024 * 1024;
 
 const SCHEMA: u32 = 1;
 
-/// Where the agent's own subprocesses are recorded: one trail for the
-/// service, the same one `service::run` writes to.
 const AUDIT: &str = "service";
 
-/// Every binary the service runs locally is `ssh`, `rsync`, `ps`, `kill`.
-/// Three of those are in the system paths and rsync is found by absolute
-/// path (`rsync::RSYNC_CANDIDATES`), so this list is hygiene rather than
-/// life support — measured, launchd hands an agent
-/// `/usr/bin:/bin:/usr/sbin:/sbin` and ulak stopped depending on it.
 const MAC_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 const LINUX_PATH: &str =
     "/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
@@ -114,8 +39,6 @@ pub enum Kind {
     Systemd,
 }
 
-/// Both generators are always compiled, on both platforms, so the unit a
-/// Linux user gets is covered by the tests a macOS developer runs.
 fn kind() -> Result<Kind> {
     if cfg!(target_os = "macos") {
         Ok(Kind::Launchd)
@@ -129,8 +52,6 @@ fn kind() -> Result<Kind> {
         )
     }
 }
-
-// ─── where things live ──────────────────────────────────────────────
 
 fn unit_path(kind: Kind) -> Result<PathBuf> {
     Ok(match kind {
@@ -161,8 +82,6 @@ pub fn log_path() -> Result<PathBuf> {
     Ok(service_dir()?.join("service.log"))
 }
 
-/// `log_path` without creating its directory: reading the log is a
-/// question, and asking must not leave a directory behind.
 fn log_file() -> Result<PathBuf> {
     Ok(invocation::state_dir_required()?.join("service/service.log"))
 }
@@ -171,35 +90,8 @@ fn beat_path() -> Option<PathBuf> {
     Some(invocation::state_dir()?.join("service/heartbeat.json"))
 }
 
-// ─── the file the system reads ──────────────────────────────────────
-
-/// The launchd agent.
-///
-/// `RunAtLoad` covers the login; `KeepAlive` covers the crash — and the
-/// dictionary form covers the switch: an exit 0 is ulak obeying
-/// `[service] auto = false`, and launchd must let it stay dead.
-/// That the pair really does bring the service back was measured once,
-/// end to end on a real machine: boot to tunnels open in 62 s with
-/// nothing typed, and the service reporting `runs = 1` — one start,
-/// not a restart loop.
-///
-/// **`ProcessType` is `Standard`, and that is a reversal.** The plan said
-/// `Background`, which reads as good manners for a sync daemon. Measured
-/// here, on an IDLE disk, with the same 39 MB of content:
-///
-///   10 000 small files   normal 2.85 s   background 55.27 s   (19.4×)
-///   8 large files        normal 0.18 s   background  0.99 s   ( 5.5×)
-///
-/// Darwin's background policy throttles per I/O OPERATION, not per byte,
-/// and it is inherited by children — so it lands squarely on rsync
-/// walking a tree of small files, which is the only shape ulak ever
-/// has (a real workspace is tens of thousands). A service whose promise is
-/// "your save is on the server in half a second" cannot run twenty times
-/// slower to be polite. Contention does not explain it either: the idle
-/// number is the worse one.
-///
-/// Linux needs no counterpart: the unit sets no `IOSchedulingClass`, so
-/// systemd leaves the scheduler alone.
+// `KeepAlive` is a dict because exit 0 means `auto = false`. `ProcessType` stays `Standard`:
+// Darwin's background policy throttles per I/O operation, children included, slowing rsync ~19x.
 fn plist(exe: &Path, log: &Path) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -244,13 +136,7 @@ fn plist(exe: &Path, log: &Path) -> String {
     )
 }
 
-/// The systemd user unit.
-///
-/// `Restart=on-failure` is the same decision as the plist's dictionary.
-/// `KillMode=control-group` is the one that matters on the way out: the
-/// tunnels are children of this process, and stopping the service while
-/// leaving local ports pointing at a server nobody maintains is exactly
-/// the orphan class this phase exists to close.
+// `KillMode=control-group`: the tunnels are the service's children and must stop with it.
 fn systemd_unit(exe: &Path, log: &Path) -> String {
     format!(
         "[Unit]\n\
@@ -284,22 +170,13 @@ fn unit_text(kind: Kind, exe: &Path, log: &Path) -> String {
     }
 }
 
-/// A path may legally contain `&` or `<`; a plist that contains them raw
-/// is not a plist, and launchd's answer to that is to run nothing at all
-/// and say nothing about it.
+// launchd silently runs nothing for a malformed plist.
 fn xml(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
 
-/// The program the installed unit actually points at.
-///
-/// Read back rather than remembered: the file on disk is the only thing
-/// the system will act on, and `current_exe()` was baked into it whenever
-/// it was last written (a `cargo install` into a new path, a moved
-/// binary, a deleted checkout — all of them leave a unit that looks
-/// installed and runs nothing).
 fn unit_program(text: &str, kind: Kind) -> Option<PathBuf> {
     match kind {
         Kind::Launchd => {
@@ -314,20 +191,8 @@ fn unit_program(text: &str, kind: Kind) -> Option<PathBuf> {
     }
 }
 
-// ─── install ────────────────────────────────────────────────────────
-
-/// Write the unit and (unless told otherwise) start it now.
-///
-/// Idempotent on purpose, and that is also the answer to a version
-/// mismatch: re-running it rewrites the unit with the binary you are
-/// holding and restarts the service — which is a decision the USER makes,
-/// by typing this, rather than one ulak makes behind their back.
-///
-/// What installing cannot fix, on macOS: a launchd USER AGENT runs
-/// outside the TCC grant a terminal has, so a project living under
-/// ~/Desktop, ~/Documents or iCloud Drive is read with EPERM — no
-/// prompt, no dialog. The service then fails silently on exactly the
-/// projects where the same command, typed in a terminal, succeeds.
+// macOS: a launchd user agent lacks the terminal's TCC grant, so ~/Desktop, ~/Documents and
+// iCloud Drive projects read as EPERM with no prompt.
 pub fn install(start: bool) -> Result<ExitCode> {
     let kind = kind()?;
     let path = unit_path(kind)?;
@@ -358,9 +223,6 @@ pub fn install(start: bool) -> Result<ExitCode> {
     ui::ok(&format!("service agent written: {}", path.display()));
     ui::dim(&format!("it runs: {} service run", exe.display()));
     if !config::machine_config().service.auto {
-        // Installing is an explicit request, so it is honoured — but an
-        // agent that starts and exits within the second, forever, is
-        // worth a word before the user goes looking for what it did.
         ui::warn(
             "[service] auto = false, so this agent will start, do nothing and exit — which is exactly what that switch means",
         );
@@ -373,11 +235,7 @@ pub fn install(start: bool) -> Result<ExitCode> {
                 ui::ok("the service is running, and it will come back by itself after a reboot")
             }
             Err(e) => {
-                // The unit is written and valid; the system just would
-                // not take it right now. Deleting it would make the next
-                // command try again and fail again — forever, since this
-                // also runs automatically — and leaving it in place means
-                // the login after the next reboot picks it up anyway.
+                // Keep the valid unit: deleting it makes every automatic `ensure` retry and fail.
                 started_now = false;
                 ui::render_error(&e);
                 ui::warn("the agent is in place and will start at your next login");
@@ -387,8 +245,6 @@ pub fn install(start: bool) -> Result<ExitCode> {
         ui::info("not started now — it will start at your next login");
     }
     if kind == Kind::Systemd {
-        // Without it a user unit dies at logout and does not return until
-        // the next login — which is most of "survives a reboot" gone.
         ui::dim("so it survives a logout too, run once: loginctl enable-linger $USER");
     }
     ui::dim(&format!("what it says goes to {}", log.display()));
@@ -402,26 +258,13 @@ pub fn install(start: bool) -> Result<ExitCode> {
     })
 }
 
-/// Hand the unit to the system — starting it, or replacing the process
-/// that runs it. `retry` is the command the user typed, which is the one
-/// worth retrying.
-///
-/// `bootout` first because `bootstrap` refuses a label that is already
-/// loaded, and both `install` and `restart` must replace a running
-/// service.
 fn load(kind: Kind, path: &Path, retry: &str) -> Result<()> {
     match kind {
         Kind::Launchd => {
             let target = format!("gui/{}", uid());
             let label = format!("{target}/{LABEL}");
-            // `bootout` is ASYNCHRONOUS: it returns while launchd is
-            // still tearing the old job down, and bootstrapping the same
-            // label into a domain that has not let go of it yet fails
-            // with `Bootstrap failed: 5: Input/output error`. Measured in
-            // the field, on the very first upgrade anyone performed — and
-            // it fails the worst possible way, because the old service is
-            // already stopped by then. So the label is waited out, and
-            // the bootstrap is tried once more if it still loses.
+            // `bootstrap` refuses a loaded label, and `bootout` is asynchronous: until the old
+            // job is gone, bootstrap fails with `5: Input/output error`.
             run_tool("launchctl", &["bootout", &label]);
             let _ = wait_until_gone(&label);
             let mut out = run_tool(
@@ -445,9 +288,7 @@ fn load(kind: Kind, path: &Path, retry: &str) -> Result<()> {
         }
         Kind::Systemd => {
             run_tool("systemctl", &["--user", "daemon-reload"]);
-            // `enable --now` leaves an already-running unit alone, so a
-            // re-install after an upgrade kept the OLD binary running.
-            // `restart` starts a stopped unit and replaces a running one.
+            // `enable --now` leaves a running unit on the old binary; `restart` replaces it.
             for args in [["--user", "enable", UNIT], ["--user", "restart", UNIT]] {
                 let out = run_tool("systemctl", &args);
                 if !out.ok {
@@ -465,15 +306,8 @@ fn load(kind: Kind, path: &Path, retry: &str) -> Result<()> {
     Ok(())
 }
 
-/// How long to let launchd finish letting go of a label. Generous, and
-/// it costs nothing in the normal case: the first probe usually already
-/// says the job is gone.
 const BOOTOUT_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Block until `launchctl print` can no longer find the job.
-///
-/// Not audited: this is a question, and a poll loop would bury the two
-/// argv that actually change something under fifty that do not.
 fn wait_until_gone(label: &str) -> bool {
     let deadline = std::time::Instant::now() + BOOTOUT_GRACE;
     loop {
@@ -492,31 +326,16 @@ fn wait_until_gone(label: &str) -> bool {
     }
 }
 
-// ─── restart ────────────────────────────────────────────────────────
-
-/// How long a restarted service gets to write its first heartbeat. It
-/// beats before it does anything slow, so this is margin, not a wait.
 const RESTART_GRACE: Duration = Duration::from_secs(10);
 
-/// What `restart` may do, decided from the switch, the agent on disk and
-/// the binary being typed — nothing that needs the system's answer.
 #[derive(Debug, PartialEq)]
 enum Relaunch {
-    /// `[service] auto = false`: the agent would start and exit at once.
     Off,
     NotInstalled,
-    /// The agent names a binary that is not there any more.
     Vanished(PathBuf),
-    /// Relaunch the agent. `elsewhere` is the binary it names when that
-    /// is not the ulak being typed, so the old build it brings back is said.
-    Go {
-        elsewhere: Option<PathBuf>,
-    },
+    Go { elsewhere: Option<PathBuf> },
 }
 
-/// Pure for the reason `service_word` is: the reading half goes through
-/// `machine_config()` and the user's login items, and a test must never
-/// reach either — let alone `launchctl`.
 fn relaunch(auto: bool, unit: Option<&str>, kind: Kind, this: Option<&Path>) -> Relaunch {
     if !auto {
         return Relaunch::Off;
@@ -533,17 +352,9 @@ fn relaunch(auto: bool, unit: Option<&str>, kind: Kind, this: Option<&Path>) -> 
     }
 }
 
-/// How a relaunch ended, read from the heartbeat once it has had its
-/// chance.
 #[derive(Debug, PartialEq)]
 enum CameBack {
-    /// A process that started after the relaunch is beating.
-    Fresh {
-        pid: u32,
-        version: String,
-    },
-    /// The beat is older than the relaunch and its process lives: a
-    /// service run by hand holds the lock, and the agent stepped aside.
+    Fresh { pid: u32, version: String },
     HandRun(u32),
     Silent,
 }
@@ -559,8 +370,6 @@ fn came_back(beat: Option<&Beat>, since: u64, pid_is_ours: bool) -> CameBack {
     }
 }
 
-/// Stop the installed service and start it again — after an upgrade,
-/// when it is wedged, or because its log should start over.
 pub fn restart() -> Result<ExitCode> {
     let kind = kind()?;
     let path = unit_path(kind)?;
@@ -647,29 +456,15 @@ pub fn restart() -> Result<ExitCode> {
     }
 }
 
-// ─── the log ────────────────────────────────────────────────────────
-
-/// How often `--follow` looks for new lines: well under a person's
-/// patience, and a `stat` plus a zero-byte read when nothing moved.
 const FOLLOW_EVERY: Duration = Duration::from_millis(250);
 
-/// How much of the log is read per step backwards when finding the last
-/// lines, so a log that grew for months costs what its tail costs.
 const TAIL_CHUNK: u64 = 64 * 1024;
 
-/// `ulak service logs`: the last `lines` of the installed service's log
-/// on stdout, then — with `follow` — what it writes next, until Ctrl-C.
-///
-/// The bytes are passed through as the service wrote them, never
-/// decoded: a log line is not this command's to re-encode. A reader that
-/// went away (`| head`) ends the command as successfully as Ctrl-C does.
 pub fn logs(lines: usize, follow: bool) -> Result<ExitCode> {
     let path = log_file()?;
     let file = open_log(&path)?;
     let stop = Arc::new(AtomicBool::new(false));
     if follow {
-        // Ctrl-C and a polite kill end the loop at its next look instead
-        // of killing the process mid-write.
         for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
             signal_hook::flag::register(signal, Arc::clone(&stop)).map_err(|e| {
                 fail!("cannot watch for Ctrl-C ({e})")
@@ -689,8 +484,6 @@ pub fn logs(lines: usize, follow: bool) -> Result<ExitCode> {
     }
 }
 
-/// The last `lines` of the service's log, as `ulak service logs` prints
-/// them and with its errors: what the dashboard's `L` shows.
 pub fn log_tail(lines: usize) -> Result<Vec<u8>> {
     let path = log_file()?;
     let mut file = open_log(&path)?;
@@ -710,10 +503,6 @@ fn open_log(path: &Path) -> Result<File> {
     }
 }
 
-/// Why there is no log, and the step that produces one. Only the
-/// installed agent writes the file — a hand-run service prints to its
-/// own terminal — so the step is starting the agent, never running one
-/// by hand.
 fn no_log(path: &Path, installed: bool) -> anyhow::Error {
     let failure = fail!(
         "the background service has not written a log on this machine yet ({} does not exist)",
@@ -738,8 +527,6 @@ fn unreadable_log(path: &Path, e: &std::io::Error) -> anyhow::Error {
         .into_err()
 }
 
-/// The command with its terminal and signals taken out: `stop` is `None`
-/// for a plain tail, and the flag a follow polls otherwise.
 fn logs_in(
     path: &Path,
     mut file: File,
@@ -763,8 +550,6 @@ fn logs_in(
     Ok(())
 }
 
-/// The last `n` lines of `bytes`. A final newline ends the last line
-/// rather than starting an empty one, the way `tail -n` counts.
 fn last_lines(bytes: &[u8], n: usize) -> &[u8] {
     if n == 0 {
         return &[];
@@ -782,17 +567,13 @@ fn last_lines(bytes: &[u8], n: usize) -> &[u8] {
     bytes
 }
 
-/// The last `n` lines of the file, read backwards in `TAIL_CHUNK`s, and
-/// the offset they end at — where a follow picks up.
 fn tail_in(file: &mut File, n: usize) -> std::io::Result<(Vec<u8>, u64)> {
     let end = file.metadata()?.len();
     let mut buf: Vec<u8> = Vec::new();
     let mut start = end;
-    // One newline more than lines wanted: the one before the first line.
     while n > 0 && start > 0 && buf.iter().filter(|b| **b == b'\n').count() <= n {
         let step = TAIL_CHUNK.min(start);
         start -= step;
-        // At most TAIL_CHUNK, so the cast cannot truncate.
         let mut chunk = vec![0; step as usize];
         file.seek(SeekFrom::Start(start))?;
         file.read_exact(&mut chunk)?;
@@ -802,8 +583,6 @@ fn tail_in(file: &mut File, n: usize) -> std::io::Result<(Vec<u8>, u64)> {
     Ok((last_lines(&buf, n).to_vec(), end))
 }
 
-/// A followed log: the file as opened, which inode that was, and how far
-/// into it has been written out.
 struct Follow {
     file: File,
     ino: u64,
@@ -811,15 +590,6 @@ struct Follow {
 }
 
 impl Follow {
-    /// One look: whatever was appended since the last, written out.
-    ///
-    /// A path that now names another inode was replaced — `install` and
-    /// `restart` rotate the log aside before the new service opens a
-    /// fresh one — so the old file's last lines are drained and the new
-    /// one is read from its top. A file shorter than what was already
-    /// read was truncated, and is read again from its top. A path that
-    /// is briefly missing is between those two steps: the next look sees
-    /// the new file.
     fn poll(&mut self, path: &Path, out: &mut impl Write) -> std::io::Result<()> {
         match std::fs::metadata(path) {
             Ok(meta) if meta.ino() != self.ino => {
@@ -849,16 +619,6 @@ impl Follow {
     }
 }
 
-// ─── uninstall ──────────────────────────────────────────────────────
-
-/// One command, and afterwards there is no agent, no process and no
-/// tunnel.
-///
-/// Deleting the file alone would leave the user with a service they
-/// believe is gone and which keeps syncing until the next reboot — and
-/// with local ports still pointing at a server nobody maintains, because
-/// launchd's promise on the way out is five seconds and then SIGKILL,
-/// which no `Drop` survives.
 pub fn uninstall() -> Result<ExitCode> {
     let kind = kind()?;
     let path = unit_path(kind)?;
@@ -895,17 +655,13 @@ pub fn uninstall() -> Result<ExitCode> {
         ui::info("no service agent was installed on this machine");
     }
 
-    // The service may already be gone; give it the system's five seconds
-    // plus a second of margin before deciding what is left behind is an
-    // orphan.
+    // launchd's five seconds before SIGKILL, plus a second of margin.
     let stopped = wait_gone(std::time::Duration::from_secs(6));
     let swept = crate::forward::sweep_orphans();
     if swept > 0 {
         ui::ok(&format!("closed {swept} port tunnel(s) it had open"));
     }
     if let Some(beat) = read_beat().filter(|_| !stopped) {
-        // A `--foreground` service is somebody's terminal, not ours to
-        // kill: say where it is instead of pretending it is gone.
         ui::warn(&format!(
             "a ulak service (pid {}) is still running — if you started it by hand, stop it with Ctrl-C in that terminal",
             beat.pid
@@ -914,9 +670,6 @@ pub fn uninstall() -> Result<ExitCode> {
         let _ = std::fs::remove_file(p);
     }
     if existed {
-        // Otherwise this command is a trapdoor with a spring: `ensure`
-        // puts the agent back on the next command typed in a terminal,
-        // and the user is left believing they removed something.
         ui::dim(&format!(
             "the next ulak command in a terminal installs it again — to keep it off, put [service] auto = false in {}",
             config::global_config_path()
@@ -943,23 +696,8 @@ fn wait_gone(limit: std::time::Duration) -> bool {
     }
 }
 
-// ─── installed by being installed ───────────────────────────────────
-
-/// ulak is on this machine, so the service is on this machine.
-///
-/// The maintainer's call, and it is not tied to `init` or to `up -d`:
-/// a service that looks after every stack is a property of the MACHINE,
-/// and hanging it off a project command would mean a user who upgraded
-/// (and therefore never runs `init` again) silently never gets one.
-/// `cargo install` and Homebrew have no post-install hook, so the first
-/// run of the binary is the moment we have.
-///
-/// Gated on a terminal, which is not a trick: this writes a file into the
-/// user's login items and starts a background process, and doing that
-/// where nobody can read the sentence explaining it would be a surprise.
-/// It also means a test, a CI job and a script cannot reach `launchctl`
-/// through ulak by construction, rather than by convention.
 pub fn ensure() {
+    // Terminal only: tests, CI and scripts must never reach `launchctl` through ulak.
     if !std::io::stderr().is_terminal() {
         return;
     }
@@ -970,10 +708,6 @@ pub fn ensure() {
     let Ok(path) = unit_path(kind) else { return };
 
     match std::fs::read_to_string(&path) {
-        // Trap 1: the unit names an absolute path, and a moved or
-        // reinstalled binary leaves an agent that looks installed and
-        // runs nothing at all. Only the path VANISHING is worth a word —
-        // a second ulak in a checkout is normal and must not nag.
         Ok(text) => {
             if let Some(program) = unit_program(&text, kind)
                 && !program.exists()
@@ -987,10 +721,6 @@ pub fn ensure() {
         }
         Err(_) => {
             ui::info("setting up the ulak background service on this machine (once)");
-            // A failed START is not a failed install and never deletes
-            // the unit — `install` says so itself. Only a unit that could
-            // not be WRITTEN lands here, and then there is nothing to
-            // undo; what the user needs is the reason and the off switch.
             if let Err(e) = install(true) {
                 ui::render_error(&e);
                 ui::dim(&format!(
@@ -1004,20 +734,12 @@ pub fn ensure() {
     }
 }
 
-// ─── the heartbeat ──────────────────────────────────────────────────
-
-/// What the running service says about itself. One file for the whole
-/// machine, because "is the service running?" is not a per-workspace
-/// question and `status.json` cannot answer it: a Docker stack that is
-/// down is deliberately silent, which looks exactly like a dead service.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Beat {
     pub schema: u32,
     pub pid: u32,
     pub version: String,
     pub exe: String,
-    /// Bumped by every rebuild, so a developer's `cargo install` is
-    /// caught even when the version string did not move.
     #[serde(default)]
     pub exe_mtime_unix: u64,
     #[serde(default)]
@@ -1026,15 +748,8 @@ pub struct Beat {
     pub updated_unix: u64,
 }
 
-/// The build this process was started from: read ONCE, when the service
-/// starts, and handed to every `beat`.
-///
-/// Read on every beat instead, both halves followed the file on disk
-/// after a `cargo install` replaced it. On macOS the path stayed and the
-/// mtime became the NEW build's, so `drift` compared the new build with
-/// itself. On Linux `current_exe` reads `/proc/self/exe`, which names a
-/// replaced binary `<path> (deleted)` — a path no client's own ever
-/// equals. Either way a service still running the old code never said so.
+// Read once at start: after a `cargo install` the file on disk is the new build (macOS keeps
+// the path with a new mtime; Linux `/proc/self/exe` gains ` (deleted)`).
 pub struct Build {
     exe: String,
     mtime_unix: u64,
@@ -1048,8 +763,6 @@ pub fn own_build() -> Build {
     }
 }
 
-/// Written by the service and by nobody else — the same one-writer rule
-/// the intent files use, so there is no lock here either.
 pub fn beat(started_unix: u64, build: &Build) {
     let Some(path) = beat_path() else { return };
     if let Some(parent) = path.parent() {
@@ -1087,20 +800,13 @@ fn mtime_of(path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// What the heartbeat plus the process table say together.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Alive {
-    /// Nothing is running: no heartbeat, or the pid belongs to something
-    /// else entirely.
     No,
-    /// The pid is ours and it has stopped writing. This is the state
-    /// launchd cannot see — running, and wedged — and the reason the
-    /// service's main thread is forbidden from touching the network.
     Wedged,
     Yes,
 }
 
-/// Pure, so the interesting case can be tested without a wedged process.
 fn liveness(beat: &Beat, now: u64, pid_is_ours: bool) -> Alive {
     if !pid_is_ours {
         return Alive::No;
@@ -1111,10 +817,7 @@ fn liveness(beat: &Beat, now: u64, pid_is_ours: bool) -> Alive {
     Alive::Yes
 }
 
-/// Does this pid still belong to a ulak? Asked with `ps` rather than
-/// `kill -0` for the same reason the tunnel ledger does: pids are
-/// recycled, and a stale file must never become a verdict about somebody
-/// else's process.
+// `ps`, not `kill -0`: pids are recycled.
 fn is_ulak(pid: u32) -> bool {
     let mut cmd = Command::new("ps");
     cmd.args(["-o", "command=", "-p", &pid.to_string()]);
@@ -1123,25 +826,12 @@ fn is_ulak(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
-// ─── what doctor prints ─────────────────────────────────────────────
-
-/// One line about the service, plus the problem behind it when there is
-/// one. Both halves are needed: doctor's rows are a glance, and its
-/// problem list is what carries the "now do this".
 pub struct Health {
     pub line: String,
     pub problem: Option<String>,
-    /// A service is running and reporting: what makes the tunnels a
-    /// stack's `status.json` lists more than history.
     pub running: bool,
-    /// The login agent is written. A service `running` without one was
-    /// started by hand, and `ulak service install` leaves it in charge.
     pub installed: bool,
-    /// One word for scripts: `running`, `stopped`, `wedged`, `vanished`,
-    /// `not_installed`, `off` or `unavailable`. Decided here, beside the
-    /// sentence it summarizes, so the JSON cannot disagree with `line`.
     pub state: &'static str,
-    /// The beating process and its version, when one is `running`.
     pub pid: Option<u32>,
     pub version: Option<String>,
 }
@@ -1163,11 +853,6 @@ pub fn health() -> Health {
         .ok()
         .and_then(|p| std::fs::read_to_string(p).ok());
     let installed = text.is_some();
-    // The absolute path was baked in when the unit was last written, so a
-    // `cargo install` into a new prefix, a moved binary or a deleted
-    // checkout all leave something that looks installed and runs nothing.
-    // It is the likeliest way this whole phase fails quietly, so it gets
-    // its own sentence rather than a generic "not running".
     let vanished = text
         .as_deref()
         .and_then(|t| unit_program(t, kind))
@@ -1177,7 +862,6 @@ pub fn health() -> Health {
         .as_ref()
         .map(|b| liveness(b, crate::intent::now_unix(), is_ulak(b.pid)))
         .unwrap_or(Alive::No);
-    // The pid is named only for a process that is ours and beating.
     let beating = beat.as_ref().filter(|_| alive == Alive::Yes);
 
     if !auto {
@@ -1198,13 +882,7 @@ pub fn health() -> Health {
             version: beating.map(|b| b.version.clone()),
         };
     }
-    // "Not installed" is only a PROBLEM where ulak would have
-    // installed it. In a script, a CI job or a test there is deliberately
-    // no agent (see `ensure`), and calling ulak's own policy a fault
-    // would make every pipeline's doctor red for doing the right thing.
-    // In a terminal the reading is the opposite and exact: `ensure` ran
-    // before this command's body, so an absent agent means the install
-    // actually failed.
+    // A missing agent is a problem only in a terminal, where `ensure` already tried to install.
     let here = std::io::stderr().is_terminal();
     match (installed, alive) {
         (false, Alive::Yes) => Health {
@@ -1306,36 +984,23 @@ pub fn health() -> Health {
     }
 }
 
-// ─── ulak service status ────────────────────────────────────────────
-
-/// Declared stacks on this machine: the ones the service keeps up, and
-/// the ones it remembers but leaves alone.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
 pub struct StackCount {
     pub live: usize,
     pub idle: usize,
 }
 
-/// What `ulak service status` reports, and the `service` object of
-/// `ulak status --json`. Built from `health` — never a second liveness
-/// verdict — plus where the agent and its log live and the one command
-/// that moves a stopped service forward.
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
-    /// `Health::state`.
     pub state: &'static str,
     pub installed: bool,
     pub running: bool,
-    /// `[service] auto` from the global configuration.
     pub auto: bool,
     pub pid: Option<u32>,
     pub version: Option<String>,
-    /// `Health::line`, the words `ulak status` prints.
     pub summary: String,
     pub problem: Option<String>,
-    /// The command to run next, when the service is not doing its job.
     pub next: Option<String>,
-    /// The login agent's file (plist or systemd unit).
     pub agent: Option<String>,
     pub log: Option<String>,
     pub log_exists: bool,
@@ -1343,8 +1008,6 @@ pub struct Report {
     pub stacks: Option<StackCount>,
 }
 
-/// Read everything `Report` needs. `stacks` is the caller's: `ulak
-/// status` already lists them one by one.
 pub fn report(stacks: Option<StackCount>) -> Report {
     let health = health();
     let auto = config::machine_config().service.auto;
@@ -1363,8 +1026,6 @@ pub fn report(stacks: Option<StackCount>) -> Report {
         pid: health.pid,
         version: health.version,
         summary: health.line,
-        // Its "— now:" half is `next`'s job here, and the two must not
-        // name different commands for one stopped service.
         problem: health
             .problem
             .map(|p| p.split(" — now: ").next().unwrap_or_default().to_string()),
@@ -1378,27 +1039,18 @@ pub fn report(stacks: Option<StackCount>) -> Report {
     }
 }
 
-/// The one command that moves the service forward, decided by the same
-/// `relaunch` verdict `restart` refuses on — so this never names a restart
-/// that would refuse. `None` while it is fine. With `[service] auto =
-/// false`, or no service for this platform (`None`), the agent would not
-/// run, so the step is the hand-run one `restart`'s refusal offers too.
 fn next_step(relaunch: Option<&Relaunch>, running: bool, problem: bool) -> Option<&'static str> {
     let Some(relaunch) = relaunch else {
         return (!running).then_some("ulak service run --foreground");
     };
     match relaunch {
         Relaunch::Off => (!running).then_some("ulak service run --foreground"),
-        // Running by hand counts too: nothing outlives that terminal.
         Relaunch::NotInstalled | Relaunch::Vanished(_) => Some("ulak service install"),
-        // Every problem a beating service has (an older build, an
-        // overgrown log) is fixed by reinstalling, as `health` says.
         Relaunch::Go { .. } if running => problem.then_some("ulak service install"),
         Relaunch::Go { .. } => Some("ulak service restart"),
     }
 }
 
-/// `ulak service status` as lines, apart from the printing.
 fn report_lines(r: &Report, s: &ui::Style) -> Vec<String> {
     let mut lines = vec![format!("{}service{}   {}", s.bold, s.off, r.summary)];
     lines.push(match &r.agent {
@@ -1431,9 +1083,6 @@ fn report_lines(r: &Report, s: &ui::Style) -> Vec<String> {
     lines
 }
 
-/// `ulak service status [--json]`: is the service installed, is it
-/// running, where it writes, and what it looks after. A report, so it
-/// exits 0 whatever it finds — `running` and `next` carry the verdict.
 pub fn status(json: bool) -> Result<ExitCode> {
     let catalog = crate::intent::catalog();
     let live = catalog.iter().filter(|(_, d)| d.live).count();
@@ -1454,36 +1103,17 @@ pub fn status(json: bool) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-// ─── the service's voice, where you already are ─────────────────────
-
-/// Subcommands that are already fixing the one complaint about a stopped
-/// stack. Repeating "the stack is not running" at somebody who is
-/// starting it is the only note in the set that is pure noise.
 const STARTERS: &[&str] = &["up", "start", "restart", "create"];
 
-/// The one sentence about a dead service, in one place: two call paths
-/// say it (`stack_complaint` before a command, `stack_complaint_after`
-/// once a declaration held), and two copies would drift the way
-/// `service::STACK_DOWN`'s doc already paid to learn.
 const NO_SERVICE: &str = "you left this stack up, but no ulak service is running — nothing is syncing and no ports are forwarded. Start it: ulak service install";
 
-/// What the machine-level gates say about the service, before any
-/// per-stack question is worth asking.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum ServiceWord {
-    /// `[service] auto = false`: silence, on purpose — about the
-    /// heartbeat AND about everything the service last reported.
     Off,
-    /// No fresh heartbeat. A stale one counts: a status.json behind a
-    /// dead service is a memory, not a report.
     Silent,
     Beating,
 }
 
-/// Pure, with the config and the clock handed in: `machine_config()` is
-/// not sandboxed under `cfg!(test)` the way `state_dir()` is, so a test
-/// calling the reading half would answer differently per developer
-/// machine. This half is where the decision lives and gets pinned.
 fn service_word(auto: bool, beat: Option<&Beat>, now: u64) -> ServiceWord {
     if !auto {
         return ServiceWord::Off;
@@ -1504,26 +1134,7 @@ fn machine_service_word() -> ServiceWord {
     )
 }
 
-/// What the service would tell you about this workspace, if you were
-/// looking — and you are not, because you typed `up` or `logs`.
-///
-/// Measured on this codebase: `status.json` had exactly ONE reader,
-/// `ulak status`. A service that had been unable to reach the server
-/// for hours therefore said nothing to somebody running `up -d`, `logs`
-/// and `ps` all day; the file was written and nobody read it. That is
-/// the whole gap a desktop notification was going to fill, and it does
-/// not need one — the user is already in a terminal, typing at us.
-///
-/// Silent by design when there is nothing to maintain (no live intent),
-/// when the service is switched off on purpose, and when everything is
-/// simply fine. On an ordinary day this returns `None` every time.
-///
-/// The first gate reads the declaration as it stood BEFORE the command,
-/// which is exactly what makes `stack_complaint_after` necessary — see
-/// its doc for the fresh-`up` hole this half structurally cannot see.
 pub fn stack_complaint(stack_id: &str, doing: &str) -> Option<String> {
-    // Nothing was left up, so nothing is owed. A user who has never run
-    // `up -d` is not missing a service.
     if !crate::intent::read_desired(stack_id)?.live {
         return None;
     }
@@ -1551,30 +1162,6 @@ pub fn stack_complaint(stack_id: &str, doing: &str) -> Option<String> {
     Some(note)
 }
 
-/// The heartbeat half of `stack_complaint`, asked again AFTER the
-/// command — because the command is what creates the expectation.
-///
-/// Measured against a real server: `stack_complaint` runs before the
-/// command and its first gate reads the declaration as it stood THEN.
-/// On a fresh workspace there is none, and after a `down` it says
-/// `live: false` — while the value that would open the gate is written
-/// by the very `up` being typed, some twenty lines later in
-/// `passthrough`. So the warning fired on `ps`, on `logs`, on a
-/// re-typed `up` — on every command EXCEPT the one that made the user
-/// open a browser onto a dead port. Every fresh start was silent.
-///
-/// Reading the declaration again, after `IntentGuard::settle`, is what
-/// keeps this to one rule and no new ones: a failed `up` was already
-/// rolled back by `declaration_holds`, so this stays silent over a
-/// failure's own error; `[service] auto = false` is the same first gate
-/// as always; and a half-successful `up` keeps `live`, so the warning
-/// rightly survives. Only the heartbeat is consulted — the stack's
-/// status.json cannot say anything yet about a stack that just changed.
-///
-/// The caller suppresses this when the BEFORE half already spoke, so
-/// one command never carries the sentence twice — the unconditional
-/// before-and-after double check is the crying-wolf shape this file
-/// deliberately avoids.
 pub fn stack_complaint_after(stack_id: &str) -> Option<String> {
     if !crate::intent::read_desired(stack_id)?.live {
         return None;
@@ -1582,28 +1169,6 @@ pub fn stack_complaint_after(stack_id: &str) -> Option<String> {
     (machine_service_word() == ServiceWord::Silent).then(|| NO_SERVICE.into())
 }
 
-/// Whether the note the service left is the one this command is already
-/// the answer to.
-///
-/// Split out from `stack_complaint` for the reason `docker.rs`
-/// splits `asked_for_a_tty`: everything above it reads this machine's
-/// state directory and its config, so a test that called the whole
-/// function would be exercising the seeding, and the one decision worth
-/// pinning would go untested. It did — the test asserted
-/// `STARTERS.contains(doing)` for a `doing` bound by `for doing in
-/// STARTERS`, against a note it had built out of `STACK_DOWN` itself,
-/// so both halves read `true` by construction. Measured: this gate
-/// could be deleted outright and all 425 tests stayed green.
-///
-/// What the test on this pins, measured one mutation at a time: the
-/// condition inverted, the `starts_with` half dropped, `create` taken
-/// out of `STARTERS`, and `logs` put into it — all four now fail. What
-/// it does NOT pin is the CALL above: delete that line and the suite
-/// stays green. Closing that would mean calling `stack_complaint`
-/// itself, and it reads `machine_config()`, which — unlike `state_dir`
-/// — is not sandboxed under `cfg!(test)` and would read the developer's
-/// own `[service] auto`. A test that changes answer per machine is
-/// worse than this gap, so the gap stays and says so.
 fn already_answering(doing: &str, note: &str) -> bool {
     STARTERS.contains(&doing) && note.starts_with(crate::service::STACK_DOWN)
 }
@@ -1616,11 +1181,6 @@ fn span(secs: u64) -> String {
     }
 }
 
-/// Is the running service a different build from the one being typed?
-///
-/// Deliberately never acted on. Restarting a service in the middle of
-/// somebody's `up` is worse than the mismatch it fixes, so this ends as a
-/// sentence and the user decides when.
 fn drift(beat: &Beat) -> Option<String> {
     let exe = std::env::current_exe().ok()?;
     let mine = env!("CARGO_PKG_VERSION");
@@ -1630,8 +1190,6 @@ fn drift(beat: &Beat) -> Option<String> {
             beat.version
         ));
     }
-    // Same version string, same path, different build: the developer's
-    // daily case and every `cargo install` that did not bump a number.
     if beat.exe == exe.to_string_lossy() && beat.exe_mtime_unix != mtime_of(&exe) {
         return Some(format!(
             "the service is running an older build of {} — nothing restarts by itself. When nothing is mid-flight: ulak service install",
@@ -1645,9 +1203,7 @@ fn size_of(path: &Path) -> u64 {
     std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
-/// The only moment the log can be rotated safely: before the system
-/// opens it. While the service runs, that fd belongs to launchd or
-/// systemd and a rename would carry our own stderr away with it.
+// Only before the system opens the log: while the service runs, launchd or systemd owns the fd.
 fn rotate_log(log: &Path) {
     if size_of(log) <= LOG_CAP {
         return;
@@ -1662,18 +1218,11 @@ fn rotate_log(log: &Path) {
     }
 }
 
-// ─── subprocesses ───────────────────────────────────────────────────
-
 struct Ran {
     ok: bool,
     say: String,
 }
 
-/// Every privileged step is a visible argv, recorded like the ssh and
-/// rsync ones — into the SERVICE's own trail, never the caller's, because
-/// this also runs inside the ordinary command that triggers the one-time
-/// install. A failure is never fatal here on its own: `bootout` on a
-/// label that is not loaded is a normal answer, not an error.
 fn run_tool(program: &str, args: &[&str]) -> Ran {
     let mut cmd = Command::new(program);
     cmd.args(args);
@@ -1692,8 +1241,6 @@ fn run_tool(program: &str, args: &[&str]) -> Ran {
     }
 }
 
-/// `id -u`, because a uid without libc is a subprocess — and `gui/<uid>`
-/// is the only domain a LaunchAgent belongs to.
 fn uid() -> String {
     let mut cmd = Command::new("id");
     cmd.arg("-u");
@@ -1718,10 +1265,6 @@ mod tests {
 
     #[test]
     fn the_agent_runs_the_service_without_foreground() {
-        // The whole switch depends on this word being absent. With
-        // `--foreground` the service ignores `[service] auto = false`
-        // (that flag means "I am asking for it by hand"), so the machine
-        // switch would silently do nothing.
         for kind in [Kind::Launchd, Kind::Systemd] {
             let text = sample(kind);
             assert!(text.contains("service"), "{text}");
@@ -1734,10 +1277,6 @@ mod tests {
 
     #[test]
     fn a_clean_exit_is_never_revived() {
-        // Measured: launchd enforces a 10-second minimum runtime, so a
-        // plain `KeepAlive = true` against a service that exits 0 on
-        // `auto = false` is ~8 640 spawns a day. The dictionary form is
-        // what makes the config switch real.
         let text = sample(Kind::Launchd);
         assert!(
             text.contains(
@@ -1758,12 +1297,6 @@ mod tests {
 
     #[test]
     fn the_agent_is_never_shipped_at_background_io_priority() {
-        // Measured, idle disk, same 39 MB: 10 000 small files took 2.85 s
-        // normally and 55.27 s under Darwin's background policy — 19.4×,
-        // because the throttle is per I/O OPERATION and children inherit
-        // it. rsync walking a tree of small files is the only shape
-        // ulak has. `Background` reads as good manners and is in fact
-        // the single most expensive line this file could carry.
         let text = sample(Kind::Launchd);
         assert!(
             !text.contains("<string>Background</string>"),
@@ -1773,7 +1306,6 @@ mod tests {
             text.contains("<key>ProcessType</key>\n\t<string>Standard</string>"),
             "{text}"
         );
-        // The Linux side must not grow the equivalent by accident.
         let unit = sample(Kind::Systemd);
         assert!(!unit.contains("IOSchedulingClass"), "{unit}");
         assert!(!unit.contains("Nice="), "{unit}");
@@ -1782,8 +1314,6 @@ mod tests {
     #[test]
     fn the_unit_takes_the_tunnels_with_it_and_does_not_wait_forever() {
         let unit = sample(Kind::Systemd);
-        // The tunnels are children of the service; stopping only the
-        // parent leaves local ports pointing at an unmaintained server.
         assert!(unit.contains("KillMode=control-group"), "{unit}");
         assert!(unit.contains("TimeoutStopSec=5"), "{unit}");
         assert!(unit.contains("WantedBy=default.target"), "{unit}");
@@ -1804,17 +1334,12 @@ mod tests {
 
     #[test]
     fn a_path_that_needs_escaping_stays_a_valid_plist() {
-        // A directory called `A & B` is legal and would otherwise produce
-        // a plist launchd refuses — silently, running nothing at all.
         let text = plist(Path::new("/Users/A & B/ulak"), Path::new("/tmp/l<og"));
         assert!(text.contains("/Users/A &amp; B/ulak"), "{text}");
         assert!(text.contains("/tmp/l&lt;og"), "{text}");
         assert!(!text.contains("A & B/ulak"));
     }
 
-    /// The one check that proves launchd will accept what we wrote.
-    /// `plutil` only reads; nothing here loads, starts or touches the
-    /// user's login items.
     #[test]
     #[cfg(target_os = "macos")]
     fn the_plist_is_a_plist_launchd_can_parse() {
@@ -1827,7 +1352,7 @@ mod tests {
         .unwrap();
         let out = Command::new("plutil").arg("-lint").arg(&path).output();
         let Ok(out) = out else {
-            return; // no plutil: nothing to prove, nothing to fail
+            return;
         };
         assert!(
             out.status.success(),
@@ -1839,9 +1364,6 @@ mod tests {
 
     #[test]
     fn the_program_can_be_read_back_out_of_both_units() {
-        // How a moved binary is caught: the file on disk is the only
-        // thing the system will act on, so the answer has to come from
-        // the file and not from what we think we wrote.
         for kind in [Kind::Launchd, Kind::Systemd] {
             assert_eq!(
                 unit_program(&sample(kind), kind),
@@ -1868,20 +1390,11 @@ mod tests {
     #[test]
     fn a_live_pid_that_stopped_writing_is_the_state_launchd_cannot_see() {
         let beat = a_beat();
-        // Fresh.
         assert_eq!(liveness(&beat, 1005, true), Alive::Yes);
-        // Alive, silent: "running" to launchd, broken to the user. This
-        // is the class the service's main thread is designed to make
-        // impossible, and the heartbeat is how we would ever find out it
-        // happened anyway.
         assert_eq!(liveness(&beat, 1000 + STALE + 1, true), Alive::Wedged);
-        // The pid belongs to somebody else now: not our process at all.
         assert_eq!(liveness(&beat, 1005, false), Alive::No);
     }
 
-    /// The beat carries the build the service STARTED from. Re-reading the
-    /// file on disk every beat would hide a `cargo install` from `drift`
-    /// after the very next beat.
     #[test]
     fn the_beat_keeps_the_build_the_service_started_from() {
         let mut started_from = own_build();
@@ -1907,25 +1420,14 @@ mod tests {
             said.contains("ulak service install"),
             "the user needs the command that fixes it: {said}"
         );
-        // Same version, and the recorded mtime is not this binary's:
-        // a second checkout, not a stale service.
         let mut other = a_beat();
         other.exe = "/somewhere/else/ulak".into();
         assert!(drift(&other).is_none());
     }
 
-    /// The gates behind the "no service is running" sentence, pinned on
-    /// the pure half because the reading half goes through
-    /// `machine_config()`, which is not sandboxed under `cfg!(test)` and
-    /// would make the test answer differently per developer machine.
-    /// The regression this guards: the sentence must key on the
-    /// HEARTBEAT alone (a status.json behind a dead service is a
-    /// memory), and `auto = false` must silence it entirely — those two
-    /// gates are shared by the before- and after-command checks, so one
-    /// mistake here would fire or silence both.
     #[test]
     fn the_no_service_sentence_keys_on_the_heartbeat_and_the_switch_alone() {
-        let beat = a_beat(); // updated_unix: 1000
+        let beat = a_beat();
         assert_eq!(
             service_word(true, Some(&beat), 1000 + STALE),
             ServiceWord::Beating
@@ -1949,37 +1451,23 @@ mod tests {
 
     #[test]
     fn the_one_complaint_a_starting_stack_must_not_hear() {
-        // Every other note is worth interrupting for. This one is the
-        // answer to a question the user is already answering: telling
-        // somebody typing `up` that the stack is not up is noise, and a
-        // warning that cries wolf is how the useful ones stop being read.
         let note = format!(
             "{} my-server — nothing is synced or tunneled until: ulak docker compose up -d",
             crate::service::STACK_DOWN
         );
-        // Written out rather than looped over `STARTERS`, which is the
-        // whole difference between this and a test that cannot fail:
-        // `for doing in STARTERS` asks the table about its own
-        // elements, so dropping `create` from it shortened the loop
-        // instead of failing it. These four are the specification;
-        // `STARTERS` is one implementation of it.
+        // Spelled out, not looped over `STARTERS`, so dropping an entry fails the test.
         for doing in ["up", "start", "restart", "create"] {
             assert!(
                 already_answering(doing, &note),
                 "{doing} is starting the stack, so the note must be suppressed"
             );
         }
-        // …but the same note IS worth hearing when you are doing
-        // something that assumes the stack is already up.
         for doing in ["logs", "exec", "ps", "sync"] {
             assert!(
                 !already_answering(doing, &note),
                 "{doing} does not start anything, so the note must survive"
             );
         }
-        // The other half of the gate. Suppressing on the subcommand
-        // alone would swallow every note a starting stack can get,
-        // including the ones it most needs to hear.
         assert!(
             !already_answering(
                 "up",
@@ -1994,16 +1482,10 @@ mod tests {
         assert_eq!(span(12), "12s");
         assert_eq!(span(600), "10m");
         assert_eq!(span(7200), "2h");
-        // The boundaries: seconds stop being useful long before 90, and
-        // minutes long before three figures.
         assert_eq!(span(90), "1m");
         assert_eq!(span(5400), "1h");
     }
 
-    /// Restart relaunches what is installed and refuses everything else
-    /// with the command that does fit: nothing for `auto = false`, the
-    /// install for no agent or a vanished binary. Decided on the pure
-    /// half — a test must never reach `launchctl`.
     #[test]
     fn restart_relaunches_only_an_installed_agent_with_a_binary_behind_it() {
         let here = std::env::current_exe().unwrap();
@@ -2029,7 +1511,6 @@ mod tests {
                 relaunch(true, Some(&unit(kind, gone)), kind, Some(&here)),
                 Relaunch::Vanished(gone.to_path_buf())
             );
-            // Another ulak that exists: relaunched, and named.
             let other = Path::new("/bin/sh");
             assert_eq!(
                 relaunch(true, Some(&unit(kind, other)), kind, Some(&here)),
@@ -2037,7 +1518,6 @@ mod tests {
                     elsewhere: Some(other.to_path_buf())
                 }
             );
-            // This binary unknown: nothing to compare, nothing to say.
             assert_eq!(
                 relaunch(true, Some(&unit(kind, other)), kind, None),
                 Relaunch::Go { elsewhere: None }
@@ -2045,12 +1525,9 @@ mod tests {
         }
     }
 
-    /// The heartbeat is what tells a relaunch that took from one a
-    /// hand-run service stepped in front of: only a beat that STARTED
-    /// after the relaunch is the agent's.
     #[test]
     fn a_restart_is_done_only_once_a_newer_process_beats() {
-        let mut beat = a_beat(); // started 1000
+        let mut beat = a_beat();
         assert_eq!(
             came_back(Some(&beat), 1000, true),
             CameBack::Fresh {
@@ -2072,9 +1549,6 @@ mod tests {
         ));
     }
 
-    /// "Restart never installs" is a promise about what the body does
-    /// NOT call, so it is pinned on the source: no unit is written, and
-    /// a failed relaunch names the command that was typed.
     #[test]
     fn restart_writes_no_agent_and_retries_as_itself() {
         let mine = include_str!("agent.rs");
@@ -2115,11 +1589,8 @@ mod tests {
         (dir, path)
     }
 
-    /// A tail longer than one read step backwards is still exact, and the
-    /// offset it hands a follow is the end of what it read.
     #[test]
     fn a_tail_across_read_steps_is_exact_and_ends_where_the_file_did() {
-        // 12 bytes a line: 20 000 lines is ~3.7 chunks.
         let (_dir, path) = log_with(20_000);
         let mut file = File::open(&path).unwrap();
         let (tail, end) = tail_in(&mut file, 6_000).unwrap();
@@ -2138,8 +1609,6 @@ mod tests {
         );
     }
 
-    /// The bytes are passed through as written, never decoded: a log line
-    /// with invalid UTF-8 must arrive exactly as the service wrote it.
     #[test]
     fn a_plain_tail_writes_the_bytes_untouched_and_does_not_follow() {
         let dir = tempfile::tempdir().unwrap();
@@ -2150,8 +1619,6 @@ mod tests {
         assert_eq!(out, b"\xff\xfe odd\nlast\n");
     }
 
-    /// A follow whose stop flag is already up — Ctrl-C before the first
-    /// look — prints the backlog and returns instead of looping.
     #[test]
     fn a_follow_that_is_told_to_stop_returns_after_the_backlog() {
         let (_dir, path) = log_with(3);
@@ -2175,8 +1642,6 @@ mod tests {
         f.write_all(text.as_bytes()).unwrap();
     }
 
-    /// One look at a time, so appending, truncating and replacing the
-    /// file are each pinned without a thread or a sleep.
     #[test]
     fn a_follow_sees_appends_a_truncation_and_a_replaced_file() {
         let (dir, path) = log_with(2);
@@ -2190,7 +1655,6 @@ mod tests {
         f.poll(&path, &mut out).unwrap();
         assert_eq!(out, b"three\n");
 
-        // Truncated in place, then written again: read from the top.
         out.clear();
         std::fs::OpenOptions::new()
             .write(true)
@@ -2201,8 +1665,6 @@ mod tests {
         f.poll(&path, &mut out).unwrap();
         assert_eq!(out, b"fresh\n");
 
-        // Rotated aside the way `install` and `restart` do it: what the
-        // old file still held is printed, then the new file from its top.
         out.clear();
         append(&path, "last words\n");
         std::fs::rename(&path, dir.path().join("service.log.1")).unwrap();
@@ -2216,7 +1678,6 @@ mod tests {
         assert_eq!(out, b"last words\nnew service\nand more\n");
     }
 
-    /// A reader that went away is the end of the command, not an error.
     #[test]
     fn a_closed_pipe_surfaces_as_broken_pipe_for_logs_to_end_quietly() {
         struct Closed;
@@ -2233,9 +1694,6 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
     }
 
-    /// No log yet says why, and the step depends on whether an agent is
-    /// there to start — never running a service by hand, which prints
-    /// to its own terminal and would leave the file absent.
     #[test]
     fn a_missing_log_says_what_writes_it_and_how_to_start_that() {
         let path = Path::new("/state/service/service.log");
@@ -2259,15 +1717,12 @@ mod tests {
         let back: Beat = serde_json::from_slice(&json).unwrap();
         assert_eq!(back.pid, 4242);
         assert_eq!(back.schema, SCHEMA);
-        // A field a newer ulak adds must not break this reader.
         let extra = br#"{"schema":1,"pid":7,"version":"9.9","exe":"/x","invented_later":true}"#;
         let back: Beat = serde_json::from_slice(extra).unwrap();
         assert_eq!(back.pid, 7);
         assert_eq!(back.updated_unix, 0);
     }
 
-    /// `service status` never names a restart that `restart` would refuse,
-    /// and says nothing to run while all is well or switched off.
     #[test]
     fn the_next_step_names_only_what_would_work() {
         let go = Relaunch::Go { elsewhere: None };

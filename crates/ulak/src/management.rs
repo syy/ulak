@@ -1,93 +1,5 @@
-//! Project selection for Ulak's own root management commands.
-//!
-//! Docker Compose starts every invocation from argv, environment and file
-//! discovery. `invocation.rs` owns that rule and this module never changes
-//! it. A root command asks a different question once Ulak has declared a
-//! stack: status, doctor, sync and clean must address the exact Compose
-//! files, project name, destination and sync workspace that Ulak is already
-//! maintaining. `Desired` is the one complete, validated answer.
-//!
-//! A stack NAME typed after the command (`ulak status shop`) outranks all of
-//! the rungs below: it names one declaration on this machine by its Compose
-//! project name, from any directory, and `name@destination` settles a name
-//! two servers share. Typed on the command line, it also outranks
-//! `COMPOSE_*` from the environment, which is Docker's own precedence:
-//! flags win over the environment. Typed Compose globals are a second answer
-//! to the same question, so they are refused rather than merged.
-//!
-//! Without a name, selection has three rungs, in this order:
-//!   1. globals or owned `COMPOSE_*` input supplied for this command;
-//!   2. the most specific validated Desired declaration for this local
-//!      Ulak workspace and cwd;
-//!   3. ordinary Docker discovery, but never across a nearer Ulak config
-//!      boundary.
-//!
-//! Several declarations at the same specificity are `Context::Several`, and
-//! no rung guesses between them. What that means is each command's own
-//! answer. `status` describes them all side by side. `doctor` and `sync`
-//! ask in a terminal (`Choose::Ask`). `clean` removes a workspace, so it
-//! never takes a choice from an Enter key (`Choose::Named`). Every refusal
-//! lists each choice as its short, named command. A declaration is rebuilt
-//! through `Desired::rebuild_for_stack`; this module never parses its argv
-//! or trusts its paths a second way.
-//!
-//! This module also owns pasteable command rendering. A root command for a
-//! declared project is spelled by name (`ulak sync shop --dry-run`): the
-//! name selects the declaration, and with it the files, project name and
-//! server it pinned. Spelling every absolute `-f` and `--project-directory`
-//! instead made each hint a line nobody would retype. Everything else
-//! printed into the shell that ran the command is spelled for that shell:
-//! the shortest globals that `Invocation::capture_in` reads back to the same
-//! invocation from its directory and environment, measured candidate by
-//! candidate (`here_globals_in`), and every selector in absolute form when
-//! nothing shorter agrees. Text the service keeps is read later and from
-//! anywhere, so it keeps the absolute form (`compose_command`). Either way
-//! the historical identity rides along as `-p`, and every root-command
-//! argument travels with the line so a `--dry-run` cannot turn into a
-//! mutating retry. `--raw` asks for the absolute form everywhere instead
-//! (`Spelling::Raw`): no names and no shortening, and the several-stacks
-//! refusal goes back to its full lines, each labelled by a shell comment so
-//! it still pastes as it stands. It is a choice made once per process, by
-//! `main`; the `_in` renderers take it as an argument so tests never share it.
-//!
-//! A declaration outranks a later `host` edit, and this module is where that
-//! is said: `warn_on_destination_drift` speaks once, at the one site a
-//! declaration is chosen, and every other surface reads
-//! `Project::destination()` rather than comparing the two again. The way
-//! out for a server that no longer exists is `clean --forget-destination`,
-//! selected by DESTINATION through `declared_on`: today's config no longer
-//! names that server, so nothing that starts from the config could reach the
-//! declaration. Its `--all` form drops the directory scope
-//! (`declared_anywhere_on`), and `clean --prune` selects by a checkout that
-//! is gone (`declared_but_gone`). Both select without rebuilding:
-//! a declaration whose checkout is gone can never rebuild, and asking
-//! `Desired::gone` whether a recorded path exists only checks a path. It is
-//! not a second way to trust one. A named root command needs no aiming, because the name
-//! carries the declared server. Every other pasteable command rendered from
-//! a project passes through `render_project` or `render_here`, and both
-//! put `env ULAK_HOST=<declared>` in front when a pinned project's config no
-//! longer answers the same server (`aim_for`): the globals alone bind a
-//! paste to the config, which for a drifted checkout is a different stack
-//! than the line describes.
-//!
-//! A root `--host` (`config::host_flag`) is the cascade's top layer, so a
-//! declaration outranks it too. Rather than quietly addressing the pin over
-//! what was typed, or moving a declared stack to the typed server, `adopt`
-//! refuses the pair when they differ (`typed_host_disagrees`). When it
-//! stands, `aim_for` and the spawn twin put `--host <HOST>` right after
-//! `ulak`, never beside the `ULAK_HOST` aim, which the flag would outrank.
-//!
-//! A typed `--server-profile <NAME>` is a per-command choice too. Its host
-//! is refused against a declaration exactly like `--host` (unless `--host`
-//! itself was typed and is the one judged), and the flag travels with every
-//! rendered line — named ones included, since the name carries only the
-//! server and the profile also carries that server's sync and forward
-//! settings. Unlike `--host` it may sit beside the `ULAK_HOST` aim: a
-//! typed profile that names another server than the declaration was
-//! refused already, so the aim and the profile agree on the server. A
-//! profile moved to another server lends it nothing (`config` header).
-//! `ULAK_PROFILE` is a standing answer like `ULAK_HOST`; a paste into the
-//! same shell reads it again, so it is never spelled out.
+//! Project selection and pasteable command rendering for Ulak's root commands: a typed stack
+//! name, then typed globals, then the most specific `Desired`, then Docker discovery.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -102,20 +14,14 @@ use crate::ui::{self, fail};
 
 pub enum Context {
     Project(Box<Project>),
-    /// More than one declaration answers this directory equally well.
     Several(Several),
     Workspace(Box<Workspace>),
     Outside,
 }
 
-/// How a command that acts on ONE stack settles `Context::Several`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Choose {
-    /// Ask in a terminal. Without one, or when the question is dismissed,
-    /// refuse and list the named commands.
     Ask,
-    /// Always refuse and list the named commands. For a command that
-    /// removes something: the name is typed, never taken from an Enter key.
     Named,
 }
 
@@ -126,10 +32,6 @@ struct Candidate {
     score: usize,
 }
 
-/// Locate the context for one of Ulak's own root commands.
-///
-/// `stack` is the name typed after the command, if any. It outranks every
-/// other rung; see the module header.
 pub fn locate(
     globals: &[String],
     command: &str,
@@ -153,16 +55,12 @@ pub fn locate(
         if candidates.len() > 1 {
             return Ok(Context::Several(Several::new(cwd, candidates)));
         }
-        // `best` came from this vector and `retain` keeps every row with
-        // that score, so this branch has exactly one element.
         let candidate = candidates.remove(0);
         return adopt(&candidate.desired, candidate.rebuilt)
             .map(|project| Context::Project(Box::new(project)));
     }
 
-    // Build Docker's discovered answer without activating its audit trail.
-    // A nearer Ulak config may still veto it: activating first would bind the
-    // process-wide OnceLock to the ancestor this command is about to reject.
+    // Capture without activating the audit trail: a nearer Ulak config may still veto this answer.
     match Invocation::capture(&[]) {
         Ok(inv) => {
             let project = Project::locate_from(inv)?;
@@ -178,7 +76,6 @@ pub fn locate(
     }
 }
 
-/// The project-only half used by commands that have no workspace form.
 pub fn project(
     globals: &[String],
     command: &str,
@@ -208,22 +105,14 @@ pub fn project(
     }
 }
 
-/// How the pasteable commands this process prints are spelled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Spelling {
-    /// By stack name, or the shortest globals that read back in this shell.
     Short,
-    /// `--raw`: every selector absolute and no stack names, the spelling
-    /// that reads the same from any directory without a declaration to
-    /// look up. Long, so it is asked for rather than shown by default.
     Raw,
 }
 
 static SPELLING: OnceLock<Spelling> = OnceLock::new();
 
-/// Spell every command this process prints in full. Set once, by `main`,
-/// for `--raw`. Tests call the `_in` renderers instead: a process-wide
-/// switch set by one test would leak into every test beside it.
 pub fn spell_raw() {
     SPELLING.get_or_init(|| Spelling::Raw);
 }
@@ -232,15 +121,6 @@ pub fn spelling() -> Spelling {
     SPELLING.get().copied().unwrap_or(Spelling::Short)
 }
 
-/// An exact root command for this invocation, safe to paste into a shell.
-///
-/// By name for a declared project, which reads the same from any
-/// directory: see the module header. A project with no declaration is
-/// only ever rendered by the command a user just typed, so it is spelled
-/// for that shell, never bare: a bare root command would first consult the
-/// declarations and could select a different stack. A pinned project
-/// whose declaration has since been removed keeps the full spelling,
-/// because the service renders those and its text is read elsewhere.
 pub fn root_command(project: &Project, tail: &[&str]) -> String {
     root_command_in(spelling(), project, tail)
 }
@@ -266,10 +146,6 @@ fn root_command_in(spelling: Spelling, project: &Project, tail: &[&str]) -> Stri
     }
 }
 
-/// What to type after a root command to reach one declared stack: its
-/// Compose project name, or `name@destination` when another server in
-/// `catalog` has a stack of the same name. `resolve` reads it back by the
-/// same rule.
 pub(crate) fn selector_in(catalog: &[(String, Desired)], desired: &Desired) -> String {
     let shared = catalog
         .iter()
@@ -291,7 +167,6 @@ fn declared_selector(project: &Project) -> Option<String> {
     Some(selector_in(&catalog, desired))
 }
 
-/// `ulak <command> <selector> <args…>`, shell-quoted.
 fn named_command(command: &str, command_args: &[String], selector: &str) -> String {
     let mut words = vec![
         "ulak".to_string(),
@@ -302,17 +177,10 @@ fn named_command(command: &str, command_args: &[String], selector: &str) -> Stri
     shell_join(&words)
 }
 
-/// An exact Docker Compose command for this invocation, safe to paste from
-/// any directory. For text read later and elsewhere, such as the service's
-/// notes; a line printed into the shell that ran this command uses
-/// `compose_command_here`.
 pub fn compose_command(project: &Project, tail: &[&str]) -> String {
     render_project(&["ulak", "docker", "compose"], project, &words(tail))
 }
 
-/// `compose_command`, spelled for the shell that ran this command: the
-/// shortest globals that read back to the same invocation from its
-/// directory and environment (`here_globals_in`).
 pub fn compose_command_here(project: &Project, tail: &[&str]) -> String {
     if spelling() == Spelling::Raw {
         return compose_command(project, tail);
@@ -326,10 +194,6 @@ pub fn compose_command_here(project: &Project, tail: &[&str]) -> String {
     )
 }
 
-/// `compose_command_here` for a known resolved identity over the selected
-/// files. The server model, historical lifecycle state or Docker labels may
-/// know `-p` more precisely than today's local inputs; spelling it here
-/// keeps that answer attached to the invocation that can act on it.
 pub fn compose_command_here_as(project: &Project, identity: &str, tail: &[&str]) -> String {
     if spelling() == Spelling::Raw {
         let line = render(
@@ -353,17 +217,10 @@ fn words(tail: &[&str]) -> Vec<String> {
     tail.iter().map(|word| (*word).to_string()).collect()
 }
 
-/// Say once, here, that a declaration outranks a later config edit.
-///
-/// ONE caller, `adopt`, where every way of choosing a declaration for a
-/// root command ends: by scope, by name or from the picker. `init` passes
-/// through here too and addresses no server, so the headline is about the
-/// checkout, not about "this command".
 fn warn_on_destination_drift(project: &Project) {
     let Ok(destination) = project.destination() else {
         return;
     };
-    // `Unconfigured` is not a disagreement — nothing else claims to know.
     let Some(config::DestinationDrift::Configured(configured)) = destination.drift else {
         return;
     };
@@ -376,8 +233,6 @@ fn warn_on_destination_drift(project: &Project) {
     }
 }
 
-/// The words, apart from the printing: headline first, then the dim lines
-/// under it. Built here so a test can read them without a tty.
 fn drift_lines(pinned: &str, configured: &str) -> Vec<String> {
     vec![
         format!(
@@ -388,15 +243,6 @@ fn drift_lines(pinned: &str, configured: &str) -> Vec<String> {
     ]
 }
 
-/// The retirement step an SSH failure owes when a declaration made on this
-/// machine is what sent the command to that server.
-///
-/// `ssh.rs` holds a destination string and nothing else, so it cannot know
-/// that the host it failed to reach is one a declaration pins rather than
-/// one the user typed today. Without this, its `exit 255` offers "check the
-/// connection by hand" and "add it to ~/.ssh/config" — both dead ends for a
-/// server that has been destroyed, which is exactly the pair the reported
-/// bug ended on.
 pub(crate) fn retirement_step(destination: &str) -> Option<String> {
     intent::catalog()
         .iter()
@@ -409,20 +255,11 @@ pub(crate) fn retirement_step(destination: &str) -> Option<String> {
         })
 }
 
-/// The exact command that retires a declaration whose server is gone.
 pub(crate) fn forget_command(destination: &str) -> String {
     format!("ulak clean --forget-destination {}", sh_quote(destination))
 }
 
-/// The same command, spelled so it reaches a server the config no longer
-/// names. `render` emits only Compose globals — never a host — so a pasted
-/// command binds to whatever the config says now, which for a drifted
-/// checkout is a DIFFERENT Docker stack than the one the line describes.
-///
-/// `env VAR=… cmd` rather than the bare `VAR=… cmd`: Ulak ships fish
-/// completions, and fish rejects the bare form outright, which would turn
-/// every aimed line into a dead end there. `env` reads the same in sh,
-/// bash, zsh and fish.
+/// `env VAR=… cmd`, never bare `VAR=… cmd`: fish rejects the bare form.
 pub(crate) fn aimed_at(destination: &str, command: &str) -> String {
     match config::env_var_for("host") {
         Some(var) => format!("env {var}={} {command}", sh_quote(destination)),
@@ -430,19 +267,10 @@ pub(crate) fn aimed_at(destination: &str, command: &str) -> String {
     }
 }
 
-/// Aim one rendered line when this project's config has drifted from its
-/// pin. `Unconfigured` counts: the config names nothing, so an unaimed
-/// paste would refuse with "no server is configured" and offer to edit a
-/// file — one more dead end for the checkout this exists for.
-///
-/// Otherwise a `--host` typed for this command travels with the line: the
-/// server it names is part of what this command addressed, and no file the
-/// paste would read records it.
 fn aim_for(project: &Project, line: String) -> String {
     aim_in(project, line, typed_flags())
 }
 
-/// The root flags typed for this process that a rendered line repeats.
 fn typed_flags() -> config::Typed<'static> {
     config::Typed {
         host: config::host_flag(),
@@ -450,8 +278,6 @@ fn typed_flags() -> config::Typed<'static> {
     }
 }
 
-/// `ulak --server-profile <NAME> …` for a typed profile; the line as it was
-/// otherwise. Right after `ulak`, the same slot `--host` takes.
 fn with_profile(line: String, typed_profile: Option<&str>) -> String {
     match (typed_profile, line.strip_prefix("ulak ")) {
         (Some(name), Some(rest)) => format!(
@@ -463,12 +289,7 @@ fn with_profile(line: String, typed_profile: Option<&str>) -> String {
     }
 }
 
-/// `aim_for` with the typed flags as an argument, so tests never set the
-/// process-wide ones. Never `--host` beside the aim: it outranks
-/// `ULAK_HOST`, so the flag would undo it. A profile may: one naming
-/// another server than the declaration is refused before any line is
-/// rendered (`typed_host_disagrees`), so beside the aim it names the
-/// declared server or none, and keeps its other settings.
+/// Never `--host` beside the aim: it outranks `ULAK_HOST` and would undo it.
 fn aim_in(project: &Project, line: String, typed: config::Typed<'_>) -> String {
     let line = match (project.destination(), typed.host) {
         (Ok(destination), _) if destination.drift.is_some() => {
@@ -483,17 +304,6 @@ fn aim_in(project: &Project, line: String, typed: config::Typed<'_>) -> String {
     with_profile(line, typed.profile)
 }
 
-/// A typed `--host` that names another server than the declaration chosen
-/// for this command. A declaration outranks the config cascade, and the
-/// flag is its top layer; addressing the pin anyway would quietly ignore
-/// what was typed, and addressing the flag would move a declared stack.
-///
-/// A typed `--server-profile` that names a server is judged the same way,
-/// unless `--host` was typed too and is the one judged. Read from the
-/// profile's definition, not the merged host: a profile naming another
-/// server is set aside for a declared stack (`config::load_layers_for_stack`),
-/// and that must not let a typed choice pass unremarked. `ULAK_PROFILE` is
-/// a standing answer like `ULAK_HOST`, so it is set aside, never refused.
 fn typed_host_disagrees(project: &Project, typed: config::Typed<'_>) -> Option<anyhow::Error> {
     let pin = project.stack_pin.as_ref()?;
     let pinned = &pin.destination;
@@ -506,9 +316,6 @@ fn typed_host_disagrees(project: &Project, typed: config::Typed<'_>) -> Option<a
         (None, Some(name)) => (
             project.config.profiles.get(name)?.host()?,
             format!("{} {name}", config::PROFILE_FLAG_NAME),
-            // Not "override its host": its sync and forward settings
-            // belong to the server it names, so a profile moved to the
-            // pin is set aside (`config::load_layers_for_stack`).
             format!(
                 "drop {} {name}; its sync and forward settings belong to the server it names",
                 config::PROFILE_FLAG_NAME,
@@ -537,8 +344,6 @@ fn typed_host_disagrees(project: &Project, typed: config::Typed<'_>) -> Option<a
     )
 }
 
-/// What this directory's bare root commands would address, for a report
-/// that must not select among them.
 pub(crate) fn declared_here() -> Vec<(String, String)> {
     let Ok(cwd) = std::env::current_dir().and_then(|cwd| cwd.canonicalize()) else {
         return Vec::new();
@@ -553,19 +358,6 @@ pub(crate) fn declared_here() -> Vec<(String, String)> {
     out
 }
 
-/// Every declaration made from this directory or a directory it scopes,
-/// WITHOUT rebuilding its Compose invocation.
-///
-/// `declared_candidates` rebuilds each declaration through `Invocation`,
-/// which is right for a command about to act on a stack — and wrong for the
-/// one command whose whole point is a server that is gone: by then the old
-/// `-f` file may be gone too, and a declaration that cannot rebuild was
-/// silently dropped, so the offline escape answered "nothing declared" and
-/// offered itself again. Only the two fields a retirement needs are read,
-/// and both are checked before anything is done with them: the workspace
-/// id names a lock file, so it must be the hex token `WorkspaceKey` mints
-/// and nothing that could be a path; the destination must be one `config`
-/// would have accepted.
 fn declarations_in_scope(cwd: &Path, boundary: Option<&Path>) -> Vec<intent::Desired> {
     intent::catalog()
         .into_iter()
@@ -574,48 +366,24 @@ fn declarations_in_scope(cwd: &Path, boundary: Option<&Path>) -> Vec<intent::Des
         .collect()
 }
 
-/// The two fields an offline retirement acts on, checked before anything
-/// is done with them: the workspace id names a lock file, so it must be the
-/// hex token `WorkspaceKey` mints and nothing that could be a path; the
-/// destination must be one `config` would have accepted.
+/// The workspace id names a lock file, so it must be a `WorkspaceKey` hex token, never a path.
 fn retirable(desired: &intent::Desired) -> bool {
     !desired.workspace_id.is_empty()
         && desired.workspace_id.chars().all(|c| c.is_ascii_hexdigit())
         && config::validate_ssh_dest(&desired.destination).is_ok()
 }
 
-/// Whether a declaration made from `declared_from` belongs to a command
-/// typed in `cwd`: inside the same Ulak workspace, and in scope by
-/// `scope_of`.
 fn in_scope(cwd: &Path, boundary: Option<&Path>, declared_from: &Path) -> bool {
     (boundary.is_none() || config::workspace_home(declared_from).as_deref() == boundary)
         && scope_of(cwd, boundary, declared_from).is_some()
 }
 
-/// The sync workspaces whose declarations on `destination` a root command
-/// typed here may retire.
-///
-/// Selection by DESTINATION, deliberately, and never by today's config: the
-/// whole point is to reach a declaration whose server no config layer names
-/// any more. Nor by Docker discovery — a discovered project answers "where
-/// does my work go", and the question here is "what did this checkout leave
-/// on that server". Nor through a rebuilt invocation — see
-/// `declarations_in_scope`.
-///
-/// Several, when one directory declared the same server through different
-/// first `-f` files, since the sync workspace follows that file. A
-/// retirement by destination owes them all in one go: refusing and pointing
-/// at "the checkout that declared it" pointed straight back at this very
-/// directory, which is a dead end wearing a next step.
 pub(crate) fn declared_on(destination: &str) -> Result<Vec<String>> {
     let cwd = current_dir()?;
     let boundary = config::workspace_home(&cwd);
     let declared = declarations_in_scope(&cwd, boundary.as_deref());
-    // No best-score filter: `retire_declarations` is keyed by workspace and
-    // destination, so every match in one workspace asks for the same
-    // removal. Keeping only the deepest scope would leave a second
-    // declaration on the same dead server behind, under a receipt that said
-    // everything was retired.
+    // No best-score filter: keeping only the deepest scope would leave a declaration on the
+    // same dead server behind.
     let mut workspaces: Vec<String> = declared
         .iter()
         .filter(|desired| desired.destination == destination)
@@ -630,8 +398,6 @@ pub(crate) fn declared_on(destination: &str) -> Result<Vec<String>> {
     Ok(workspaces)
 }
 
-/// Nothing here was declared on that server — say what WAS, so a mistyped
-/// host is not handed another dead end.
 fn nothing_declared_on(
     destination: &str,
     cwd: &Path,
@@ -660,9 +426,6 @@ fn nothing_declared_on(
             ));
         }
     }
-    // The ssh failure that pointed here reads the whole machine's catalog,
-    // so the declaration may belong to another checkout: name the directory
-    // it was made from, or the hint would end in this refusal.
     let mut elsewhere: Vec<String> = intent::catalog()
         .into_iter()
         .filter(|(_, desired)| desired.destination == destination)
@@ -687,21 +450,10 @@ fn nothing_declared_on(
     error.into_err()
 }
 
-/// The command that retires one server's declarations machine-wide.
 pub(crate) fn forget_all_command(destination: &str) -> String {
     format!("{} --all", forget_command(destination))
 }
 
-/// Every declaration on `destination` this machine holds, whichever
-/// checkout made it and whether or not that checkout still exists —
-/// `clean --forget-destination <HOST> --all`. Keyed by stack id, sorted by
-/// identity and then the declaring directory, which is the order it is
-/// listed in.
-///
-/// Selection by destination for the reasons `declared_on` gives, minus its
-/// directory scope: the user destroyed a box that several projects and
-/// worktrees used, and walking to each of them — some already deleted —
-/// is the chore this exists to end.
 pub(crate) fn declared_anywhere_on(destination: &str) -> Result<Vec<(String, intent::Desired)>> {
     let catalog = intent::catalog();
     let found = on_destination(&catalog, destination);
@@ -711,7 +463,6 @@ pub(crate) fn declared_anywhere_on(destination: &str) -> Result<Vec<(String, int
     Ok(found)
 }
 
-/// `declared_anywhere_on`'s selection, apart from the catalog read.
 fn on_destination(
     catalog: &[(String, intent::Desired)],
     destination: &str,
@@ -725,8 +476,6 @@ fn on_destination(
     found
 }
 
-/// Nothing on this machine was declared on that server: a typo, or a
-/// teardown that already ran. Say which servers ARE declared.
 fn nothing_declared_anywhere(
     destination: &str,
     catalog: &[(String, intent::Desired)],
@@ -744,20 +493,13 @@ fn nothing_declared_anywhere(
             .now("this machine has declared no stack at all, so there is nothing to retire")
             .into_err();
     }
-    // One line with the server left to fill in, never one runnable line
-    // per server: most of those are alive and in use, and a teardown script
-    // that mistyped a name would otherwise be handed the command that
-    // retires a healthy server's stacks machine-wide.
+    // Never a runnable line per server: most are alive, and a typo would retire a healthy one.
     error
         .now(format!("declared on: {}", known.join(", ")))
         .now("retire one of those instead: ulak clean --forget-destination <server> --all")
         .into_err()
 }
 
-/// How many declarations still name `destination`, counted from the
-/// catalog as it is now — what `--forget-destination <HOST> --all` checks
-/// before it says the server is declared nowhere. Every one counts, even
-/// one `retirable` would refuse to act on: it is still declared.
 pub(crate) fn still_declared_on(destination: &str) -> usize {
     declared_on_count(&intent::catalog(), destination)
 }
@@ -769,16 +511,12 @@ fn declared_on_count(catalog: &[(String, intent::Desired)], destination: &str) -
         .count()
 }
 
-/// A declaration whose checkout is gone from this machine, and the first
-/// path that went (`Desired::gone`).
 pub(crate) struct Gone {
     pub stack_id: String,
     pub desired: intent::Desired,
     pub missing: PathBuf,
 }
 
-/// Every declaration on this machine whose checkout or Compose file no
-/// longer exists — `clean --prune`. Sorted by identity, then server.
 pub(crate) fn declared_but_gone() -> Vec<Gone> {
     gone_from(intent::catalog())
 }
@@ -827,17 +565,11 @@ fn declared_candidates(cwd: &Path, boundary: Option<&Path>) -> Vec<Candidate> {
     out
 }
 
-/// More deeply nested declaration scopes win. `Invocation::cwd` owns the
-/// scope because that is where the declaration was made; `project_dir` is
-/// only Compose's relative-path base and may be a broad shared ancestor.
-/// A command above a declaration but still inside its Ulak workspace may use
-/// a sole descendant; a child may never drift sideways into a sibling.
+/// Scope comes from `Invocation::cwd`, not `project_dir`, which may be a broad shared ancestor.
 fn scope_score(cwd: &Path, boundary: Option<&Path>, inv: &Invocation) -> Option<usize> {
     scope_of(cwd, boundary, &inv.cwd)
 }
 
-/// The same rule over the directory a declaration was made from, for the
-/// one caller that has no rebuilt invocation to read it from.
 fn scope_of(cwd: &Path, boundary: Option<&Path>, declared_from: &Path) -> Option<usize> {
     if cwd.starts_with(declared_from) {
         return Some(declared_from.components().count());
@@ -846,8 +578,6 @@ fn scope_of(cwd: &Path, boundary: Option<&Path>, declared_from: &Path) -> Option
     (cwd.starts_with(boundary) && declared_from.starts_with(cwd)).then_some(0)
 }
 
-/// Turn the chosen declaration into the project a root command runs on.
-/// Every way of choosing one ends here, so the drift warning speaks once.
 fn adopt(desired: &Desired, rebuilt: Rebuilt) -> Result<Project> {
     let project = desired.project_from_rebuilt(rebuilt)?;
     if let Some(refused) = typed_host_disagrees(&project, typed_flags()) {
@@ -865,9 +595,6 @@ fn current_dir() -> Result<PathBuf> {
         .context("cannot canonicalize current directory")
 }
 
-// ─── a stack by name ─────────────────────────────────────────────────
-
-/// The declaration a typed stack name selects, from any directory.
 fn named(
     globals: &[String],
     command: &str,
@@ -906,16 +633,6 @@ fn named(
     adopt(desired, rebuilt)
 }
 
-/// A named stack whose checkout cannot be read any more. The rebuild's own
-/// reason names a path relative to a directory the user never typed, or
-/// none at all, and the fallback step was `ulak doctor`, which meets the
-/// same wall. Say which stack and where it was declared from, and keep
-/// whatever steps the reason did have.
-///
-/// A moved checkout is a new workspace. A live stack is declared again from
-/// there, so the service follows it; an idle one is only run from there.
-/// `clean` gets neither: from the new place it would address the new,
-/// empty workspace and report the old one gone.
 fn unreadable(
     desired: &Desired,
     error: anyhow::Error,
@@ -953,13 +670,7 @@ fn unreadable(
     wrapped.into_err()
 }
 
-/// Read a typed `name` or `name@destination` back against the catalog, by
-/// the rule `selector_in` writes it with.
-///
-/// Split at the FIRST `@`: a Compose project name cannot contain one, and a
-/// destination such as `deploy@10.0.0.1` may. A name two servers share is
-/// settled by the checkout it is typed in, when exactly one of them was
-/// declared there; anywhere else it needs its server.
+/// Split at the first `@`: a project name cannot contain one, and a destination may.
 fn resolve<'a>(
     catalog: &'a [(String, Desired)],
     spec: &str,
@@ -1035,7 +746,6 @@ fn resolve<'a>(
     Err(unknown(catalog, name, cwd, boundary, command, command_args))
 }
 
-/// No declaration has that name: offer the near miss, then what exists.
 fn unknown(
     catalog: &[(String, Desired)],
     name: &str,
@@ -1086,10 +796,6 @@ fn unknown(
     error.into_err()
 }
 
-/// The one declared name `typed` most likely meant: the only name it
-/// begins, else the only name nearest it within a few edits. Over NAMES,
-/// not declarations: a name two servers share is one answer, and judged
-/// per declaration it tied with itself and suggested nothing.
 fn closest<'a>(typed: &str, names: &[&'a str]) -> Option<&'a str> {
     let mut prefixed = names.iter().filter(|name| name.starts_with(typed));
     if let (Some(only), None) = (prefixed.next(), prefixed.next()) {
@@ -1109,9 +815,6 @@ fn closest<'a>(typed: &str, names: &[&'a str]) -> Option<&'a str> {
     }
 }
 
-/// How to type a declared `name` so `resolve` selects it from here: the
-/// name alone when it is one declaration, or the one declared in this
-/// checkout; once per server otherwise.
 fn spelled(
     catalog: &[(String, Desired)],
     name: &str,
@@ -1136,7 +839,6 @@ fn spelled(
         .collect()
 }
 
-/// Levenshtein distance, over chars.
 fn edits(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
     let mut row: Vec<usize> = (0..=b.len()).collect();
@@ -1154,7 +856,6 @@ fn edits(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
-/// A list a refusal can print on one line, however many stacks there are.
 fn some_of(names: &[String]) -> String {
     const SHOWN: usize = 8;
     if names.len() <= SHOWN {
@@ -1167,42 +868,31 @@ fn some_of(names: &[String]) -> String {
     )
 }
 
-// ─── several declarations here ───────────────────────────────────────
-
-/// Every declaration that answers this directory equally well.
 pub struct Several {
     cwd: PathBuf,
-    /// Sorted by name, then server, so every listing reads the same.
     candidates: Vec<Candidate>,
-    /// Read once, so every selector is spelled against the same catalog.
     catalog: Vec<(String, Desired)>,
 }
 
-/// One of them, as a listing shows it.
 pub struct Listed<'a> {
     pub stack_id: &'a str,
     pub desired: &'a Desired,
-    /// What to type after a root command to reach it.
     pub selector: String,
-    /// Its Compose files, relative to this directory when below it.
     pub files: String,
     rebuilt: &'a Rebuilt,
 }
 
 impl Listed<'_> {
-    /// This stack's whole invocation in full, for `--raw`.
     pub fn in_full(&self, tail: &[&str]) -> String {
         in_full(self.desired, self.rebuilt, tail)
     }
 
-    /// Where its sync receipts live: its pinned workspace on its server.
     pub(crate) fn state_key(&self) -> crate::config::WorkspaceStateKey {
         self.rebuilt
             .workspace_key
             .state_key(&self.desired.destination)
     }
 
-    /// The root command that runs `command` on this stack.
     fn spelled(&self, spelling: Spelling, command: &str, command_args: &[String]) -> String {
         match spelling {
             Spelling::Short => named_command(command, command_args, &self.selector),
@@ -1215,10 +905,6 @@ impl Listed<'_> {
     }
 }
 
-/// A declaration's whole invocation in full, for `--raw`. Through the
-/// pinned project, so `render_project` aims it exactly as it would a
-/// chosen declaration: explicit globals select by config, and unaimed, two
-/// choices on different servers would paste into the same stack.
 pub(crate) fn in_full(desired: &Desired, rebuilt: &Rebuilt, tail: &[&str]) -> String {
     let copy = Rebuilt {
         inv: rebuilt.inv.clone(),
@@ -1261,8 +947,6 @@ impl Several {
             .collect()
     }
 
-    /// Settle on one stack the way `how` allows, or refuse with each
-    /// choice spelled as its named command.
     pub fn choose(
         mut self,
         command: &str,
@@ -1284,8 +968,6 @@ impl Several {
         Err(self.refusal(spelling(), command, command_args))
     }
 
-    /// Each choice as its own command. `--raw` prints the old full lines,
-    /// labelled by a shell comment so each still pastes as it stands.
     fn refusal(&self, spelling: Spelling, command: &str, command_args: &[String]) -> anyhow::Error {
         let mut error = fail!(
             "{} stacks are declared here — name the one {}",
@@ -1309,7 +991,6 @@ impl Several {
         error.now(state).into_err()
     }
 
-    /// Where `init` writes when every stack here shares one settings home.
     pub fn config_home(&self) -> Result<PathBuf> {
         let mut homes = Vec::new();
         for candidate in &self.candidates {
@@ -1340,8 +1021,6 @@ impl Several {
     }
 }
 
-/// What a command does with the one stack it needs, completing both
-/// "Which stack …?" and "name the one …".
 fn the_one(command: &str) -> &'static str {
     match command {
         "doctor" => "to check",
@@ -1351,7 +1030,6 @@ fn the_one(command: &str) -> &'static str {
     }
 }
 
-/// The picker's rows: name, state, server and files, in aligned columns.
 fn pick_labels(listed: &[Listed<'_>]) -> Vec<String> {
     let name = listed
         .iter()
@@ -1377,8 +1055,6 @@ fn pick_labels(listed: &[Listed<'_>]) -> Vec<String> {
         .collect()
 }
 
-/// A declaration's Compose files as someone standing in `cwd` would name
-/// them.
 fn files_shown(cwd: &Path, inv: &Invocation) -> String {
     inv.compose_files
         .iter()
@@ -1411,8 +1087,6 @@ fn command_line(command: &str, command_args: &[String]) -> Vec<String> {
     tail
 }
 
-/// Every pasteable command rendered from a project, and therefore the one
-/// site that aims it — see `aim_for`.
 fn render_project(prefix: &[&str], project: &Project, tail: &[String]) -> String {
     aim_for(
         project,
@@ -1432,8 +1106,6 @@ fn render(prefix: &[&str], inv: &Invocation, identity: Option<&str>, tail: &[Str
     shell_join(&words)
 }
 
-/// Every global, absolute: the spelling that reads the same from any
-/// directory.
 fn exact_globals(inv: &Invocation, identity: Option<&str>) -> Vec<String> {
     let mut exact = inv.clone();
     if let Some(identity) = identity {
@@ -1442,19 +1114,12 @@ fn exact_globals(inv: &Invocation, identity: Option<&str>) -> Vec<String> {
     exact.globals_argv()
 }
 
-/// Whether a rendered command may carry no globals at all.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Bare {
-    /// `ulak docker compose …`: argv, environment and discovery are the
-    /// whole of Docker's answer.
     Allowed,
-    /// `ulak <root command>`: without globals, the declarations are
-    /// consulted before discovery.
     Refused,
 }
 
-/// `render`, spelled for the shell that ran this command; see
-/// `here_globals_in`.
 fn render_here(
     prefix: &[&str],
     project: &Project,
@@ -1478,19 +1143,7 @@ fn render_here(
     aim_for(project, shell_join(&words))
 }
 
-/// The shortest globals that `Invocation::capture_in` reads back, from
-/// `cwd` and `env`, to the Compose files, project directory, env files,
-/// profiles and project name of `inv`. Measured rather than reasoned: each
-/// candidate is captured exactly as the pasted line will be, and the full
-/// absolute spelling remains the answer when no shorter one agrees.
-///
-/// `-p` is kept whenever the identity is known. Dropping it could hand the
-/// name to a `name:` inside a Compose file, which this crate never opens.
-///
-/// Only for a line printed into the shell that ran this command, which is
-/// the one place `cwd` and `env` are the reader's. At the filesystem root,
-/// where the service runs, "relative" would mean every path, so the
-/// absolute spelling is used there unconditionally.
+/// `-p` is kept whenever the identity is known: dropping it could hand the name to a `name:`.
 fn here_globals_in(
     cwd: &Path,
     env: std::collections::BTreeMap<String, String>,
@@ -1543,24 +1196,15 @@ fn here_globals_in(
         .unwrap_or(exact)
 }
 
-/// A rendered command for a caller that RUNS it instead of printing it:
-/// `ulak ui` starts `ulak … docker compose up -d` itself. `words[0]` is
-/// `ulak`; `env` is the host variable `aim_for` would prefix.
 pub(crate) struct Spawn {
     pub(crate) env: Option<(&'static str, String)>,
     pub(crate) words: Vec<String>,
 }
 
-/// The spawnable twin of `compose_command`. Same inputs as
-/// `render_project` — every selector, the historical identity, the aim —
-/// so a command the dashboard runs and the one it would tell you to paste
-/// cannot address different stacks. A test pins the two together.
 pub(crate) fn compose_spawn(project: &Project, tail: &[&str]) -> Spawn {
     spawn_for(&["ulak", "docker", "compose"], project, tail)
 }
 
-/// The spawnable twin of `root_command`'s `--raw` spelling: a name would
-/// have to be looked up again in the catalog, these words already aim.
 pub(crate) fn root_spawn(project: &Project, tail: &[&str]) -> Spawn {
     spawn_for(&["ulak"], project, tail)
 }
@@ -1576,8 +1220,6 @@ fn spawn_for(prefix: &[&str], project: &Project, tail: &[&str]) -> Spawn {
     spawn_aimed(project, words, typed_flags())
 }
 
-/// The spawnable twin of `aim_in`: the same choice, as an environment
-/// variable or as `--host` words after `ulak`.
 fn spawn_aimed(project: &Project, mut words: Vec<String>, typed: config::Typed<'_>) -> Spawn {
     let env = match project.destination() {
         Ok(destination) if destination.drift.is_some() => {
@@ -1604,10 +1246,7 @@ fn shell_join(words: &[String]) -> String {
         .iter()
         .enumerate()
         .map(|(at, word)| match word.split_once('=') {
-            // After the program name an `=` is an ordinary byte, and quoting
-            // the whole word printed `'--max-delete=3'`, which reads like a
-            // mistake. Quoting each side keeps the bytes; the first word is
-            // never split, because there `A=b` would be an assignment.
+            // The first word is never split: there `A=b` would be an assignment.
             Some((flag, value)) if at > 0 && !flag.is_empty() => {
                 format!("{}={}", sh_quote(flag), sh_quote(value))
             }
@@ -1621,7 +1260,6 @@ fn shell_join(words: &[String]) -> String {
 mod tests {
     use super::*;
 
-    /// The typed flags with only `--host`.
     fn host(h: &str) -> config::Typed<'_> {
         config::Typed {
             host: Some(h),
@@ -1629,7 +1267,6 @@ mod tests {
         }
     }
 
-    /// The typed flags with only `--server-profile`.
     fn profile(name: &str) -> config::Typed<'_> {
         config::Typed {
             host: None,
@@ -1662,9 +1299,6 @@ mod tests {
         (desired.stack_id(), desired)
     }
 
-    /// `--all` takes one server's declarations from every directory —
-    /// including one that is gone — and never another server's, nor a
-    /// declaration whose workspace id could not name a lock file.
     #[test]
     fn the_machine_wide_selection_is_one_server_from_every_checkout() {
         let catalog = vec![
@@ -1705,16 +1339,12 @@ mod tests {
                 "a mistyped name must not be answered with a runnable machine-wide retirement of {healthy}: {text}"
             );
         }
-        // What the receipt checks before it says "declared nowhere": every
-        // declaration naming the server, the unretirable one included.
         assert_eq!(declared_on_count(&catalog, "dead-box"), 4);
         assert_eq!(declared_on_count(&catalog, "typo-box"), 0);
         let text = ui::flatten(&nothing_declared_anywhere("typo-box", &[]));
         assert!(text.contains("declared no stack at all"), "{text}");
     }
 
-    /// `--prune` selects the declarations whose directory or Compose file
-    /// the filesystem reports missing, and leaves every one it can find.
     #[test]
     fn the_prune_selection_is_exactly_the_declarations_whose_checkout_is_gone() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1742,8 +1372,6 @@ mod tests {
         );
     }
 
-    /// A declaration made at the project root remains the answer below it,
-    /// and a more deeply nested declaration outranks the broad one.
     #[test]
     fn the_most_specific_declared_scope_wins() {
         let broad = inv("/repo", "/repo");
@@ -1762,10 +1390,6 @@ mod tests {
         );
     }
 
-    /// Sharing an Ulak config does not let a declaration in one child catch
-    /// a command typed in its sibling. The Compose project directory may be
-    /// their parent because the first `-f` lives there; it is a path base,
-    /// not evidence that the declaration was made for every child.
     #[test]
     fn a_sibling_is_not_a_declared_scope() {
         let app = inv("/repo/app", "/repo");
@@ -1779,9 +1403,6 @@ mod tests {
         );
     }
 
-    /// The escape must be spelled where the user is stuck, and spelled the
-    /// same everywhere: a host with a space or a quote reaches the shell
-    /// intact, and the last line is the one command that ends the wedge.
     #[test]
     fn the_drift_warning_names_both_servers_and_ends_with_the_retirement() {
         let lines = drift_lines("dead server", "new-server");
@@ -1798,10 +1419,6 @@ mod tests {
         );
     }
 
-    /// A pasted command re-binds to the config unless the server rides
-    /// along. `ULAK_HOST` is the config table's own variable for `host`,
-    /// read back from the table rather than spelled here twice, and `env`
-    /// carries it into fish as well as sh.
     #[test]
     fn a_command_aimed_at_a_declared_server_carries_it_as_the_host_variable() {
         assert_eq!(
@@ -1818,15 +1435,6 @@ mod tests {
         );
     }
 
-    /// Every rendered command from a pinned project carries the declared
-    /// server once the config has moved — root and Compose forms alike —
-    /// and none does while the two agree. One site renders them all, so
-    /// one test reads them all.
-    ///
-    /// A pinned project WITHOUT a declaration on disk, deliberately: with
-    /// one, root commands are spelled by name and need no aiming (see
-    /// `a_root_command_for_a_declared_stack_is_its_name_with_every_argument`),
-    /// so the identity is unique to this test.
     #[test]
     fn every_command_rendered_from_a_drifted_project_is_aimed_and_none_otherwise() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1861,8 +1469,6 @@ mod tests {
         }
     }
 
-    /// What the dashboard runs is what it would tell you to paste: the
-    /// same words, and the same host aim once the config has drifted.
     #[test]
     fn a_spawned_command_is_the_pasteable_one_word_for_word() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1893,10 +1499,6 @@ mod tests {
         }
     }
 
-    /// A `--host` typed for this command rides along on every line rendered
-    /// from it, right after `ulak`, so a paste reaches the server that was
-    /// checked; beside a drift aim it never appears, because the flag would
-    /// outrank the `ULAK_HOST` that aims the line.
     #[test]
     fn a_typed_host_travels_with_rendered_lines_but_never_beside_an_aim() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1946,12 +1548,6 @@ mod tests {
         assert!(spawned.env.is_some());
     }
 
-    /// A typed `--server-profile` rides along on every rendered line, right
-    /// after `ulak`, the same way `--host` does — beside `--host` when both
-    /// were typed, and beside a drift aim too, because a profile that
-    /// reaches a rendered line names the declared server or none, and
-    /// still carries its other settings.
-    /// The spawn twin makes the same choice.
     #[test]
     fn a_typed_server_profile_travels_with_rendered_lines_even_beside_an_aim() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1981,8 +1577,6 @@ mod tests {
                 "ulak --server-profile gpu --host me@box sync".to_string()
             )
         );
-        // Compose's own `--profile` is a global already inside the line and
-        // is left exactly where it was.
         assert_eq!(
             aim_in(
                 &project,
@@ -2005,8 +1599,6 @@ mod tests {
         );
         assert_eq!(spawned.env, Some(("ULAK_HOST", "dead-server".to_string())));
 
-        // A named line carries the server in its name; the profile still
-        // travels, since it carries that server's other settings.
         assert_eq!(
             with_profile(named_command("sync", &[], "shop"), Some("gpu")),
             "ulak --server-profile gpu sync shop"
@@ -2017,11 +1609,6 @@ mod tests {
         );
     }
 
-    /// A typed profile that names another server than a declaration is
-    /// refused in the profile's own words — read from its definition, since
-    /// the load set it aside for that stack. A typed `--host` is the one
-    /// judged when both were typed; a profile naming no server, or the
-    /// declared one, passes.
     #[test]
     fn a_typed_profile_that_disagrees_with_a_declaration_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2062,9 +1649,6 @@ mod tests {
         assert!(typed_host_disagrees(&project, config::Typed::default()).is_none());
     }
 
-    /// A declaration outranks the cascade, `--host` included; when the two
-    /// name different servers the command is refused with both, never sent
-    /// quietly to either.
     #[test]
     fn a_typed_host_that_disagrees_with_a_declaration_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2095,10 +1679,6 @@ mod tests {
         );
     }
 
-    /// The offline escape must find a declaration whose Compose file is
-    /// gone — that is the checkout it exists for — and must still refuse a
-    /// sibling's, a foreign workspace id that could name a path, and a
-    /// destination `config` would never have accepted.
     #[test]
     fn a_declaration_whose_compose_file_is_gone_is_still_in_scope_to_retire() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2139,9 +1719,6 @@ mod tests {
         );
     }
 
-    /// The step an ssh failure offers exists only when a declaration on
-    /// this machine names that server: offering it for a host the user
-    /// typed today would send them to retire something that is not there.
     #[test]
     fn the_retirement_step_is_offered_only_for_a_declared_server() {
         let desired = intent::Desired {
@@ -2166,8 +1743,6 @@ mod tests {
         assert_eq!(retirement_step("typed-today"), None);
     }
 
-    /// Suggestions carry every resolved selector in shell-safe form. Leaving
-    /// one out is the dead end this module exists to remove.
     #[test]
     fn an_exact_command_carries_the_whole_invocation() {
         let mut invocation = inv("/repo with space", "/repo with space");
@@ -2189,8 +1764,6 @@ mod tests {
         );
     }
 
-    // ─── a stack by name, several here, and spelling for this shell ────
-
     fn declared(identity: &str, destination: &str, cwd: &str, live: bool) -> Desired {
         Desired {
             schema: intent::SCHEMA,
@@ -2210,7 +1783,6 @@ mod tests {
         entries.iter().map(|d| (d.stack_id(), d.clone())).collect()
     }
 
-    /// The message and every "now" line, as a user reads them.
     fn said(error: &anyhow::Error) -> String {
         let fail = error
             .downcast_ref::<ui::Fail>()
@@ -2223,8 +1795,6 @@ mod tests {
             .map(|(_, desired)| format!("{}@{}", desired.identity, desired.destination))
     }
 
-    /// The name is the whole selector when no other server shares it, and
-    /// it reaches a stack declared from any directory.
     #[test]
     fn a_name_alone_selects_the_only_stack_of_that_name_from_anywhere() {
         let catalog = catalog_of(&[
@@ -2243,9 +1813,6 @@ mod tests {
         );
     }
 
-    /// Two servers with a stack of one name: the checkout it is typed in
-    /// settles it when exactly one was declared there; anywhere else both
-    /// spelled choices are offered and neither is guessed.
     #[test]
     fn a_name_two_servers_share_is_settled_by_the_checkout_or_by_its_server() {
         let catalog = catalog_of(&[
@@ -2270,7 +1837,6 @@ mod tests {
         );
     }
 
-    /// A Compose project name cannot hold `@`, and a destination may.
     #[test]
     fn a_name_is_split_at_the_first_at_sign_so_the_server_keeps_its_user() {
         let catalog = catalog_of(&[
@@ -2283,8 +1849,6 @@ mod tests {
         );
     }
 
-    /// A typo is answered with the name it most plausibly meant, spelled
-    /// as the whole command with every argument, then with what exists.
     #[test]
     fn an_unknown_name_offers_the_near_miss_and_what_is_declared() {
         let catalog = catalog_of(&[
@@ -2307,8 +1871,6 @@ mod tests {
             "{refused}"
         );
 
-        // Typed inside a checkout, the list narrows to what was declared
-        // there.
         let refused = said(&resolved(&catalog, "nope", "/code/shop").unwrap_err());
         assert!(
             refused.contains("declared here: shop, shop-test"),
@@ -2337,9 +1899,6 @@ mod tests {
         );
     }
 
-    /// A name chosen from anywhere can point at a checkout that has since
-    /// moved. The bare rebuild error named no stack, and its fallback step,
-    /// `ulak doctor`, hit the same wall again.
     #[test]
     fn a_named_stack_whose_checkout_is_gone_says_where_it_was_declared() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2365,8 +1924,6 @@ mod tests {
         assert!(refused.contains("ulak status"), "{refused}");
         assert!(!refused.contains("ulak doctor"), "{refused}");
 
-        // Idle stays idle: it is only run from the new place, and never
-        // cleaned from there, where the workspace is a different one.
         let idle = declared("blog", "devbox", gone, false);
         let refused = refusal(&idle, "sync");
         assert!(
@@ -2377,8 +1934,6 @@ mod tests {
         let refused = refusal(&idle, "clean");
         assert!(!refused.contains("cd into it"), "{refused}");
 
-        // The checkout is there but its file is not: the reason and its
-        // own step survive under the stack's name.
         let mut missing_file = declared("shop-test", "devbox", tmp.path().to_str().unwrap(), false);
         missing_file.argv_globals = vec!["-f".into(), "compose.test.yaml".into()];
         let refused = refusal(&missing_file, "status");
@@ -2405,7 +1960,6 @@ mod tests {
         }
     }
 
-    /// Typed flags and a typed name are two answers to one question.
     #[test]
     fn a_name_and_compose_flags_together_are_refused_with_each_way_alone() {
         let globals = ["-f".to_string(), "compose.dev.yaml".to_string()];
@@ -2446,8 +2000,6 @@ mod tests {
         assert_eq!(edits("", "abc"), 3);
     }
 
-    /// A name two servers share is still one near miss. Judged per
-    /// declaration it tied with itself, and `apii` suggested nothing.
     #[test]
     fn a_near_miss_two_servers_share_is_spelled_to_resolve_from_here() {
         let catalog = catalog_of(&[
@@ -2464,7 +2016,6 @@ mod tests {
             )
         };
 
-        // The checkout settles which server, so the name alone resolves.
         let here = refused("/code/api");
         assert!(
             here.contains("did you mean: ulak sync api --dry-run"),
@@ -2472,7 +2023,6 @@ mod tests {
         );
         assert!(!here.contains("or: "), "{here}");
 
-        // Anywhere else it takes the server, once for each.
         let elsewhere = refused("/");
         assert!(
             elsewhere.contains("did you mean: ulak sync api@devbox --dry-run")
@@ -2514,10 +2064,6 @@ mod tests {
         }
     }
 
-    /// The refusal that replaced a screen of absolute `-f`,
-    /// `--project-directory` and `# comment` lines: one short command per
-    /// stack, each carrying every argument typed, so a `--dry-run` stays a
-    /// dry run. Without a terminal, `Choose::Ask` ends here too.
     #[test]
     fn several_stacks_here_are_refused_with_one_short_named_command_each() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2565,9 +2111,6 @@ mod tests {
         );
     }
 
-    /// `--raw` keeps the old full lines on request: every selector
-    /// absolute, every typed argument, and a `#` label so each line still
-    /// pastes as it stands.
     #[test]
     fn several_stacks_refused_raw_spell_each_invocation_in_full() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2611,9 +2154,6 @@ mod tests {
         );
     }
 
-    /// A declared project's next steps are its name: the same line from
-    /// every directory, and drift-proof without `env ULAK_HOST=`, since the
-    /// name selects the declaration and the declaration pins the server.
     #[test]
     fn a_root_command_for_a_declared_stack_is_its_name_with_every_argument() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2638,8 +2178,6 @@ mod tests {
             format!("ulak doctor {identity}")
         );
 
-        // `--raw` names no stack: the files, name and directory in full,
-        // aimed at the declared server because the config has moved on.
         let raw = root_command_in(Spelling::Raw, &project, &["sync", "--max-delete=3"]);
         assert!(
             raw.starts_with(&format!("env ULAK_HOST={server} ulak -f "))
@@ -2660,8 +2198,6 @@ mod tests {
         here_globals_in(cwd, std::collections::BTreeMap::new(), inv, identity, bare).join(" ")
     }
 
-    /// Each hint is the shortest line that reads back, from where the user
-    /// stands, to the exact stack: measured by capturing it, never assumed.
     #[test]
     fn a_line_for_this_shell_is_the_shortest_spelling_that_reads_back() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2671,14 +2207,11 @@ mod tests {
         std::fs::write(app.join("compose.yaml"), "services: {}\n").unwrap();
         std::fs::write(app.join("compose.test.yaml"), "services: {}\n").unwrap();
 
-        // Discovery already finds the default file: only the name is said.
         let default = captured(&app, &[]);
         assert_eq!(here(&app, &default, Some("shop"), Bare::Allowed), "-p shop");
         assert_eq!(here(&app, &default, None, Bare::Allowed), "");
-        // A root command never goes bare: declarations come first there.
         assert_eq!(here(&app, &default, None, Bare::Refused), "-f compose.yaml");
 
-        // A second file is named, relative to where the user stands.
         let test = captured(&app, &["-f", "compose.test.yaml"]);
         assert_eq!(
             here(&app, &test, Some("shop-test"), Bare::Allowed),
@@ -2689,9 +2222,6 @@ mod tests {
             "-f app/compose.test.yaml -p shop-test"
         );
 
-        // From an unrelated directory the path is absolute, and the
-        // project directory still goes unsaid because it is Docker's own
-        // default for that file.
         let away = tempfile::tempdir().unwrap();
         let file = app.join("compose.test.yaml");
         assert_eq!(
@@ -2699,7 +2229,6 @@ mod tests {
             format!("-f {} -p shop-test", file.display())
         );
 
-        // A project directory that is not the default is kept.
         let moved = captured(
             &app,
             &["-f", "compose.test.yaml", "--project-directory", ".."],
@@ -2712,17 +2241,12 @@ mod tests {
             )
         );
 
-        // At the filesystem root, where the service runs, nothing is
-        // relative: its text is read later, from anywhere.
         assert_eq!(
             here(Path::new("/"), &test, Some("shop-test"), Bare::Allowed),
             exact_globals(&test, Some("shop-test")).join(" ")
         );
     }
 
-    /// The environment of the shell is part of what a paste reads: a
-    /// `COMPOSE_FILE` there would turn the bare form into another project,
-    /// so the files are spelled.
     #[test]
     fn a_compose_file_in_this_shells_environment_keeps_the_files_spelled() {
         let tmp = tempfile::tempdir().unwrap();

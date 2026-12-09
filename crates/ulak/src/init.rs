@@ -1,9 +1,4 @@
-//! `ulak init [host]` — create an Ulak project config.
-//!
-//! A hand-written `ulak.toml` is equally valid; init is only a convenient
-//! local scaffolder. When init was given a Compose invocation, its doctor
-//! next step repeats that invocation because no stack declaration exists yet
-//! to recover it from.
+//! `ulak init [host]`: create an Ulak project config.
 
 use std::io::IsTerminal;
 use std::path::Path;
@@ -14,17 +9,12 @@ use crate::config::{self, PROJECT_CONFIG};
 use crate::ui::{self, fail};
 
 pub fn run(host_arg: Option<String>, globals: &[String]) -> Result<()> {
-    // Compose is optional. When it is present, its project directory is
-    // the natural home for ulak.toml; otherwise the current workspace
-    // (or simply cwd) is enough to start using daemon-only commands.
     let command_args = host_arg.iter().cloned().collect::<Vec<_>>();
     let (root, doctor) = match crate::management::locate(globals, "init", &command_args, None)? {
         crate::management::Context::Project(project) => {
             let doctor = crate::management::root_command(&project, &["doctor"]);
             (project.config_home, Some(doctor))
         }
-        // Bare `ulak doctor` is the right next step here: it asks which
-        // of the stacks to check.
         crate::management::Context::Several(several) => {
             (several.config_home()?, Some("ulak doctor".to_string()))
         }
@@ -152,25 +142,8 @@ auto = true
     Ok(())
 }
 
-/// Ulak being on this machine is what gives this machine a global
-/// config.
-///
-/// `[service]` is read from this layer ALONE, so until the file existed
-/// the only way to turn the background service off was an environment
-/// variable that does not survive the shell — an off switch that lived in
-/// a file nobody was told to create. `agent::ensure` already makes the
-/// same bargain one line further down, for the same reason: `cargo
-/// install` and Homebrew have no post-install hook, so the first run of
-/// the binary is the moment we have.
-///
-/// Gated on a terminal, exactly as `agent::ensure` is: this writes into
-/// the user's home directory, and doing that where nobody can read the
-/// sentence explaining it would be a surprise. A test, a CI job and a
-/// container therefore cannot grow a `$HOME` file through ulak by
-/// construction rather than by convention.
-///
-/// Failing to write it is not worth failing a command over. The user
-/// typed `up`, not `init`.
+// Gated on a terminal, like `agent::ensure`: nothing is written into a home directory where
+// nobody can read why.
 pub fn ensure_global() {
     if !std::io::stderr().is_terminal() {
         return;
@@ -195,15 +168,7 @@ pub fn ensure_global() {
     }
 }
 
-/// Every line commented, unlike the project template, and that difference
-/// is the whole licence for writing this file uninvited: a config nobody
-/// asked for must not change what ulak does by existing. Uncommenting is
-/// the user's act. `[service] notify` is deliberately absent — it is
-/// parsed but unread, and a template that advertises it would be
-/// inventory that lies.
-///
-/// Returns whether it wrote. A file that is already there is the user's
-/// and is never touched.
+// Every line commented: a config nobody asked for must not change what ulak does by existing.
 fn write_global_layer(path: &Path) -> Result<bool> {
     if path.exists() {
         return Ok(false);
@@ -267,8 +232,6 @@ fn write_global_layer(path: &Path) -> Result<bool> {
 #[profiles.gpu]
 #host = \"me@gpu-box\"
 ";
-    // 0600 for `invocation::write_private`'s reason: ulak wrote it into
-    // someone's home, and a host line names an account.
     crate::invocation::write_private(path, text.as_bytes())
         .with_context(|| format!("cannot write {}", path.display()))?;
     Ok(true)
@@ -321,11 +284,6 @@ mod tests {
         );
     }
 
-    /// The whole licence for writing this file uninvited is that it
-    /// changes nothing. Compared as complete Debug renderings rather than
-    /// field by field: `Config` has no `PartialEq`, and a hand-listed set
-    /// of fields stops covering the template the day a setting joins it —
-    /// the shape of green-over-nothing this repo keeps paying for.
     #[test]
     fn the_global_template_resolves_to_exactly_the_built_in_defaults() {
         let tmp = tempfile::tempdir().unwrap();
@@ -350,8 +308,6 @@ mod tests {
         );
     }
 
-    /// The commented remap examples are what a user uncomments, so each
-    /// one, uncommented, must load as the map it describes.
     #[test]
     fn the_remap_examples_load_once_uncommented() {
         let tmp = tempfile::tempdir().unwrap();
@@ -384,8 +340,6 @@ mod tests {
         }
     }
 
-    /// The commented `extra` and `reverse` examples, uncommented, load as
-    /// the lists they describe, in the `BIND:TARGET` order each one names.
     #[test]
     fn the_port_list_examples_load_once_uncommented() {
         let tmp = tempfile::tempdir().unwrap();
@@ -430,8 +384,6 @@ mod tests {
         );
     }
 
-    /// `ensure_global` runs before EVERY command, so a template that
-    /// overwrote would erase a machine's settings on the next `up`.
     #[test]
     fn an_existing_global_config_is_never_overwritten() {
         let tmp = tempfile::tempdir().unwrap();
@@ -445,8 +397,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "host = \"mine\"\n");
     }
 
-    /// `ui.rs` forbids dead ends, and a file that appeared uninvited is
-    /// one unless it says how to stop it appearing.
     #[test]
     fn the_template_names_the_switch_that_stops_it_coming_back() {
         let tmp = tempfile::tempdir().unwrap();
@@ -456,15 +406,9 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("ULAK_GLOBAL_CONFIG_AUTO=false"), "{text}");
         assert!(text.contains("ulak config"), "{text}");
-        // Parsed but unread: advertising it would be inventory that lies.
         assert!(!text.contains("notify"), "{text}");
     }
 
-    /// The template is documentation Ulak writes into someone's home, and
-    /// for a while it said the project layers lived under
-    /// `<project>/.config/` — a place nothing reads. A user followed it,
-    /// and then could not tell which of two files named their server. The
-    /// sentence is read back against the names the code actually opens.
     #[test]
     fn the_global_template_names_the_layer_files_the_code_actually_reads() {
         let tmp = tempfile::tempdir().unwrap();

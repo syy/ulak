@@ -1,19 +1,3 @@
-//! The link against a real sshd: more commands than sshd's MaxSessions run
-//! side by side on one connection, a killed caller takes its remote
-//! command and its pipe with it, and what ssh's own contract promises —
-//! exit codes, separate streams, stdin's bytes, a pty for `-tt` — comes
-//! through the link the same.
-//!
-//! Most scenarios drive `ulak __link` directly with the arguments
-//! `Ssh::command` gives it, each around a control path of its own, so they
-//! can hold a command open, kill it, or start sixteen at once without a
-//! Docker workload. The last one goes through `ulak docker` and `ulak
-//! doctor` to prove that ulak's own commands take the link.
-//!
-//! The helpers these start are left to leave on their own, ten minutes on
-//! and once their last command ends, as the product leaves them: one per
-//! scenario's connection, so no suite here waits on another's.
-
 mod common;
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -24,7 +8,6 @@ use std::time::{Duration, Instant};
 
 use common::{TestServer, Workspace};
 
-/// One scenario's own master, and the way to reach it.
 struct Master<'a> {
     server: &'a TestServer,
     ws: Workspace,
@@ -32,7 +15,6 @@ struct Master<'a> {
 }
 
 impl<'a> Master<'a> {
-    /// A control path nothing has used yet: no master, no link.
     fn cold(server: &'a TestServer, scenario: &str) -> Master<'a> {
         let runtime = server
             .env
@@ -49,8 +31,6 @@ impl<'a> Master<'a> {
         }
     }
 
-    /// The first command logs in, starts the helper and forwards to it,
-    /// and must still answer like ssh.
     fn warm(server: &'a TestServer, scenario: &str) -> Master<'a> {
         let master = Master::cold(server, scenario);
         let out = master.run(&[], "echo warm", b"");
@@ -68,7 +48,6 @@ impl<'a> Master<'a> {
         master
     }
 
-    /// `ulak __link` with `Ssh::command`'s options, `extra` before `--`.
     fn command(&self, extra: &[&str], remote: &str) -> Command {
         let mut cmd = self.ws.ulak_raw(self.server);
         cmd.arg("__link")
@@ -107,7 +86,6 @@ impl<'a> Master<'a> {
         out
     }
 
-    /// The local end of the link: a socket beside the master's own.
     fn forwarded(&self) -> bool {
         use std::os::unix::fs::FileTypeExt;
         let name = self.control.file_name().unwrap().to_string_lossy();
@@ -122,9 +100,7 @@ impl<'a> Master<'a> {
             })
     }
 
-    /// The link started by a caller of its own, `sh`, which passes nothing
-    /// on to it, as `ulak docker` does not. The `:` keeps sh from exec'ing
-    /// the link in its own place.
+    // The `:` keeps sh from exec'ing the link in its own place.
     fn under_a_caller(&self, remote: &str) -> Command {
         let link = self.command(&[], remote);
         let mut wrapper = Command::new("sh");
@@ -142,8 +118,6 @@ impl<'a> Master<'a> {
         wrapper
     }
 
-    /// A command held open on the server; its first line of output is
-    /// the remote shell's pid.
     fn hold(&self, through_a_parent: bool) -> (Child, BufReader<std::process::ChildStdout>, i64) {
         let remote = "echo $$; exec sleep 300";
         let mut cmd = if through_a_parent {
@@ -196,10 +170,6 @@ fn gone_within(master: &Master, pid: i64, limit: Duration) -> bool {
     false
 }
 
-/// Sixteen commands at once through one master: past sshd's MaxSessions
-/// (10 by default) every one of them still runs at once, and none falls
-/// out to a connection of its own with `session request failed` in its
-/// stderr, which is what a session-per-command master did.
 #[test]
 fn more_commands_than_sshd_has_sessions_run_side_by_side_on_one_connection() {
     let Some(server) = TestServer::shared() else {
@@ -234,10 +204,6 @@ fn more_commands_than_sshd_has_sessions_run_side_by_side_on_one_connection() {
     );
 }
 
-/// A caller killed mid-command, or the process that started it: the pipe
-/// ends at once and the command on the server goes with it. Through a
-/// session the command ran on in both cases, and a client orphaned by its
-/// caller kept the pipe open.
 #[test]
 fn a_killed_caller_takes_its_remote_command_and_its_pipe_with_it() {
     let Some(server) = TestServer::shared() else {
@@ -260,12 +226,6 @@ fn a_killed_caller_takes_its_remote_command_and_its_pipe_with_it() {
     }
 }
 
-/// `timeout`, or a CI runner cancelling a job: TERM to the caller's whole
-/// process group, which the caller dies of at once. The command it was
-/// passed to still ends its own way, a trap that takes two seconds, and not
-/// under a hangup a moment after its caller went. A second copy of the same
-/// TERM, which a caller that passes signals on would send, is not a second
-/// ask.
 #[test]
 fn a_signal_to_the_callers_whole_group_leaves_the_command_its_own_ending() {
     use std::os::unix::process::CommandExt;
@@ -316,9 +276,6 @@ fn a_signal_to_the_callers_whole_group_leaves_the_command_its_own_ending() {
     assert_eq!(rest, "stopping\nstopped\n");
 }
 
-/// Each connection has a helper of its own, with that connection's login:
-/// its groups, its forwarded agent. Commands through one connection share
-/// one helper; another connection's commands do not reach it.
 #[test]
 fn each_connection_has_a_helper_of_its_own() {
     let Some(server) = TestServer::shared() else {
@@ -338,9 +295,6 @@ fn each_connection_has_a_helper_of_its_own() {
     assert_ne!(helper(&b), first);
 }
 
-/// The first command after an idle ControlPersist is a command like any
-/// other: its caller's parent killed, the pipe ends and so does the
-/// command. Left to ssh, it was a session that kept both.
 #[test]
 fn the_first_command_logs_in_and_still_goes_with_its_caller() {
     let Some(server) = TestServer::shared() else {
@@ -364,9 +318,6 @@ fn the_first_command_logs_in_and_still_goes_with_its_caller() {
     );
 }
 
-/// Sixteen first commands at once are one login: every one runs under
-/// the helper, and none meets sshd's MaxStartups or a master that another
-/// one made first.
 #[test]
 fn first_commands_at_once_log_in_once_and_all_take_the_link() {
     let Some(server) = TestServer::shared() else {
@@ -408,11 +359,10 @@ fn exit_codes_and_the_two_streams_come_back_as_ssh_gives_them() {
     assert_eq!(out.status.code(), Some(7));
     assert_eq!(out.stdout, b"out");
     assert_eq!(out.stderr, b"err");
-    // The shell's convention for a command killed by a signal.
+    // 128 + SIGTERM: the shell's convention for a command killed by a signal.
     let out = master.run(&[], "kill -TERM $$", b"");
     assert_eq!(out.status.code(), Some(143), "{out:?}");
-    // The words after the destination are joined and split again by the
-    // far shell, as ssh does with them.
+    // The far shell joins and re-splits the words after the destination, as with ssh.
     let mut cmd = master.command(&[], "printf");
     cmd.args(["%s-", "a", "b"]);
     let out = cmd.output().unwrap();
@@ -434,19 +384,15 @@ fn stdin_reaches_the_server_byte_for_byte() {
         out.stdout.len(),
         blob.len()
     );
-    // A command that stops reading early still answers.
     let out = master.run(&[], "head -c 3; exit 5", &vec![b'z'; 8 << 20]);
     assert_eq!(
         (out.status.code(), out.stdout.as_slice()),
         (Some(5), b"zzz".as_slice())
     );
-    // -n is stdin from /dev/null, as with ssh.
     let out = master.run(&["-n"], "wc -c", b"never read");
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "0");
 }
 
-/// `-tt` without a terminal here: a pty there, of the size a terminal
-/// would most likely have had.
 #[test]
 fn a_forced_tty_is_a_pty_on_the_server() {
     let Some(server) = TestServer::shared() else {
@@ -460,8 +406,6 @@ fn a_forced_tty_is_a_pty_on_the_server() {
     assert!(said.contains("/dev/pts/"), "{said:?}");
 }
 
-/// sshd ends a pty session with its command, even when a child left in the
-/// background still holds the terminal; so does the link.
 #[test]
 fn a_forced_tty_ends_with_its_command_whatever_it_left_behind() {
     let Some(server) = TestServer::shared() else {
@@ -491,7 +435,6 @@ fn a_forced_tty_ends_with_its_command_whatever_it_left_behind() {
     );
 }
 
-/// ulak's own commands take the link, and doctor says so.
 #[test]
 fn ulaks_own_commands_ride_the_link_and_doctor_says_so() {
     let Some(server) = TestServer::shared() else {

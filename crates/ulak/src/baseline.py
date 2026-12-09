@@ -1,48 +1,8 @@
-"""Read only content inventory; input paths come from sync.rs selection.
-
-Open directories relative to descriptors so a symlinked parent cannot turn a
-selected project path into access to unrelated server data. Verified parent
-descriptors are reused across the sorted request, bounded so a small fd
-limit cannot fail a large inventory.
-
-A directory answers with its mode, never through the cache: the survey needs
-only to know which synced directories the push must still name.
-
-Three request shapes. A JSON list of paths answers every path. A JSON object
-{"dirs": {dir: {"names": [...], "digest": hex}}, "dirmodes": {dir: mode}}
-is the full survey: per directory the client sends its own fingerprints'
-digest (SHA-256 over "name\0fingerprint\n" in the given order, "-" for a
-missing file), and the server answers only for directories whose digest
-differs, with every name of that directory, plus the directories whose mode
-differs. A quiet restart therefore sends every name up (cheap under ssh
-compression) and almost nothing down; baseline.rs computes the same digest.
-
-{"verdicts": [...]} serves the deletion judgement alone (sync.rs
-judge_doomed), and answers every row it names instead of failing on one:
-its fingerprint (or null when absent) under "remote"; under "structural",
-why the server changed what the path is (a parent that is not a real
-directory, or a leaf that is neither a regular file nor a symlink); under
-"held", why it cannot be read right now (a file changing while it is read,
-a permission refusal, any other error). The other two shapes fail whole on
-any of these, so one such row stopped every deletion in the round. Only a
-problem with the request itself, such as a missing project directory,
-fails it.
-
-An optional second argument names a digest cache. It answers for a file only
-while the recorded device, inode, size, mode and nanosecond times still match
-and the hashing moment lay SLACK past the file's last change; hashcache.rs
-states the rule and the two must not diverge. A cache that cannot be read or
-written is an empty cache, never a failed comparison. A full survey that
-carries "read_only": true reads the cache and never writes it: a preview
-(sync.rs dry_run) leaves the server as it found it.
-
-Needs Python 3.7 or later (time.time_ns); an older python3 is refused right
-below, before anything that needs 3.7 runs. An interpreter compiles the whole
-file before running any of it, so the file stays ASCII and parses as Python
-3.4 (baseline.rs pins both): an old one must get far enough to say why.
-"""
+"""Read-only content inventory for paths sync.rs selected."""
 import sys
 
+# Must stay ASCII and parse as Python 3.4 (baseline.rs pins both), so an old python3
+# gets far enough to print this refusal.
 if sys.version_info < (3, 7):
     sys.exit('ulak needs Python 3.7 or later on the server; python3 there is %d.%d'
              % tuple(sys.version_info[:2]))
@@ -55,6 +15,7 @@ import os
 import stat
 import time
 
+# Must match the stamp rule in hashcache.rs.
 SLACK_NS = 2000000000
 MAX_PARENTS = 64
 
@@ -136,10 +97,6 @@ def kind(mode):
 
 
 def verdict(parents, path):
-    """One doomed row for the deletion judgement: ('remote', fingerprint or
-    None), ('structural', why) or ('held', why, denied). Parents open one
-    component at a time without following a symlink, as for every shape,
-    so no byte is read through a parent the server replaced."""
     parts = path.split('/')
     if any(p in ('', '.', '..') or '\x00' in p for p in parts):
         return 'structural', path + ' is not a path inside the project'
@@ -151,9 +108,7 @@ def verdict(parents, path):
             except FileNotFoundError:
                 return 'remote', None
             except OSError as error:
-                # A parent that is not a directory is ENOTDIR. A symlink is
-                # ENOTDIR too on Darwin 25 (symlink, dangling symlink and
-                # file all measured), or ELOOP, O_NOFOLLOW's errno in open(2).
+                # A symlinked parent answers ENOTDIR on Darwin and ELOOP (O_NOFOLLOW) elsewhere.
                 if error.errno not in (errno.ENOTDIR, errno.ELOOP):
                     raise
                 try:
@@ -173,7 +128,6 @@ def verdict(parents, path):
     except PermissionError:
         return 'held', 'the SSH user may not read it', True
     except ValueError:
-        # digest's own stamp checks: the file moved while it was read.
         return 'held', 'it changed while it was read', False
     except OSError as error:
         return 'held', error.strerror or str(error), False
@@ -198,11 +152,7 @@ def trusted(entry, current):
 
 
 def save_cache(path, fresh, known, surveyed):
-    """Merge what this call hashed into the cache. A list-mode call asks
-    about a handful of names; writing only those would empty the cache for
-    the next full survey (measured), and projects sharing the
-    workspace share the file. Only a directory this call surveyed in full
-    drops the entries it no longer holds."""
+    # Merge: writing only a list-mode call's few names would empty the cache for the next survey.
     merged = {name: entry for name, entry in known.items()
               if (name.rsplit('/', 1)[0] if '/' in name else '') not in surveyed}
     merged.update(fresh)
@@ -233,7 +183,6 @@ class Inventory:
         self.known = load_cache(cache_path) if cache_path else {}
         self.fresh = {}
         self.read_only = False
-        # Directories whose every name this call asked about (digest mode).
         self.surveyed = set()
         self.parents = Parents(root)
 

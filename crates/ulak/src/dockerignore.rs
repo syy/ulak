@@ -1,66 +1,18 @@
-//! `.dockerignore` — docker's dialect, deliberately not git's.
-//!
-//! A build context is not a tree ulak invented; it is the set of files
-//! docker itself would tar up, and `.dockerignore` is where the user has
-//! already written down which of them matter. Honouring it is how a
-//! workspace stops carrying hundreds of megabytes that no `COPY` ever
-//! reads.
-//!
-//! Why a hand-written matcher when the `ignore` crate is right there:
-//! the two dialects diverge, silently, exactly where it costs the most.
-//!
-//!   * docker anchors EVERY pattern at the context root. `*` means
-//!     "every top-level entry"; in `.gitignore` a bare `*` means
-//!     "everything, at every depth".
-//!   * docker can re-include a file inside an excluded directory
-//!     (`*` then `!sub/keep`); git famously cannot.
-//!   * `*` and `?` never cross `/`, and `**` does.
-//!
-//! A `.dockerignore` of this shape opens with `*` and a list of
-//! `!<dir>` lines. Read with git's rules, that is "exclude
-//! everything" — the workspace would have arrived empty and every build
-//! would have failed.
-//!
-//! The reference is moby's `patternmatcher`: `dockerignore.ReadAll` for
-//! the file, `MatchesOrParentMatches` for the verdict, and the tar
-//! walker's own rule for when an excluded directory may still be
-//! descended into. One deliberate divergence, in the safe direction:
-//! moby compiles patterns into a Go regexp and lets `+ ( ) |` through as
-//! REGEXP metacharacters. ulak follows the semantics docker
-//! documents — `filepath.Match` — and treats them as literals, which can
-//! only ever match fewer paths, i.e. send more.
-//!
-//! **What this file may narrow, and what it may not touch.** A
-//! `.dockerignore` speaks for a BUILD. A path the stack needs for any
-//! other reason — a bind mount, a config, a secret, an env_file, a
-//! compose file, a `develop.watch` path another service's build would
-//! drop — overrides it and travels. That is not a special case
-//! invented here: a local bind mount does not consult `.dockerignore`
-//! either, so filtering one would make the user live something they do
-//! not live locally. Measured on a large monorepo: applying the ignore
-//! file blindly broke most of the stack's bind mounts to save under a
-//! megabyte.
+//! `.dockerignore` in docker's dialect (moby's patternmatcher), deliberately not git's.
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// One build context, as the compose model reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildContext {
-    /// The context root on THIS machine.
     pub root: PathBuf,
-    /// The Dockerfile this build uses, when it lives here too. Docker
-    /// keeps it in the tar whatever the ignore file says, and reads
-    /// `<dockerfile>.dockerignore` beside it in preference to the one at
-    /// the context root.
     #[serde(default)]
     pub dockerfile: Option<PathBuf>,
 }
 
 impl BuildContext {
-    /// The ignore file that governs this context, if there is one.
-    /// Docker's precedence: the Dockerfile's own file wins.
+    // Docker prefers `<Dockerfile>.dockerignore` beside the Dockerfile over the context's.
     pub fn ignore_file(&self) -> Option<PathBuf> {
         if let Some(df) = &self.dockerfile {
             let beside = sibling_ignore(df);
@@ -73,37 +25,23 @@ impl BuildContext {
     }
 }
 
-/// `…/Dockerfile` → `…/Dockerfile.dockerignore`
 pub fn sibling_ignore(dockerfile: &Path) -> PathBuf {
     let mut s = dockerfile.as_os_str().to_os_string();
     s.push(".dockerignore");
     PathBuf::from(s)
 }
 
-/// What the build contexts have to say about one path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
-    /// No build context governs it, or one of them wants it, or it is in
-    /// the footprint for a reason a `.dockerignore` has no say over.
     Keep,
-    /// Every governing context drops it. `descend` is docker's own tar
-    /// rule: a dropped DIRECTORY is still walked when a `!` pattern names
-    /// something inside it (or when the footprint pins a path in there),
-    /// because the file underneath may yet be wanted.
+    // `descend`: docker still walks a dropped directory a `!` pattern or pinned path reaches.
     Drop { descend: bool },
 }
 
-/// The build-context filter for one footprint.
-///
-/// Built from PATHS, never from footprint entries: `drop_contained`
-/// collapses many build contexts and bind mounts into a single
-/// `Why::Build` entry at the anchor, so by the time `entries` is
-/// final the reason a path travels can no longer be read off it. The two
-/// path sets are harvested before that collapse and survive it.
+// Built from paths harvested before `drop_contained` collapses entries into `Why::Build`.
 #[derive(Debug, Default)]
 pub struct BuildFilter {
     contexts: Vec<Governed>,
-    /// Paths the stack needs for a reason other than a build.
     pinned: Vec<PathBuf>,
 }
 
@@ -114,37 +52,22 @@ struct Governed {
 }
 
 impl BuildFilter {
-    /// Read every context's ignore file from disk. Deliberately not
-    /// cached with the footprint: editing `.dockerignore` must change the
-    /// next sync, and a file read is cheaper than a staleness check that
-    /// can be wrong.
     pub fn new(contexts: &[BuildContext], pinned: &[PathBuf]) -> BuildFilter {
         let mut governed: Vec<Governed> = Vec::new();
         let mut pinned: Vec<PathBuf> = pinned.to_vec();
         for ctx in contexts {
             let file = ctx.ignore_file();
-            // Docker always keeps these two in the tar, no matter what
-            // the patterns say — and the server's build reads the ignore
-            // file itself, so it has to be up there. Without it the
-            // server would build from a context narrowed one way and
-            // filtered another.
+            // Docker always tars the Dockerfile and ignore file; the server build reads them.
             if let Some(f) = &file {
                 pinned.push(f.clone());
             }
             if let Some(df) = &ctx.dockerfile {
                 pinned.push(df.clone());
             }
-            // A context with no ignore file, or an empty one, still
-            // governs: docker sends all of it, and that is its vote when
-            // it sits inside another context whose file drops it — a
-            // named context `./libs` under a `.` that ignores `libs`, read
-            // by the same build. Left out, the outer file alone decided.
+            // A context without an ignore file still votes to keep all of it, even nested.
             let source = file
                 .clone()
                 .unwrap_or_else(|| ctx.root.join(".dockerignore"));
-            // Several services building from one root is the normal
-            // shape; reading and matching that file once per service is
-            // not.
             if governed
                 .iter()
                 .any(|g| g.root == ctx.root && g.patterns.source == source)
@@ -168,13 +91,7 @@ impl BuildFilter {
         }
     }
 
-    /// The verdict on one absolute local path.
-    ///
-    /// Contexts can nest, and then they can disagree — one build's
-    /// `.dockerignore` drops a file the other's keeps. The looser one
-    /// wins: the file has to be in the tar of the build that reads it,
-    /// and the cost of being wrong the other way is a broken build on the
-    /// server versus a few extra bytes on the wire.
+    // Nested contexts may disagree; the looser wins so the build that reads a file has it.
     pub fn verdict(&self, abs: &Path, is_dir: bool) -> Verdict {
         if self.contexts.is_empty() {
             return Verdict::Keep;
@@ -189,8 +106,6 @@ impl BuildFilter {
                 continue;
             };
             let rel = rel.to_string_lossy();
-            // The context root itself is never a candidate: docker tars
-            // its contents, it does not ask whether the root survives.
             if rel.is_empty() {
                 return Verdict::Keep;
             }
@@ -205,9 +120,7 @@ impl BuildFilter {
         if !governed {
             return Verdict::Keep;
         }
-        // A dropped directory that still holds a path the footprint pins
-        // (the repos compose mounts config out of, in the measured
-        // project) has to be walked, or the mount arrives empty.
+        // A dropped directory holding a pinned path is still walked, or the mount arrives empty.
         let holds_pinned = is_dir && self.pinned.iter().any(|p| p.starts_with(abs));
         Verdict::Drop {
             descend: is_dir && (reachable || holds_pinned),
@@ -215,23 +128,17 @@ impl BuildFilter {
     }
 }
 
-// ─── the pattern file ───────────────────────────────────────────────
-
-/// One `.dockerignore`, parsed.
 #[derive(Debug)]
 pub struct Patterns {
     rules: Vec<Rule>,
     has_negation: bool,
-    /// Where it was read from — the key that lets two builds sharing a
-    /// context share one parse.
     source: PathBuf,
 }
 
 #[derive(Debug)]
 struct Rule {
     negated: bool,
-    /// The cleaned pattern text, `!` stripped. Docker's own prune rule
-    /// compares this LITERALLY, so it is kept alongside the tokens.
+    // Docker's prune rule compares the cleaned text literally.
     text: String,
     tokens: Vec<Tok>,
 }
@@ -239,14 +146,9 @@ struct Rule {
 #[derive(Debug, PartialEq)]
 enum Tok {
     Lit(char),
-    /// `?` — one character, never `/`
     AnyOne,
-    /// `*` — any run of characters, never crossing `/`
     Star,
-    /// `**` at the end of a pattern: anything at all, separators too.
     Tail,
-    /// `**` anywhere else (the following `/` is eaten): zero or more
-    /// whole path segments.
     Segments,
     Class {
         negated: bool,
@@ -265,8 +167,7 @@ impl Patterns {
         let mut rules = Vec::new();
         let mut has_negation = false;
         for raw in text.lines() {
-            // Docker tests the comment marker on the RAW line, before
-            // trimming — "  # x" is a pattern, not a comment.
+            // Docker tests `#` on the raw line, before trimming: "  # x" is a pattern.
             let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
             if raw.starts_with('#') {
                 continue;
@@ -280,9 +181,7 @@ impl Patterns {
                 None => (false, line),
             };
             if body.is_empty() {
-                // Docker rejects a bare "!" and fails the build. Nothing
-                // useful to do with it here; leaving it out only ever
-                // sends more.
+                // Docker fails the build on a bare `!`; skipping it only ever sends more.
                 continue;
             }
             let text = clean(body);
@@ -308,15 +207,7 @@ impl Patterns {
         }
     }
 
-    /// moby's `MatchesOrParentMatches`, rule for rule.
-    ///
-    /// A path is excluded when it matches, and ALSO when any of its
-    /// parent directories matches — that is how a lone `*` reaches
-    /// `a/b/c.txt` even though `*` itself never crosses a `/`. Patterns
-    /// are read in order and the last one that has a say wins, but a
-    /// pattern only gets a say when it could change the answer: a `!`
-    /// line is skipped while the path is still included, a plain line
-    /// while it is already excluded.
+    // moby's `MatchesOrParentMatches`: excluded when the path or any parent matches.
     pub fn matches(&self, rel: &str) -> bool {
         if self.rules.is_empty() {
             return false;
@@ -335,13 +226,7 @@ impl Patterns {
         matched
     }
 
-    /// Docker's tar walker prunes an excluded directory unless some `!`
-    /// pattern's LITERAL text points inside it. This is deliberately the
-    /// same lossy test docker uses (`!**/keep` does NOT rescue a file in
-    /// a pruned directory) — matching docker exactly is what makes the
-    /// server build from the same context the user's machine would, and
-    /// being generous here would mean walking the whole monorepo to find
-    /// files docker was never going to read.
+    // Docker's lossy prune rule, copied on purpose: only a `!` pattern's literal text rescues.
     pub fn may_reach_into(&self, rel_dir: &str) -> bool {
         if !self.has_negation {
             return false;
@@ -363,11 +248,8 @@ impl Rule {
     }
 }
 
-/// Anchored glob match, with a visited table so a pattern full of stars
-/// cannot turn into exponential backtracking on a long path. Re-entering
-/// a (token, position) pair that is already on the stack or already
-/// explored can only fail — if it could succeed, the first visit would
-/// have returned already.
+// Unlike moby's regexp, `+ ( ) |` stay literal: matching fewer paths only sends more.
+// The visited table bounds backtracking; a revisited (token, position) can only fail.
 fn walk_tokens(
     toks: &[Tok],
     ti: usize,
@@ -474,9 +356,7 @@ fn tokenize(pattern: &str) -> Vec<Tok> {
             }
             '[' => match parse_class(&chars, &mut i) {
                 Some(tok) => toks.push(tok),
-                // Unterminated: docker's own syntax check rejects the
-                // whole file and the build stops. A literal `[` is the
-                // reading that sends more, so it is the one taken.
+                // Unterminated: docker rejects the file; a literal `[` sends more.
                 None => {
                     toks.push(Tok::Lit('['));
                     i += 1;
@@ -527,9 +407,7 @@ fn parse_class(chars: &[char], i: &mut usize) -> Option<Tok> {
     None
 }
 
-/// Go's `filepath.Clean`, on the slash-separated paths a `.dockerignore`
-/// is made of. Docker runs every pattern through it, which is why
-/// `./build/`, `build` and `build//` are one and the same rule.
+// Go's `filepath.Clean`, which docker runs on every pattern.
 fn clean(p: &str) -> String {
     let rooted = p.starts_with('/');
     let mut out: Vec<&str> = Vec::new();
@@ -556,8 +434,6 @@ fn clean(p: &str) -> String {
     }
 }
 
-/// "a/b/c" → ["a", "a/b"]. The path itself is not in here; the caller
-/// tests that separately, exactly as moby does.
 fn parent_prefixes(rel: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut cut = 0;
@@ -579,17 +455,11 @@ mod tests {
         Patterns::parse(lines, PathBuf::from("/x/.dockerignore"))
     }
 
-    /// The shape a large monorepo uses, and the reason the gitignore
-    /// matcher could not be reused: `*` here means "every top-level
-    /// entry", and a `!` line takes one of them back. Reading this file
-    /// with git's rules empties the workspace.
     #[test]
     fn star_then_negation_is_a_whitelist_not_an_empty_tree() {
         let p = pats("*\n!stack\n!vendor-mock-stubs\n");
         assert!(p.matches("junk.zip"));
         assert!(p.matches("app-core-be-vendor"));
-        // A path deep inside is dropped by its PARENT matching `*`,
-        // never by `*` itself — `*` does not cross a separator.
         assert!(p.matches("app-core-be-vendor/src/App.java"));
         assert!(!p.matches("stack"));
         assert!(!p.matches("stack/compose.yaml"));
@@ -598,21 +468,14 @@ mod tests {
 
     #[test]
     fn a_negation_reaches_inside_an_excluded_directory() {
-        // git cannot do this; docker can, and files depend on it.
         let p = pats("*\n!sub/keep.txt\n");
         assert!(p.matches("sub"));
         assert!(!p.matches("sub/keep.txt"));
         assert!(p.matches("sub/other.txt"));
-        // …so the walker may not prune `sub`, and docker's own test for
-        // that is the literal prefix of the negation.
         assert!(p.may_reach_into("sub"));
         assert!(!p.may_reach_into("other"));
     }
 
-    /// Docker's prune rule is lossy and ulak copies it on purpose: a
-    /// `**` negation does NOT rescue a file inside a pruned directory.
-    /// Diverging would mean walking a whole monorepo to collect files
-    /// docker was never going to put in the tar.
     #[test]
     fn a_double_star_negation_does_not_unprune_a_directory() {
         let p = pats("*\n!**/keep.txt\n");
@@ -665,7 +528,6 @@ mod tests {
 
     #[test]
     fn a_dot_is_a_dot_and_a_backslash_escapes() {
-        // moby escapes `.` into the regexp, so it never means "any char".
         let p = pats("a.txt\n");
         assert!(p.matches("a.txt"));
         assert!(!p.matches("axtxt"));
@@ -675,10 +537,6 @@ mod tests {
         assert!(!p.matches("weXird"));
     }
 
-    /// Deliberate divergence from moby, documented at the top of this
-    /// file: moby leaks regexp metacharacters, ulak reads the
-    /// semantics docker documents. Erring this way matches FEWER paths,
-    /// which means sending more — the chosen direction.
     #[test]
     fn regexp_metacharacters_are_literals_not_quantifiers() {
         let p = pats("a+b\n");
@@ -693,15 +551,12 @@ mod tests {
         assert!(p.matches("build/out.js"));
         assert!(p.matches("dist"));
         assert!(p.matches("src/gen"));
-        // A `#` only starts a comment in the FIRST column, as docker
-        // reads it before trimming.
         let p = pats("  #notacomment\n");
         assert!(p.matches("#notacomment"));
     }
 
     #[test]
     fn the_last_pattern_with_a_say_wins() {
-        // Excluded, taken back, excluded again.
         let p = pats("docs\n!docs/api\ndocs/api/internal\n");
         assert!(p.matches("docs/readme.md"));
         assert!(!p.matches("docs/api/v1.md"));
@@ -722,13 +577,9 @@ mod tests {
 
     #[test]
     fn a_pattern_full_of_stars_still_answers_quickly() {
-        // A visited table is what keeps this from backtracking
-        // exponentially — without it this assertion never returns.
         let p = pats("*a*a*a*a*a*a*a*a*a*a*b\n");
         assert!(!p.matches(&"a".repeat(64)));
     }
-
-    // ─── the filter as a whole ──────────────────────────────────────
 
     fn ctx(root: &str) -> BuildContext {
         BuildContext {
@@ -756,11 +607,6 @@ mod tests {
         ));
     }
 
-    /// The broken mounts, in one assertion. Some repos are excluded by
-    /// the ignore file and no Dockerfile ever COPYs them — but compose
-    /// mounts config files out of each, and a local bind mount does
-    /// not consult `.dockerignore`. Pinned paths override, and the
-    /// directory above them stays walkable.
     #[test]
     fn a_mounted_path_overrides_the_ignore_file() {
         let tmp = tempfile::tempdir().unwrap();
@@ -782,8 +628,6 @@ mod tests {
             ),
             "the rest of that repo has no reason to travel"
         );
-        // The directory is dropped but must still be entered, or the
-        // mount arrives empty.
         assert_eq!(
             f.verdict(&root.join("app-core-be"), true),
             Verdict::Drop { descend: true }
@@ -798,8 +642,6 @@ mod tests {
     fn the_ignore_file_and_the_dockerfile_always_travel() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        // `*` would swallow both, and then the server would build from a
-        // context nobody narrowed.
         write(root, ".dockerignore", "*\n");
         write(root, "Dockerfile", "FROM scratch\n");
         let f = BuildFilter::new(
@@ -849,20 +691,13 @@ mod tests {
             ],
             &[],
         );
-        // The outer build drops all of `svc`; the inner one reads
-        // `svc/app.js` and would break without it.
         assert_eq!(f.verdict(&root.join("svc/app.js"), false), Verdict::Keep);
-        // Both agree on this one.
         assert!(matches!(
             f.verdict(&root.join("svc/junk"), false),
             Verdict::Drop { .. }
         ));
     }
 
-    /// A context without an ignore file sends everything, and inside
-    /// another context that is the looser vote: `additional_contexts:
-    /// {libs: ./libs}` beside a root `.dockerignore` that drops `libs`
-    /// still needs every file under it.
     #[test]
     fn a_nested_context_without_an_ignore_file_keeps_what_the_outer_one_drops() {
         let tmp = tempfile::tempdir().unwrap();
@@ -886,10 +721,6 @@ mod tests {
 
     #[test]
     fn a_context_without_an_ignore_file_narrows_nothing() {
-        // Docker sends the whole context when there is no ignore file,
-        // and so does ulak. A build context at the repo root with no
-        // `.dockerignore` is not a bug to fix — it is what the user asked
-        // docker for.
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let f = BuildFilter::new(&[ctx(&root.to_string_lossy())], &[]);

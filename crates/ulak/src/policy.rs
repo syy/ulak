@@ -1,44 +1,4 @@
-//! `buildx policy eval` and `policy test`: what a build policy reads on
-//! this machine, carried to the server that evaluates it.
-//!
-//! Both commands need the builder — `eval` to resolve a source's
-//! metadata, `test` for the platform and any metadata its cases ask for —
-//! so they run where the builder is, against a copy of the files they
-//! read. Which files those are was read from Buildx 0.37.2's source
-//! (`commands/policy/{eval,test}.go`, `policy/tester.go`) and the parts a
-//! client can show without a daemon were measured against that client:
-//!
-//! * **The working directory is the policy's filesystem.** Both open `.`
-//!   as an `os.Root`/`os.DirFS`, and a policy reaches through it twice: an
-//!   `import data.lib.x` loads `lib/x.rego` from it, and the
-//!   `load_json` builtin reads any file in it. So the whole working
-//!   directory travels, as ONE directory entry and not as a build
-//!   context: Buildx's root ignores `.dockerignore`, and a file narrowed
-//!   away would leave the server's stale copy to answer an import — a
-//!   PASS for a policy that no longer exists here.
-//! * **`policy test <path> [--filename NAME]`** reads `NAME.rego` and
-//!   the `*_test.rego` files at `<path>`, all through that root. Measured:
-//!   an absolute path or one climbing out with `..` fails with "invalid
-//!   argument" before anything is read. Its argv therefore travels
-//!   untouched and fails on the server the same way it fails here —
-//!   respelling it would make Ulak pass where Docker refuses.
-//! * **`policy eval -f NAME SOURCE`** reads `NAME.rego` with a plain
-//!   `os.ReadFile`, so `NAME` may sit anywhere; `-f -` reads stdin and
-//!   `--print` reads no policy at all. `--filename` is the deprecated
-//!   spelling of the same variable, and the last one typed wins. The
-//!   file travels beside the working directory and `NAME` is respelled
-//!   relative to it — from anywhere in the workspace, and not from
-//!   outside it: the anchor is widened for good (`workspace_anchor`), so
-//!   one policy kept in `~/org` would re-lay the whole remote workspace
-//!   one level up, which `build` declines for `--secret` too.
-//! * **The source** is remote only with the four prefixes `parseSource`
-//!   checks — `docker-image://`, `git://`, `http://`, `https://`.
-//!   Everything else is a local path that Buildx `os.Stat`s and then
-//!   names `local://context` whatever it was, so its contents never
-//!   matter — measured, `eval /nonexistent/ctx` answers "invalid local
-//!   path" before dialling a builder. One inside the working directory
-//!   is already on the server; one outside it is refused by name rather
-//!   than synced whole just to be stat'd.
+//! `buildx policy eval` and `test`: the working directory is the policy's filesystem.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -54,8 +14,7 @@ use crate::lockfile::WorkspaceLock;
 use crate::sync;
 use crate::ui::{self, fail};
 
-/// `docker buildx policy eval --help`, Buildx 0.37.2, plus the hidden
-/// `--filename` its source still registers.
+/// `--help` of Buildx 0.37.2, plus the hidden `--filename` its source still registers.
 const EVAL: Grammar = Grammar {
     values: &[
         ("--builder", None),
@@ -71,24 +30,18 @@ const EVAL: Grammar = Grammar {
     ],
 };
 
-/// `docker buildx policy test --help`, Buildx 0.37.2.
 const TEST: Grammar = Grammar {
     values: &[("--builder", None), ("--filename", None), ("--run", None)],
     switches: &[("--debug", Some('D')), ("--help", Some('h'))],
 };
 
-/// The prefixes `parseSource` treats as not-a-path. Nothing else is:
-/// `git@host:repo` and `ftp://x` are stat'd as local paths.
+/// Buildx stats anything else as a local path, `git@host:repo` and `ftp://x` included.
 const REMOTE_SOURCES: &[&str] = &["docker-image://", "git://", "http://", "https://"];
 
-/// What one policy command needs carried, and the argv it runs with.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Plan {
-    /// The argv for the server, respelled where a path had to be.
     pub args: Vec<String>,
-    /// `eval`'s policy file, when it is read from disk.
     pub policy_file: Option<PathBuf>,
-    /// `eval -f -`: the policy arrives on stdin, which must travel.
     pub reads_stdin: bool,
 }
 
@@ -98,7 +51,6 @@ pub fn run(resolved: &Resolved) -> Result<ExitCode> {
     let leaf = resolved.entry.path.last().copied().unwrap_or_default();
     let grammar = if leaf == "eval" { &EVAL } else { &TEST };
     let words = buildflags::read(&resolved.argv, resolved.tail_start, grammar);
-    // Docker's own usage: nothing is read, so nothing needs carrying.
     if words.on(&resolved.argv, "--help") {
         return status_code(remote.docker_with_stdin(
             &resolved.argv,
@@ -147,7 +99,6 @@ pub fn run(resolved: &Resolved) -> Result<ExitCode> {
             report.pushed, report.deleted
         ));
     }
-    // Neither command writes a file, so nothing comes home.
     let workdir = remote_workdir(&project)?;
     status_code(remote.docker_with_stdin(
         &plan.args,
@@ -158,8 +109,6 @@ pub fn run(resolved: &Resolved) -> Result<ExitCode> {
     )?)
 }
 
-/// The working directory whole, plus `eval`'s policy file wherever in the
-/// workspace it is.
 fn footprint(anchor: &Path, cwd: &Path, policy_file: Option<&Path>) -> Footprint {
     let entry = |local: &Path, is_dir: bool| Entry {
         local: local.to_path_buf(),
@@ -181,23 +130,18 @@ fn footprint(anchor: &Path, cwd: &Path, policy_file: Option<&Path>) -> Footprint
         entries,
         server_refs: Vec::new(),
         whole_anchor: cwd == anchor,
-        // Deliberately none: a context would bring its `.dockerignore`
-        // with it, and the policy's root does not obey one.
+        // None: a context would bring its `.dockerignore`, which the policy's root does not obey.
         contexts: Vec::new(),
         pinned,
         model_json: String::new(),
     }
 }
 
-/// `policy eval`'s source and policy file, checked here and respelled.
 pub fn plan_eval(root: &Path, cwd: &Path, argv: &[String], words: &Words) -> Result<Plan> {
     let mut args = argv.to_vec();
-    // Respelled right to left, so a rewrite never moves a span still to
-    // be rewritten in the same word.
+    // Right to left, so a rewrite never moves a span still to be rewritten in the same word.
     let mut edits: Vec<(usize, std::ops::Range<usize>, String)> = Vec::new();
 
-    // Anything but one source is Buildx's own "accepts 1 arg(s)", and
-    // it says so before reading a thing.
     if let [index] = words.positionals.as_slice() {
         let raw = argv[*index].as_str();
         if !REMOTE_SOURCES.iter().any(|p| raw.starts_with(p)) {
@@ -221,8 +165,7 @@ pub fn plan_eval(root: &Path, cwd: &Path, argv: &[String], words: &Words) -> Res
         }
     }
 
-    // With no flag Buildx reads its default, `Dockerfile.rego`, from the
-    // working directory, which travels anyway.
+    // With no flag Buildx reads `Dockerfile.rego` from the working directory, which travels.
     let mut policy_file = None;
     let mut reads_stdin = false;
     if !words.on(argv, "--print")
@@ -282,10 +225,8 @@ pub fn plan_eval(root: &Path, cwd: &Path, argv: &[String], words: &Words) -> Res
     })
 }
 
-/// `path` with its directory canonicalized and its last name kept, so a
-/// policy reached through a symlinked directory (`/tmp` is one on macOS)
-/// anchors where its real directory is — while the name, which only
-/// gains `.rego` later, is never resolved on its own.
+// Only the directory is canonicalized (`/tmp` is a symlink on macOS); the name, which gains
+// `.rego` later, is never resolved on its own.
 fn real_dir(path: &Path) -> PathBuf {
     match (path.parent().map(Path::canonicalize), path.file_name()) {
         (Some(Ok(dir)), Some(base)) => dir.join(base),
@@ -308,8 +249,6 @@ mod tests {
         args.iter().map(|s| s.to_string()).collect()
     }
 
-    /// `repo/` holding a policy, a test directory and a context, with
-    /// `cwd` at `repo/app` — the shape that makes `..` mean something.
     fn repo() -> (tempfile::TempDir, PathBuf) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
@@ -368,8 +307,6 @@ mod tests {
                 plan.args
             );
         }
-        // An absolute name is respelled relative, so it means the same
-        // file under the server's workspace.
         let abs = format!("{}/shared/base", root.display());
         let plan = eval(&cwd, &["buildx", "policy", "eval", "-f", &abs, "ctx"]).unwrap();
         assert_eq!(plan.args[4], "../shared/base");
@@ -470,7 +407,6 @@ mod tests {
             assert_eq!(plan.policy_file, None, "{args:?}");
             assert_eq!(plan.args, v(&args), "{args:?}");
         }
-        // `--print=false` turns it back off, so the file is read again.
         let err = eval(
             &cwd,
             &[
@@ -532,7 +468,6 @@ mod tests {
             let plan = eval(&cwd, &["buildx", "policy", "eval", source]).unwrap();
             assert_eq!(plan.args[3], source);
         }
-        // `git@…` is not one of them: Buildx stats it as a path.
         let err = eval(&cwd, &["buildx", "policy", "eval", "git@github.com:x/y"]).unwrap_err();
         assert!(
             ui::flatten(&err).contains("is not here"),
@@ -567,8 +502,6 @@ mod tests {
 
     #[test]
     fn a_flag_value_is_never_read_as_the_source() {
-        // To `build`'s grammar `--fields` and `--platform` are unknown,
-        // so their values would have looked like two more sources.
         let (_t, root) = repo();
         let cwd = root.join("app");
         let plan = eval(

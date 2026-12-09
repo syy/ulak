@@ -75,10 +75,8 @@ use clap::Parser;
 use crate::cli::{Cli, Command, ServiceCommand, ShimCommand, VolumeCommand};
 
 fn main() -> ExitCode {
-    // `ulak __link` stands in for ssh (`link.rs`) and is addressed like it.
-    // Its arguments are ssh's, handed on untouched when it becomes ssh, so
-    // clap never reads them, and nothing a command does on the way in
-    // (the global config, the agent) runs for it.
+    // `ulak __link` stands in for ssh: clap never reads its args, and nothing a command does on
+    // the way in (the global config, the agent) runs for it.
     let mut argv = std::env::args_os().skip(1);
     if argv.next().as_deref() == Some(std::ffi::OsStr::new(link::SUBCOMMAND)) {
         return link::run(argv.collect());
@@ -93,9 +91,6 @@ fn main() -> ExitCode {
     }
 }
 
-/// Validate `--host`, or refuse it where it would reach nothing, and
-/// record it as the top config layer. Not for `init`: there it is only the
-/// host to write, exactly like `ulak init <host>`, and selects nothing.
 fn host_flag(cli: &Cli) -> Result<Option<String>> {
     let host = cli.host().map_err(|twice| {
         ui::fail!("{twice}")
@@ -105,10 +100,6 @@ fn host_flag(cli: &Cli) -> Result<Option<String>> {
     let Some(host) = host else {
         return Ok(None);
     };
-    // The service belongs to the machine and its stacks keep the servers
-    // they were declared on; a shim's children are separate processes the
-    // flag never reaches. Accepting it there would be a no-op that reads
-    // like a choice.
     if let Some(command) = machine_wide_clean(cli) {
         return Err(machine_wide_refusal("--host", &command));
     }
@@ -116,7 +107,6 @@ fn host_flag(cli: &Cli) -> Result<Option<String>> {
         Command::Service { .. } => Some("service"),
         Command::Shim { .. } => Some("shim"),
         Command::Completions { .. } => Some("completions"),
-        // Its two servers are --from and --to; a third would select nothing.
         Command::Volume { .. } => Some("volume"),
         _ => None,
     };
@@ -142,10 +132,6 @@ fn host_flag(cli: &Cli) -> Result<Option<String>> {
     Ok(Some(host.to_string()))
 }
 
-/// Record `--server-profile`, or refuse it where it would select nothing:
-/// the commands `--host` is refused on, and `init`, which writes a host
-/// rather than choosing one. Whether the name is defined is the merged
-/// layers' question, answered by the first command that reads them.
 fn profile_flag(cli: &Cli) -> Result<()> {
     let Some(name) = cli.server_profile.as_deref() else {
         return Ok(());
@@ -159,7 +145,6 @@ fn profile_flag(cli: &Cli) -> Result<()> {
         Command::Shim { .. } => Some("shim"),
         Command::Completions { .. } => Some("completions"),
         Command::Init { .. } => Some("init"),
-        // Its two servers are --from and --to; a profile would select nothing.
         Command::Volume { .. } => Some("volume"),
         _ => None,
     };
@@ -187,11 +172,6 @@ fn profile_flag(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
-/// `clean --forget-destination <HOST> --all` and `clean --prune` select
-/// across this machine — by the server named on the command, or by a
-/// checkout that is gone — so no config layer takes part, and a server
-/// chosen for the command would select nothing. The command as typed, minus
-/// the flag, when it is one of them.
 fn machine_wide_clean(cli: &Cli) -> Option<String> {
     match &cli.command {
         Command::Clean {
@@ -219,13 +199,8 @@ fn machine_wide_refusal(flag: &str, command: &str) -> anyhow::Error {
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {
-    // Compose globals typed before the command feed EVERY command,
-    // including ulak's own — otherwise a repo whose files are named
-    // compose.dev.yaml has no way in at all.
     let globals = cli.globals();
-    // Before anything reads a config layer — `ensure_global` and the agent
-    // below included — so every layer read in this process sees it, and a
-    // refused value costs no round trip.
+    // Before anything reads a config layer, `ensure_global` and the agent included.
     let typed_host = match host_flag(&cli).and_then(|host| profile_flag(&cli).map(|()| host)) {
         Ok(host) => host,
         // doctor --json owes its document even for this refusal.
@@ -234,18 +209,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Err(e) => return Err(e),
     };
-    // ulak is on this machine, so the service is on this machine —
-    // not hung off `init` (which an upgrading user never runs again) and
-    // not hung off `up -d` (whose job is a stack, not a login item).
-    // `service` itself is excluded: the agent must not install itself,
-    // and `completions` writes to stdout, which must stay pure.
+    // The agent must not install itself, and `completions` writes to stdout, which must stay pure.
     if !matches!(
         cli.command,
         Command::Service { .. } | Command::Completions { .. } | Command::Unrecognized(..)
     ) {
-        // Before the agent, deliberately: the failure path in
-        // `agent::ensure` points the user at the global config for the
-        // off switch, and that sentence should name a file that exists.
+        // Before the agent: its failure path names the global config, which must then exist.
         init::ensure_global();
         agent::ensure();
     }
@@ -254,8 +223,6 @@ fn run(cli: Cli) -> Result<ExitCode> {
     }
     match cli.command {
         Command::Init { host, .. } => {
-            // `ulak init me@box` and `ulak [init] --host me@box` write the
-            // same line, and neither selects a server for anything else.
             if let (Some(written), Some(typed)) = (host.as_deref(), typed_host.as_deref())
                 && written.trim() != typed
             {
@@ -276,8 +243,6 @@ fn run(cli: Cli) -> Result<ExitCode> {
             keep_remote,
             ..
         } => {
-            // Checked before anything connects: a refusal here costs no
-            // round trip and changes nothing.
             let resolve = crate::resolve::resolution(&keep_local, &keep_remote, dry_run)?;
             let mut command_args = Vec::new();
             if dry_run {
@@ -314,14 +279,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 b.ssh.dest,
                 b.project.remote_dir_shown()
             ));
-            // The human waits for the lock; only the service steps
-            // aside. Both then run the SAME engine, which is what stops
-            // a second one from growing.
             let _lock = (!dry_run)
                 .then(|| lockfile::WorkspaceLock::acquire(b.project.workspace_id()))
                 .transpose()?;
-            // Parsed here rather than by clap so the refusal quotes the
-            // value as it was typed, like every other Ulak refusal.
             let budget = max_delete
                 .as_deref()
                 .map(config::parse_delete_budget)
@@ -475,10 +435,6 @@ mod tests {
         assert!(text.contains("run it without --server-profile"), "{text}");
     }
 
-    /// The machine-wide `clean` forms select by the server they name or by
-    /// a checkout that is gone; a `--host` or `--server-profile` beside
-    /// them would select nothing, so each is refused before it is recorded,
-    /// with the command as typed minus the flag.
     #[test]
     fn host_and_server_profile_are_refused_on_the_machine_wide_clean() {
         let cases = [
@@ -520,7 +476,6 @@ mod tests {
                 "{argv:?}: {text}"
             );
         }
-        // The per-checkout forget and a plain clean are not machine-wide.
         for argv in [
             ["ulak", "clean", "--forget-destination", "dead-box"].as_slice(),
             &["ulak", "clean"],

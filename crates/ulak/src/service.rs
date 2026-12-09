@@ -1,57 +1,4 @@
-//! The service: close the lid, open it in the morning, keep working.
-//!
-//! Four complaints, one structural hole: nothing in ulak owned a
-//! long-lived job, so nobody created the tunnels, nobody could kill
-//! them, and nobody noticed when they died. This module is the owner.
-//!
-//! **One process, one loop, and a main thread that never touches the
-//! network.** Its only blocking point is `recv_timeout(TICK)`. That
-//! single invariant is what makes the class launchd cannot see —
-//! "running, and wedged forever" — impossible to construct here: every
-//! byte that crosses the wire crosses it inside a worker, behind a
-//! deadline, and the loop that decides what happens next is never the
-//! thread waiting for it.
-//!
-//! **One worker per destination.** Everything that reaches a server —
-//! probe, rsync, reconcile — serializes in that server's worker. That
-//! preserves the invariant `ssh -O exit` needs: no second job is in
-//! flight on the master we are about to retire.
-//!
-//! **One engine.** `sync.rs` owns both full reconciliation and its warm
-//! session selection. The service passes file paths rather than inventing
-//! another interpretation of ignores, ownership or deletion. Queued
-//! watcher notices are coalesced before choosing the next reconcile; each
-//! dirty bit stays set until the workspace lock is actually acquired.
-//! Watch pruning includes normalized protect roots as well as walk excludes:
-//! protected entries are intentionally absent from the walk's exclude list.
-//!
-//! **An edited `[sync]` reaches a running stack.** The fleet stamps each
-//! job's configuration layers on every catalog read and rebuilds a job
-//! whose layers changed — only once the change has stood still for a
-//! whole read, so a half-written file is never acted on — then asks the
-//! worker for a full reconcile under the new rules. A layer that no
-//! longer loads leaves the running job, and the rules it had, in place.
-//!
-//! **The clock is the only sensor.** Suspend, a wifi handover, a VPN
-//! drop and a server reboot are the same event — the connection is
-//! gone — and `SystemTime` is the only thing that sees all four.
-//! `Instant` on macOS is `CLOCK_UPTIME_RAW`: measured, it saw **0
-//! seconds of a 41-hour sleep**. So the wake signal is a wall-clock
-//! jump, and its answer is not "check whether the link survived" but
-//! "assume it did not". Nothing in the chain waits out a keepalive's
-//! 60 seconds or the OS's 75-second connect timeout.
-//!
-//! **A stack that is down is left alone.** No push, no pull, no tunnel,
-//! just a sparse unmultiplexed probe. The old idle tick cost 1.14 MB and
-//! ~2.9 s a round whether or not anything was running — about 1.6 GB a
-//! night for a stack nobody had started.
-//!
-//! **A project label is not workspace ownership.** Two clients can address
-//! the same Docker project name while their transported workspaces remain
-//! separate. Every live container's Compose config/working-directory labels
-//! must point into the job's workspace before the service syncs it or keeps
-//! its tunnels. The manifest proves who owns a directory; Docker's labels
-//! prove which directory the running stack actually uses. Both are required.
+//! The background service: a main loop that never touches the network, one worker per server.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -72,109 +19,42 @@ use crate::ssh::{Ssh, sh_quote};
 use crate::sync;
 use crate::ui;
 
-// ─── cadences ───────────────────────────────────────────────────────
-
-/// The main loop's heartbeat. It costs nothing — the thread does only
-/// local file reads — and a second is the resolution the wake signal
-/// needs: the lid opens, and within one tick the clock has jumped.
 const TICK: Duration = Duration::from_secs(1);
 
-/// How often the intent files are re-read. A handful of small private
-/// files; a project is only rebuilt when its intent actually changed.
 const CATALOG_EVERY: Duration = Duration::from_secs(5);
 
-// Coalesce an editor's temporary-file/rename notices. The worker also
-// merges queued notices during transfers; a 200 ms watcher delay dominated
-// small saves once each save stopped launching a new rsync process.
 const DEBOUNCE: Duration = Duration::from_millis(50);
 
-/// Above this, a wall-clock jump is a real suspend and everything is
-/// assumed dead: retire the master, kill the tunnels, rebuild.
 const HARD_WAKE: Duration = Duration::from_secs(90);
-/// Between the two, one probe decides — an NTP step or a short VM pause
-/// must not tear down tunnels that are perfectly alive.
 const SOFT_WAKE: Duration = Duration::from_secs(5);
 
-/// The backoff ladder in seconds. It starts fast because the common case
-/// is a link that is already back (the laptop woke, the wifi returned),
-/// and it ends slow because a server that has been unreachable for ten
-/// minutes will not be reached by asking harder.
 const BACKOFF: &[u64] = &[2, 5, 15, 30, 60, 120];
-/// Where a link that never comes back settles. Still probing — a
-/// service that gives up permanently is a service you have to remember
-/// to restart.
 const BLOCKED_EVERY: Duration = Duration::from_secs(300);
 
-/// How often a live stack is asked about. One batched `docker ps --format`
-/// answers for EVERY project on that server: is the link alive, is the stack
-/// up, which services are running, and which transported workspace every
-/// running container's Compose labels name.
 const PROBE_EVERY: Duration = Duration::from_secs(15);
-/// A destination whose every live stack is down is asked this rarely,
-/// and without multiplexing: silence that keeps a shared master warm is
-/// not silence.
 const SILENT_PROBE_EVERY: Duration = Duration::from_secs(120);
-/// Without a remote index this is a full reconcile. Indexed sessions audit
-/// local metadata in the background, while the read-only remote helper audits
-/// its own metadata. Saves never wait behind a periodic whole-tree rsync.
 const IDLE_RECONCILE: Duration = Duration::from_secs(60);
-/// How long to wait out a human who holds the per-workspace lock. Short
-/// enough that "the next tick is seconds away" stays honest, long enough
-/// that stepping aside is a step and not a spin.
 const LOCK_HELD_RETRY: Duration = Duration::from_secs(1);
-/// How long a stack whose compose files will not resolve waits for
-/// its next attempt.
-///
-/// Coarser than `LOCK_HELD_RETRY` on purpose: a held lock clears by
-/// itself in seconds, a YAML error does not clear until somebody edits
-/// the file — and every attempt is the whole bootstrap again, because a
-/// failed resolve stores no cache entry and so never gets cheaper (an
-/// `rm -rf`/`mkdir` over ssh, an rsync, and `docker compose config` on
-/// the server, each time). Nothing waits this out in the common case:
-/// saving the file is a `Dirty` nudge and a typed command is a doorbell,
-/// and either wakes the worker at once. Well inside `IDLE_RECONCILE`, so
-/// a fix made outside the watched set is not sat on for a whole minute.
 const RESOLVE_FAILED_RETRY: Duration = Duration::from_secs(15);
 
-/// The service's audit trail is ONE file answering one question. Binding
-/// it per-workspace would make "what did the service run?" unanswerable the
-/// moment it looks after two.
 const AUDIT: &str = "service";
 
-/// The opening of the note a stopped stack gets. Shared, because the
-/// other side of the product has to RECOGNISE it: repeating "the stack
-/// is not running" to somebody who is in the middle of typing `up` is
-/// the one complaint that is pure noise. A constant rather than two
-/// copies of a sentence, so editing it here cannot silently break the
-/// suppression there.
 pub const STACK_DOWN: &str = "the stack is not running on";
 
-// ─── the loop ───────────────────────────────────────────────────────
-
 pub fn run(foreground: bool) -> Result<ExitCode> {
-    // `auto = false` means "never in the background". It cannot mean
-    // "never at all", or the documented way to run the service by hand
-    // would be disabled by the switch that turns the automatic one off.
     if !foreground && !config::machine_config().service.auto {
         ui::info("[service] auto = false — Ulak runs nothing in the background on this machine");
         ui::dim("run it by hand whenever you want it: ulak service run --foreground");
         return Ok(ExitCode::SUCCESS);
     }
 
-    // A launch-agent label can change, a user can start the service by
-    // hand, and an installer can be interrupted halfway through a
-    // restart. None of those may create a second loop racing the first
-    // one for the heartbeat, stack state and local tunnel ports.
     let Some(_service_lock) = crate::lockfile::ServiceLock::try_acquire()? else {
         ui::info("another Ulak service is already running on this machine — leaving it in charge");
         return Ok(ExitCode::SUCCESS);
     };
     crate::audit::set_context(AUDIT);
 
-    // Kill-on-drop covers every ordinary end but not SIGKILL, and
-    // launchd promises exactly five seconds before it sends one. A
-    // leftover tunnel is a local port pointing at a server nobody
-    // maintains — and the next service would read it as "busy" forever.
+    // launchd sends SIGKILL five seconds after asking, so kill-on-drop can leave tunnels behind.
     let swept = forward::sweep_orphans();
     if swept > 0 {
         ui::warn(&format!(
@@ -191,10 +71,7 @@ pub fn run(foreground: bool) -> Result<ExitCode> {
     let mut fleet = Fleet::new(tx);
     let mut next_catalog = Instant::now();
     let mut last_seen = SystemTime::now();
-    // Written from the main thread and nowhere else, which is what makes
-    // it worth reading: this thread never touches the network, so a
-    // heartbeat that stops while the process lives is the one signal
-    // launchd structurally cannot give ("running" is all it knows).
+    // Beat only from this thread: it never touches the network, so a stale beat means wedged.
     let started = intent::now_unix();
     let build = crate::agent::own_build();
     crate::agent::beat(started, &build);
@@ -210,9 +87,6 @@ pub fn run(foreground: bool) -> Result<ExitCode> {
                 excluded,
             }) => fleet.on_watch(&mut debouncer, stack, dirs, excluded),
             Err(RecvTimeoutError::Timeout) => {}
-            // Every sender is gone, which cannot happen while the fleet
-            // holds one — so this is the watcher dying, and a service
-            // that cannot see files is not the service.
             Err(RecvTimeoutError::Disconnected) => {
                 return Err(crate::ui::fail!("the file watcher stopped unexpectedly")
                     .now("restart the service: ulak service run --foreground")
@@ -220,9 +94,6 @@ pub fn run(foreground: bool) -> Result<ExitCode> {
             }
         }
 
-        // The one sensor. Read on every pass, not on a cadence: the
-        // whole point is to see the jump within a tick of the lid
-        // opening, and the loop may have been woken by a file event.
         if let Some(hard) = woke(&mut last_seen) {
             fleet.wake(hard);
         }
@@ -239,15 +110,9 @@ pub fn run(foreground: bool) -> Result<ExitCode> {
     }
 }
 
-/// Did the wall clock jump, and is it big enough to be a suspend?
-///
-/// `SystemTime` and nothing else. Measured: `Instant` on macOS is
-/// `CLOCK_UPTIME_RAW` and saw zero seconds of a 41-hour sleep, and on
-/// Linux the same type means the opposite — one portable sensor without
-/// reaching for libc, and this is it.
+// `SystemTime`, not `Instant`: macOS `Instant` (CLOCK_UPTIME_RAW) stands still during sleep.
 fn woke(last: &mut SystemTime) -> Option<bool> {
     let now = SystemTime::now();
-    // A clock that stepped BACKWARDS is not a suspend; ignore it.
     let jump = now.duration_since(*last).unwrap_or(Duration::ZERO);
     *last = now;
     match jump {
@@ -257,14 +122,8 @@ fn woke(last: &mut SystemTime) -> Option<bool> {
     }
 }
 
-// ─── messages ───────────────────────────────────────────────────────
-
 enum Signal {
     Files(DebounceEventResult),
-    /// A worker resolved a footprint and needs these directories
-    /// watched. It cannot subscribe itself: only the main thread owns
-    /// the watcher, only workers touch the network, and keeping that
-    /// line straight is what keeps the main thread unblockable.
     Watch {
         stack: String,
         dirs: Vec<PathBuf>,
@@ -273,21 +132,10 @@ enum Signal {
 }
 
 enum Nudge {
-    /// The full job list for this destination — the worker keeps the
-    /// runtime state of the stacks that survive and drops the rest
-    /// (which closes their tunnels).
     Jobs(Vec<Job>),
     Dirty(String, Option<BTreeSet<PathBuf>>),
-    /// Somebody ran a compose command against a stack on this
-    /// destination, so this worker's picture of it is stale: ask now
-    /// instead of at the end of the cadence. `Dirty` cannot stand in for
-    /// this — it schedules a reconcile, and a reconcile never happens for
-    /// a stack the worker has not yet SEEN running. Only a probe answers
-    /// that question. See `intent::nudge` for the 82 seconds it costs.
     Look,
-    Wake {
-        hard: bool,
-    },
+    Wake { hard: bool },
 }
 
 #[derive(Clone)]
@@ -296,25 +144,14 @@ struct Job {
     project: Project,
 }
 
-// ─── the main thread's bookkeeping ──────────────────────────────────
-
 struct Fleet {
     signals: Sender<Signal>,
     workers: BTreeMap<String, Worker>,
     jobs: BTreeMap<String, Job>,
-    /// What each stack's intent looked like when its job was built, so
-    /// an unchanged file costs a read and not a rebuild.
     built: BTreeMap<String, intent::Desired>,
-    /// The configuration files each job's project was merged from, as
-    /// they stood then. `[sync]` decides what travels, so an edit to it
-    /// has to reach a running stack without a restart.
     configured: BTreeMap<String, Vec<Option<crate::selection::Stamp>>>,
-    /// An edit seen on the last reload and not acted on yet: it is acted
-    /// on only once a whole reload finds the files unchanged since.
     settling: BTreeMap<String, Vec<Option<crate::selection::Stamp>>>,
     watched: BTreeMap<String, Watch>,
-    /// The last complaint made about a stack, so a compose file that
-    /// has been deleted is reported once and not every five seconds.
     complained: BTreeMap<String, String>,
 }
 
@@ -344,13 +181,9 @@ impl Fleet {
         }
     }
 
-    /// Re-read the intent files and hand each destination its job list.
     fn reload(&mut self, debouncer: &mut Debouncer) {
         let catalog = intent::catalog();
         let present: BTreeSet<String> = catalog.iter().map(|(id, _)| id.clone()).collect();
-        // Taken for every stack, acted on only for the ones that end up
-        // with a job: a nudge left by a `down` has nothing to ask about,
-        // and consuming it here is what stops it from firing later.
         let nudged: BTreeSet<String> = catalog
             .iter()
             .filter(|(id, _)| intent::take_nudge(id))
@@ -364,12 +197,8 @@ impl Fleet {
                 continue;
             }
             let same_intent = self.built.get(id) == Some(desired);
-            // An unchanged intent is rebuilt only for an edited layer, and
-            // only once the edit has stood still for a whole reload. An
-            // editor that truncates before it writes, or two saves of one
-            // change, would otherwise hand a running stack the file in
-            // between — and an empty file is valid TOML whose defaults
-            // protect nothing.
+            // Act on an edited layer only once it stood still for a whole reload: editors
+            // truncate before writing, and an empty file is valid TOML that protects nothing.
             let seen = match self.jobs.get(id) {
                 Some(job) if same_intent => Some(config_stamps(&job.project)),
                 _ => None,
@@ -384,16 +213,7 @@ impl Fleet {
                     continue;
                 }
             }
-            // `desired.json` is untrusted input by contract: it is plain
-            // JSON on disk that a process holding the user's ssh keys
-            // will act on. Rebuilding through `Invocation` is what gives
-            // its paths the same checking a typed `-f` gets. The pinned
-            // workspace binds those paths to the bytes the declaration
-            // used; the directory id independently binds the file to one
-            // Docker project on one daemon. Neither may be rewritten to
-            // make the service act on an arbitrary checkout or host.
             let rebuilt = desired.project_for_stack(id);
-            // A layer that moved while it was read is read again next time.
             if let (Some(before), Some(job)) = (&seen, self.jobs.get(id))
                 && config_stamps(&job.project) != *before
             {
@@ -404,8 +224,7 @@ impl Fleet {
                     self.settling.remove(id);
                     self.complained.remove(id);
                     self.built.insert(id.clone(), desired.clone());
-                    // What was read, not what is there now: an edit that
-                    // lands after the check above is still owed a reload.
+                    // What was read, not what is there now: a later edit is still owed a reload.
                     let stamps = seen.clone().unwrap_or_else(|| config_stamps(&project));
                     self.configured.insert(id.clone(), stamps);
                     if same_intent {
@@ -421,18 +240,13 @@ impl Fleet {
                 }
                 Err(e) => {
                     self.complain(id, &ui::flatten(&e));
-                    // A configuration mid-edit is often half-written: a
-                    // running stack keeps the rules it has, tunnels and
-                    // all, and the next reload tries again. Only an intent
-                    // that cannot be rebuilt retires it.
+                    // A half-written config keeps the running job and its rules.
                     if !(same_intent && self.jobs.contains_key(id)) {
                         self.retire(debouncer, id);
                     }
                 }
             }
         }
-        // A stack whose state directory is gone (a `clean`) stops being
-        // anyone's business, tunnels included.
         let stale: Vec<String> = self
             .jobs
             .keys()
@@ -443,15 +257,12 @@ impl Fleet {
             self.retire(debouncer, &id);
         }
         self.dispatch(&nudged);
-        // After the job list, which carries the new rules to the worker:
-        // the warm plan was walked under the old ones, so only a full
-        // reconcile may follow.
+        // Only after the job list carried the new rules: the warm plan was walked under the old.
         for id in reconfigured {
             self.nudge(&id, None);
         }
     }
 
-    /// Group the jobs by destination and give every worker its share.
     fn dispatch(&mut self, nudged: &BTreeSet<String>) {
         let mut by_dest: BTreeMap<String, Vec<Job>> = BTreeMap::new();
         let mut homeless: Vec<(String, String)> = Vec::new();
@@ -469,19 +280,11 @@ impl Fleet {
             if let Some(w) = self.workers.get_mut(dest) {
                 w.jobs = jobs.clone();
                 let _ = w.tx.send(Nudge::Jobs(jobs.clone()));
-                // The job list itself cannot carry this: it is sent on
-                // every catalog read, so a flag inside it would either
-                // fire once and be forgotten or fire forever. The nudge
-                // was consumed from disk, so it is spent here.
                 if jobs.iter().any(|j| nudged.contains(&j.id)) {
                     let _ = w.tx.send(Nudge::Look);
                 }
             }
         }
-        // A destination with nothing left keeps its worker but is told
-        // so: retiring the thread while it might be mid-reconcile would
-        // mean either blocking the main loop on a join or racing a
-        // replacement, and an idle worker costs one sleeping thread.
         let idle: Vec<String> = self
             .workers
             .keys()
@@ -502,9 +305,6 @@ impl Fleet {
         if self.workers.contains_key(dest) {
             return;
         }
-        // Built HERE, not in the worker: it only reads the environment
-        // and creates a private directory, and a failure must not become
-        // a thread that dies on every respawn.
         let ssh = match Ssh::new(dest) {
             Ok(ssh) => ssh,
             Err(e) => {
@@ -524,10 +324,6 @@ impl Fleet {
         );
     }
 
-    /// A worker that panicked leaves the main thread's heartbeat fresh
-    /// and every `status.json` it wrote still saying "up". So the loop
-    /// asks, every tick, whether the threads it is reporting for are
-    /// still there — and starts them again if they are not.
     fn keep_workers_alive(&mut self) {
         let dead: Vec<String> = self
             .workers
@@ -619,10 +415,7 @@ impl Fleet {
         }
         self.unwatch(debouncer, &stack);
         for dir in &dirs {
-            // Two `-p` stacks from one checkout watch the same bytes.
-            // `unwatch` is path-wide, not owner-aware: subscribing twice
-            // and retiring one stack would silently blind the other. One
-            // physical watch therefore serves every logical stack.
+            // `unwatch` is path-wide, so one physical watch serves every stack over these dirs.
             let already_watched = self.watched.values().any(|w| w.dirs.contains(dir));
             if !already_watched && let Err(e) = debouncer.watch(dir, RecursiveMode::Recursive) {
                 ui::warn(&format!("cannot watch {}: {e}", dir.display()));
@@ -682,8 +475,6 @@ type Debouncer = notify_debouncer_full::Debouncer<
     notify_debouncer_full::RecommendedCache,
 >;
 
-// ─── one destination ────────────────────────────────────────────────
-
 fn spawn_worker(
     dest: String,
     ssh: Ssh,
@@ -697,16 +488,10 @@ fn spawn_worker(
     (tx, handle)
 }
 
-/// How the link to one destination is doing.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Link {
     Up,
-    Down {
-        attempts: u32,
-    },
-    /// The ladder ran out. Still probed, just rarely — and the word is
-    /// different from "down" on purpose, because "it has been failing
-    /// for ten minutes" is a different sentence from "it just failed".
+    Down { attempts: u32 },
     Blocked,
 }
 
@@ -720,58 +505,36 @@ impl Link {
     }
 }
 
-/// Everything the service knows about one Docker stack while it runs.
 struct Live {
     project: Project,
     fp: Option<Footprint>,
     tunnels: Option<Tunnels>,
-    /// `[forward] reverse`: closed wherever `tunnels` is, for the same
-    /// reason — a server port carried back over a link nobody tends.
     reverse: Option<Reverses>,
-    /// A file changed and the reconcile has not happened yet. Cleared
-    /// only once the lock is actually in hand — a tick skipped for a
-    /// human's `up` must not swallow the save that triggered it.
+    // Cleared only once the workspace lock is in hand, so a tick skipped for a human keeps it.
     dirty: bool,
     pending: Option<BTreeSet<PathBuf>>,
     session: sync::Session,
     due: Instant,
     stack_up: bool,
-    /// The services the last probe saw a running, non-one-off container
-    /// for — the difference between a tunnel that is OPEN and one that
-    /// ANSWERS. The tunnel set deliberately follows the compose model,
-    /// not the containers (holding a later service's port from the first
-    /// moment is the feature), so this is the only thing that can say
-    /// "open, but nobody home". Filled where `stack_up` is, cleared
-    /// where the tunnels are dropped.
     running_services: BTreeSet<String>,
-    /// Why this stack is not being maintained, if it is not.
     blocked: Option<String>,
     last_sync: u64,
     pulled_total: u64,
     trouble: Option<String>,
-    /// The files the last successful reconcile held as conflicts. A
-    /// failed reconcile leaves it as it was: an error proves nothing
-    /// was resolved.
     conflicts: Vec<String>,
-    /// Warnings already spoken. The service runs for weeks; saying the
-    /// same thing every fifteen seconds is how a log becomes unreadable.
     said: BTreeSet<String>,
     watched: Vec<PathBuf>,
 }
 
 impl Live {
     fn new(project: Project, id: &str) -> Live {
-        // Carry the counters across a restart: "142 files came back
-        // while you were away" is the one number a user cannot
-        // reconstruct afterwards, and resetting it on every service
-        // start would quietly make it a lie.
         let previous = intent::read_status(id);
         Live {
             project,
             fp: None,
             tunnels: None,
             reverse: None,
-            dirty: true, // a fresh service reconciles once, on purpose
+            dirty: true,
             pending: None,
             session: sync::Session::default(),
             due: Instant::now(),
@@ -781,7 +544,6 @@ impl Live {
             last_sync: previous.as_ref().map(|s| s.last_sync_unix).unwrap_or(0),
             pulled_total: previous.as_ref().map(|s| s.pulled_total).unwrap_or(0),
             trouble: None,
-            // Until the reconcile a fresh service owes says otherwise.
             conflicts: previous.map(|s| s.conflicts).unwrap_or_default(),
             said: BTreeSet::new(),
             watched: Vec::new(),
@@ -803,12 +565,7 @@ struct Dest {
     since: u64,
     next_probe: Instant,
     stacks: BTreeMap<String, Live>,
-    /// Why the link is down, when ssh said something worth repeating.
-    /// It belongs to the destination and not to a stack: a key the
-    /// server will not take is not one project's problem.
     trouble: Option<String>,
-    /// The last one said out loud. A service runs for weeks; repeating
-    /// the same sentence every two seconds is how a log stops being read.
     said_trouble: Option<String>,
 }
 
@@ -834,10 +591,6 @@ impl Dest {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
-            // A transfer can accumulate hundreds of watcher messages.
-            // Apply the already queued facts before deciding what work is
-            // owed. The cap leaves time for network work under continuous
-            // edits; it never discards the remaining queue.
             for nudge in rx.try_iter().take(1024) {
                 self.accept(nudge);
             }
@@ -858,20 +611,9 @@ impl Dest {
                     }
                 }
             }
-            // `step()` runs at the bottom of this loop, so the probe
-            // is the very next thing that happens.
-            //
-            // The ladder restarts too, deliberately matching
-            // `on_wake`'s soft path below: somebody typing a command
-            // is the same signal as a lid opening — the world may
-            // have moved. Without it every doorbell rung during an
-            // outage BURNS a rung (`link_failed` counts each failed
-            // probe), so five `ulak docker compose ps` while the wifi is out
-            // would declare the link Blocked — a sentence about ten
-            // minutes of failure, said about seventy seconds of it —
-            // and then hold the tunnels shut for the five-minute
-            // plateau after the wifi came back.
             Nudge::Look => {
+                // Restart the ladder like `on_wake`: each failed probe burns a rung, so
+                // commands typed during an outage would otherwise declare the link Blocked.
                 if let Link::Down { .. } | Link::Blocked = self.link {
                     self.set_link(Link::Down { attempts: 0 });
                 }
@@ -881,9 +623,6 @@ impl Dest {
         }
     }
 
-    /// How long to sleep before something is due. The channel wakes us
-    /// earlier whenever a file changes, so this only bounds the idle
-    /// cadences.
     fn wait(&self) -> Duration {
         if self.stacks.is_empty() {
             return TICK * 5;
@@ -891,19 +630,8 @@ impl Dest {
         let now = Instant::now();
         let mut next = self.next_probe;
         if self.link == Link::Up {
-            // `blocked` is why this is not simply `stack_up`. A stack
-            // refused for a UUID mismatch is still RUNNING on the server,
-            // so `probe` keeps `stack_up` true, while `tend` returns at
-            // its first line and never reaches the `reconcile` that moves
-            // `due` — leaving a `due` in the past that drags this sleep
-            // down to the 50 ms floor below, for as long as the mismatch
-            // stands (which is until a human removes the local `uuid`
-            // file). And this sleep belongs to the whole DESTINATION, so
-            // every other stack on this worker is tended twenty times
-            // a second along with it. Nothing is owed to a stack
-            // nothing can advance: only a probe clears a mismatch, and
-            // `next_probe` already schedules that — the same exclusion
-            // `probe` makes when it settles its own cadence.
+            // A blocked stack's past `due` would pin this destination-wide sleep at the floor;
+            // only a probe can unblock it, and `next_probe` already schedules that.
             for m in self
                 .stacks
                 .values()
@@ -921,20 +649,12 @@ impl Dest {
 
     fn take(&mut self, jobs: Vec<Job>) {
         let wanted: BTreeSet<String> = jobs.iter().map(|j| j.id.clone()).collect();
-        // Dropping a Live closes its tunnels — that is how `ulak
-        // down` gets the ports back without anyone sending a signal.
         self.stacks.retain(|id, _| wanted.contains(id));
         for job in jobs {
             match self.stacks.get_mut(&job.id) {
-                // The intent changed under us (a new -f, a new profile):
-                // take the new project, keep the counters. New `[sync]`
-                // rules move what the watcher skips, not what it watches,
-                // so the next resolve has to say so again — and the paths
-                // gathered so far were judged under the old rules, so the
-                // next pass is a full one. The fleet's nudge asks for that
-                // too, but it can arrive after a step has already run.
                 Some(live) => {
                     if live.project.config.sync != job.project.config.sync {
+                        // Paths gathered so far were judged under the old rules.
                         live.watched.clear();
                         live.dirty = true;
                         live.pending = None;
@@ -949,20 +669,13 @@ impl Dest {
         }
     }
 
-    /// The lid opened, or the clock stepped.
-    ///
-    /// Hard means the connection is not interrogated, it is buried:
-    /// retire the master, kill the tunnels, probe now. Waiting for ssh
-    /// to notice by itself costs the 72 seconds the master needs to
-    /// declare a dead link, and `-O check` lies for every one of them.
+    // Hard wakes bury the master instead of asking: `ssh -O check` reports a dead link as alive.
     fn on_wake(&mut self, hard: bool) {
         if hard {
             for m in self.stacks.values_mut() {
                 m.tunnels = None;
                 m.reverse = None;
                 m.session = sync::Session::default();
-                // The sensor died with the connection: what was running
-                // before the lid closed is a memory, not a report.
                 m.running_services.clear();
                 m.dirty = true;
                 m.pending = None;
@@ -970,10 +683,6 @@ impl Dest {
             self.ssh.close_master();
             self.set_link(Link::Down { attempts: 0 });
         } else if let Link::Down { .. } | Link::Blocked = self.link {
-            // A short jump does not tear anything down, but it does mean
-            // the world may have changed — so the ladder starts over
-            // rather than making a laptop that just woke wait out a
-            // five-minute plateau.
             self.set_link(Link::Down { attempts: 0 });
         }
         self.next_probe = Instant::now();
@@ -1000,19 +709,10 @@ impl Dest {
         }
     }
 
-    // ─── the probe ──────────────────────────────────────────────────
-
     fn probe(&mut self) {
-        // Decision 2: when every live stack on this server is down, this
-        // destination is meant to be SILENT — and a probe that opens or
-        // renews a shared master is not silence.
         let silent = self.stacks.values().all(|m| !m.stack_up);
         let script = self.probe_script();
-        // The ladder spaces ATTEMPTS, not gaps between them. A probe
-        // against an unreachable server spends `ConnectTimeout` — ten
-        // measured seconds — going nowhere, and that time is already
-        // everything backoff exists to buy. Counting it twice made a
-        // healed link take three rungs to notice.
+        // The ladder spaces attempts, not gaps: a failed connect already spent its timeout.
         let attempted = Instant::now();
         let result = if silent {
             self.ssh.probe_direct(&script)
@@ -1022,9 +722,6 @@ impl Dest {
 
         let out = match result {
             Ok(out) if !out.timed_out && out.status.code() != Some(255) => out,
-            // ssh's own words are the difference between "the server is
-            // asleep" and "your key is locked" — two silences that look
-            // identical from the outside and need opposite answers.
             Ok(out) => {
                 let why = ssh_trouble(&self.dest, &String::from_utf8_lossy(&out.stderr));
                 return self.link_failed(attempted, why);
@@ -1039,8 +736,6 @@ impl Dest {
         self.set_link(Link::Up);
         if !matches!(was, Link::Up) {
             for m in self.stacks.values_mut() {
-                // Everything on the far side may have moved while we
-                // were away: reconcile before believing the stack.
                 m.dirty = true;
                 m.pending = None;
                 m.said.clear();
@@ -1061,22 +756,15 @@ impl Dest {
                 was_up
             };
             if sighting.labels_readable {
-                // The same rows, one more question: which services those
-                // containers vouch for. Unreadable labels keep the old
-                // answer for the same reason `stack_up` keeps its own.
                 m.running_services = crate::compose::running_services(containers);
             }
             if was_up && !m.stack_up {
-                // Not an error: `ulak docker compose down` looks exactly like this.
                 m.tunnels = None;
                 m.reverse = None;
                 m.session = sync::Session::default();
                 m.said.clear();
             }
             if !was_up && m.stack_up {
-                // Whatever we last complained about belonged to a stack
-                // that was not running; carrying it forward would leave
-                // `status` explaining a state that has just ended.
                 m.trouble = None;
                 m.said.clear();
             }
@@ -1097,8 +785,6 @@ impl Dest {
                 m.say(&why);
             }
         }
-        // Settled after the stacks are, not before: the cadence is a
-        // consequence of what this round just learned.
         let busy = sighting.engine
             && (!sighting.labels_readable
                 || self
@@ -1113,16 +799,7 @@ impl Dest {
             };
     }
 
-    /// One round trip for the whole destination: every running Compose
-    /// container's project/config/working-dir labels, and what each
-    /// workspace's manifest says.
-    ///
-    /// Deliberately NOT through `config::bind`. That path resolves the
-    /// compose model, and a stale footprint cache turns this 0.27-second
-    /// question into a bootstrap of 3–13 remote calls — for a stack that
-    /// may not even be running. (Re-measured after the round became
-    /// `docker ps --format`: 0.25–0.28 s over a warm control socket,
-    /// Docker 29.6.2, 21 Compose containers on the destination.)
+    // Not through `config::bind`: a stale footprint cache would turn this into a bootstrap.
     fn probe_script(&self) -> String {
         let mut script = ps_one_round();
         for (id, m) in &self.stacks {
@@ -1137,14 +814,10 @@ impl Dest {
     }
 
     fn link_failed(&mut self, attempted: Instant, why: Option<String>) {
-        // Persistent observers and writers must retire before their SSH
-        // master. Reconnecting starts a fresh observation window.
+        // Observers and writers retire before their SSH master.
         for m in self.stacks.values_mut() {
             m.session = sync::Session::default();
         }
-        // Said once per distinct sentence, and kept for `status` — a
-        // service with no terminal has nowhere else to be heard, and a
-        // locked key must not turn into a silent climb up the ladder.
         if let Some(why) = &why
             && self.said_trouble.as_ref() != Some(why)
         {
@@ -1155,10 +828,6 @@ impl Dest {
         let attempts = match self.link {
             Link::Down { attempts } => attempts + 1,
             Link::Up => {
-                // The master carried the command that just failed, so it
-                // is the prime suspect rather than an innocent
-                // bystander — and with the tunnels off that socket,
-                // retiring it costs nothing but a reconnect.
                 self.ssh.close_master();
                 ui::warn(&format!(
                     "{} stopped answering — retrying, and everything will be rebuilt when it is back",
@@ -1168,9 +837,6 @@ impl Dest {
             }
             Link::Blocked => BACKOFF.len() as u32 + 1,
         };
-        // The tunnels cannot outlive the link they run over, and leaving
-        // them holding local ports would make `localhost:8080` a socket
-        // that connects and then answers nothing.
         for m in self.stacks.values_mut() {
             m.tunnels = None;
             m.reverse = None;
@@ -1181,15 +847,10 @@ impl Dest {
             None => (BLOCKED_EVERY, Link::Blocked),
         };
         self.set_link(link);
-        // From when the attempt BEGAN: a rung the failed connect already
-        // outlasted has been served.
         self.next_probe = (attempted + rung).max(Instant::now());
         self.publish();
     }
 
-    /// `since` follows the WORD, not the attempt count: `status` says
-    /// "down for 3 minutes", and a counter that reset the clock on every
-    /// failed retry would make that read "down for 2 seconds" forever.
     fn set_link(&mut self, link: Link) {
         if self.link.word() != link.word() {
             self.since = intent::now_unix();
@@ -1197,9 +858,6 @@ impl Dest {
         self.link = link;
     }
 
-    // ─── one workspace, one pass ───────────────────────────────────────
-
-    /// Returns whether anything happened worth republishing.
     fn tend(&mut self, id: &str) -> bool {
         let Some(m) = self.stacks.get(id) else {
             return false;
@@ -1207,8 +865,6 @@ impl Dest {
         if m.blocked.is_some() {
             return false;
         }
-        // Decision 2, and the whole of the measured nightly cost: a
-        // stack that is not running gets nothing at all.
         if !m.stack_up {
             let up = crate::management::compose_command(&m.project, &["up", "-d"]);
             let had = m.tunnels.is_some() || m.reverse.is_some();
@@ -1222,14 +878,8 @@ impl Dest {
             }
             return had;
         }
+        // Move `due` on failure: a failed resolve caches nothing, and a past `due` spins `wait()`.
         if !self.resolve(id) {
-            // `wait()` sleeps until the earliest `due` of every live
-            // stack, so returning with a `due` still in the past is
-            // not "try again later" — it is trying again at the 50 ms
-            // floor, forever. That costs more here than anywhere else:
-            // a failed resolve caches nothing, so every one of those
-            // passes pays the full bootstrap round trip against the
-            // server for as long as the compose file stays broken.
             if let Some(m) = self.stacks.get_mut(id) {
                 m.due = Instant::now() + RESOLVE_FAILED_RETRY;
             }
@@ -1247,13 +897,6 @@ impl Dest {
         true
     }
 
-    /// Make sure the footprint is current, and tell the main thread what
-    /// to watch when it moved.
-    ///
-    /// `resolve_cached` re-resolves by itself when a compose or env file
-    /// changed, so editing one moves the watched set with it — no
-    /// separate "did a model file change?" bookkeeping, which is where
-    /// `watch` used to get it wrong.
     fn resolve(&mut self, id: &str) -> bool {
         let Dest {
             ssh,
@@ -1301,10 +944,6 @@ impl Dest {
         }
         let Some(fp) = &m.fp else { return false };
         let doctor = crate::management::root_command(&m.project, &["doctor"]);
-        // The `[forward]` settings ride on the job's project, so an edited
-        // layer reaches this call through `reload` → `take` like every
-        // other setting, and `covers` below compares both ends of each
-        // tunnel — extras included — and the reverse entries.
         let plan = match forward::plan(fp, &doctor, &m.project.config.forward) {
             Ok(plan) => plan,
             Err(e) => {
@@ -1316,19 +955,8 @@ impl Dest {
             m.say(w);
         }
 
-        // A healthy set that already covers the plan is left alone —
-        // unless a port it had to leave behind has since been freed.
-        // `covers` counts a blocked port as covered, so a partially
-        // blocked set matched and this returned before any probe: the
-        // user quit whatever held 5432 and ulak went on reporting it as
-        // NOT tunneled until the stack cycled or the service restarted.
-        //
-        // A live set that does NOT cover the plan is a change, not a death
-        // — a published port or a `[forward] remap` / `extra` edit — and
-        // is said as one, so the log does not report a failure nobody had.
-        //
-        // Labelled rather than returned from: the reverse tunnels below
-        // are tended on every pass, whatever the local set decided.
+        // A labelled block, not an early exit: the reverse tunnels are tended on every pass.
+        // `covers` counts a blocked port as covered, so a freed one needs its own check.
         let local = 'local: {
             let mut freed = false;
             let mut changed = false;
@@ -1358,9 +986,6 @@ impl Dest {
             match Tunnels::open(ssh, id, plan.wanted) {
                 Ok(tunnels) => {
                     for t in tunnels.blocked() {
-                        // Named, never skipped in silence: a forward ulak
-                        // announced but did not make is the failure class
-                        // this product exists to remove.
                         m.say(&format!(
                             "{} NOT tunneled ({}) — something on this machine already listens there; who: lsof -i :{}{}",
                             t.local_port,
@@ -1389,19 +1014,7 @@ impl Dest {
         };
         let Some(fp) = m.fp.clone() else { return };
 
-        // The service never waits for a lock. A human's `up` is holding
-        // it; the next tick is seconds away and `dirty` is still set, so
-        // nothing is lost by stepping aside.
-        //
-        // Moving `due` is what makes that sentence TRUE. `wait()` sleeps
-        // until the earliest of `next_probe` and every live stack's
-        // `due`, with a 50 ms floor — so returning here without touching
-        // a `due` that is already in the past is not stepping aside, it
-        // is spinning this thread at 20 Hz. Each of those passes re-reads
-        // the footprint cache, re-parses the compose model and rewrites
-        // status.json, for as long as the lock is held; for `up` that is
-        // the whole pull back. The hole predates the doorbell, but the
-        // doorbell is what makes the service arrive here on every `up`.
+        // Never wait for a human's lock, but move `due`: a past one spins `wait()` at 20 Hz.
         let workspace_id = m.project.workspace_id();
         let lock = match WorkspaceLock::try_acquire(workspace_id) {
             Ok(Some(lock)) => lock,
@@ -1440,9 +1053,6 @@ impl Dest {
                 dry_run: false,
                 max_delete_override: None,
                 quiet: true,
-                // Never Ask: a service has no terminal to ask in, and a
-                // deletion budget must never be the reason a workspace
-                // stops being maintained.
                 over_budget: sync::OverBudget::Report,
             },
             &mut m.session,
@@ -1472,32 +1082,20 @@ impl Dest {
                 let msg = ui::flatten(&e);
                 m.trouble = Some(msg.clone());
                 m.say(&msg);
-                // A failed reconcile is still owed: keep it dirty rather
-                // than waiting out the idle cadence.
                 m.dirty = true;
                 m.pending = None;
             }
         }
     }
 
-    /// Write what `ulak status` reads. One writer per file — this
-    /// worker owns every stack on this destination — so the atomic
-    /// rename in `intent` is the whole of the concurrency story.
     fn publish(&self) {
         for (id, m) in &self.stacks {
             let mut tunnels = m.tunnels.as_ref().map(Tunnels::states).unwrap_or_default();
-            // Stamped HERE, not in forward.rs: liveness is the probe's
-            // answer, and `states()` stays the owner of "did I make this
-            // forwarding". A second computation path in the tunnel
-            // engine is what the One-Answer rule exists to prevent.
             mark_service_running(&mut tunnels, &m.running_services);
             let reverse = m.reverse.as_ref().map(Reverses::states).unwrap_or_default();
             let note = m
                 .blocked
                 .clone()
-                // Before the stack's own trouble: when the link is the
-                // problem, everything else a stack could say is a
-                // consequence of it.
                 .or_else(|| self.trouble.clone())
                 .or_else(|| m.trouble.clone())
                 .or_else(|| {
@@ -1545,13 +1143,6 @@ impl Dest {
     }
 }
 
-/// The stack's own trouble after a successful reconcile, in one note.
-///
-/// A conflict leads: it is a file whose edits reach neither end, and
-/// unlike a pending deletion nothing a later sync does on its own will
-/// settle it. `ulak sync` alone does not either — it holds the file again
-/// — so the next step names what settles it first. Both facts are kept
-/// when both hold; `note` is the one sentence `stack_complaint` repeats.
 fn reconcile_trouble(
     conflicts: &[String],
     pending_deletions: usize,
@@ -1571,11 +1162,8 @@ fn reconcile_trouble(
     }
 }
 
-/// How many conflicted files the one-sentence note names before it
-/// counts the rest; `ulak status` lists them all.
 const NAMED_CONFLICTS: usize = 3;
 
-/// One sentence for a non-empty conflict list, naming the first few.
 fn conflict_note(conflicts: &[String], sync: &str) -> Option<String> {
     if conflicts.is_empty() {
         return None;
@@ -1595,25 +1183,12 @@ fn conflict_note(conflicts: &[String], sync: &str) -> Option<String> {
     ))
 }
 
-/// The probe's liveness answer, stamped onto the tunnel report the CLI
-/// reads. Three states leave here: open and answered, open with nobody
-/// behind it (`Some(false)`), and not open at all — where the first two
-/// used to be one line, and a user debugged a server-side service they
-/// had never started. A blocked port is stamped too: the answer is just
-/// as true for it, and a special case would be a rule nobody needs.
-///
-/// A `[forward] extra` port has no service to ask about, so it keeps
-/// `None` and reads like an older report rather than "nobody running".
 fn mark_service_running(tunnels: &mut [crate::intent::TunnelState], running: &BTreeSet<String>) {
     for t in tunnels.iter_mut().filter(|t| !t.service.is_empty()) {
         t.service_running = Some(running.contains(&t.service));
     }
 }
 
-/// Subtrees whose churn must not wake a sync — `.git` internals, and
-/// whatever `[sync] exclude` or a build's `.dockerignore` keeps off the
-/// server. Computed where the footprint is, so the main thread's event
-/// triage stays a prefix match.
 fn excluded_subtrees(project: &Project, fp: &Footprint) -> Vec<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
     let build = fp.build_filter();
@@ -1634,10 +1209,6 @@ fn excluded_subtrees(project: &Project, fp: &Footprint) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Keep a stack's `[forward] reverse` tunnels matching its plan: build
-/// them when the plan changed, notice the ones the server refused or
-/// dropped, and retry those at `forward`'s pace. Answers whether the
-/// report changed.
 fn tend_reverse(ssh: &Ssh, id: &str, m: &mut Live, wanted: Vec<ReversePort>) -> bool {
     if wanted.is_empty() {
         return m.reverse.take().is_some();
@@ -1665,13 +1236,8 @@ fn tend_reverse(ssh: &Ssh, id: &str, m: &mut Live, wanted: Vec<ReversePort>) -> 
     changed
 }
 
-/// The way out of a busy local port that a plain "who holds it" misses:
-/// another local number, through `[forward] remap` — or, when a remap
-/// already chose this one, a different one.
 fn blocked_hint(t: &forward::Tunnel) -> String {
     if t.is_extra() {
-        // Suggesting `remote+10000` to an entry that already chose a local
-        // port would hand back the very entry that just failed.
         return match t.remapped() {
             None => format!(
                 "; or bring it home elsewhere: [forward] extra = [\"{}:{}\"]",
@@ -1695,8 +1261,6 @@ fn blocked_hint(t: &forward::Tunnel) -> String {
     }
 }
 
-/// Ten thousand up is the convention people already use for a second
-/// Postgres (15432); past the top it is left for them.
 fn suggested_local(remote: u32) -> String {
     match remote + 10_000 {
         p if p <= 65_535 => p.to_string(),
@@ -1704,12 +1268,6 @@ fn suggested_local(remote: u32) -> String {
     }
 }
 
-/// The files a stack's configuration would be merged from now: the
-/// project and checkout layers of the nearest config home and the global
-/// one. Any write, a new file or a removed one changes the answer — a
-/// layer created nearer the project too, which moves the home itself, and
-/// an edit through a symlink, since a dotfiles checkout edits the file a
-/// link points at.
 fn config_stamps(project: &Project) -> Vec<Option<crate::selection::Stamp>> {
     let home = crate::config::find_config_home(&project.inv.project_dir);
     [
@@ -1733,18 +1291,7 @@ fn protected_subtrees(anchor: &Path, protect: &[String]) -> Vec<PathBuf> {
         .collect()
 }
 
-// ─── reading the probe ──────────────────────────────────────────────
-
-/// Every RUNNING Compose container's ownership labels, in one SSH round
-/// and one DOCKER round. No compose model and no per-container
-/// subprocess participates; `compose::running_labels_script` owns the
-/// label format so `clean` and `up` cannot ask a different question.
-///
-/// The single docker process is load-bearing, not a saving: asking `ps`
-/// for the ids and `inspect` for their labels lets a container end in
-/// between, and a nonzero `inspect` then reads as "this destination's
-/// labels are unreadable" — which blocks every stack on it and drops
-/// every tunnel. See `compose::label_format`.
+// One docker process: `ps` then `inspect` races a container exit, and unreadable labels block.
 fn ps_one_round() -> String {
     format!(
         "{} 2>/dev/null || echo ULAK_NO_ENGINE\n",
@@ -1758,13 +1305,7 @@ const MANIFEST_MARK: &str = "==ULAK:manifest ";
 struct Sighting {
     engine: bool,
     labels_readable: bool,
-    /// Compose project → every running container carrying that project
-    /// label. Keeping the rows, rather than only the project names, is what
-    /// lets each job prove the stack uses its transported workspace.
     containers: BTreeMap<String, Vec<crate::compose::ContainerLabels>>,
-    /// stack id → the UUID its sync workspace's manifest carries. Absent means
-    /// there is no manifest there at all, which is simply "not synced
-    /// yet" and never a conflict.
     manifests: BTreeMap<String, String>,
 }
 
@@ -1836,30 +1377,12 @@ fn running_workspace_mismatch(
     ))
 }
 
-/// Does the workspace on the server still belong to this machine?
-///
-/// Automatic client namespaces keep ordinary independent machines apart.
-/// Two clients can deliberately configure the same namespace, however, or
-/// copy/reset their local state, and then the manifest's identity and
-/// local_root can be identical for both. Only the UUID can tell those claims
-/// apart, and only if each client kept the one it minted.
-///
-/// The cost of being wrong is not a one-off accident: two services
-/// running around the clock would push and delete each other's files
-/// forever. So a workspace that fails this is not taken live, and the
-/// reason is said out loud rather than shown as a mysterious churn.
 fn mismatch(id: &str, on_server: Option<&String>, dest: &str, sync: &str) -> Option<String> {
     let server_uuid = on_server?;
     let mine = crate::invocation::recorded_uuid(id)?;
     if *server_uuid == mine {
         return None;
     }
-    // Measured on a real project: the old wording said "ANOTHER machine"
-    // and offered `ulak clean` — destroying the workspace — as the only
-    // way out. Both were wrong for the case that actually happened: this
-    // machine's own v0.3 workspace, whose local record had been lost. The
-    // sentence now names both readings, and the way back is the one that
-    // keeps the data.
     Some(format!(
         "this machine's claim on the workspace at {dest} does not match the one there, so the service will not touch it — two clients maintaining one workspace delete each other's files forever. If that workspace is somebody else's, configure a different [workspace] namespace here. If it is YOURS (this machine refused it once, or its state was reset), take it back: rm {}   then: {sync}",
         crate::intent::workspace_dir_path(id)
@@ -1868,18 +1391,7 @@ fn mismatch(id: &str, on_server: Option<&String>, dest: &str, sync: &str) -> Opt
     ))
 }
 
-/// What ssh said, turned into a sentence with a way out of it.
-///
-/// Measured for this phase, because it never had been: a
-/// passphrase-protected key, with no agent and no terminal, produces **no
-/// prompt at all**. ssh skips that key in silence and falls through to
-/// the next method, so a LOCKED key and a WRONG key leave byte-for-byte
-/// the same stderr — `Permission denied (publickey,password)`. There is
-/// one signature to match, and its sentence has to carry both readings.
-///
-/// Without this, the whole class arrives as silence: a service that has
-/// been climbing the backoff ladder since the last reboot, because the
-/// keychain was not unlocked yet when it started.
+// With no agent and no tty, ssh skips a locked key silently: its stderr matches a wrong key's.
 fn ssh_trouble(dest: &str, stderr: &str) -> Option<String> {
     let said = |s: &str| stderr.contains(s);
     if said("Permission denied") || said("Too many authentication failures") {
@@ -1905,11 +1417,7 @@ fn ssh_trouble(dest: &str, stderr: &str) -> Option<String> {
     None
 }
 
-/// inotify (notify's Linux backend) also reports `IN_OPEN` and
-/// `IN_CLOSE_NOWRITE` as `EventKind::Access`. Ulak's own reconcile
-/// reads the project, so counting reads as changes makes every
-/// reconcile schedule the next one (a busy loop). `Close(Write)`
-/// (`IN_CLOSE_WRITE`) is kept because it signals a finished write.
+// inotify reports opens and reads as `Access`; counting Ulak's own reads loops the reconcile.
 fn is_read_only_event(kind: &notify_debouncer_full::notify::EventKind) -> bool {
     use notify_debouncer_full::notify::EventKind;
     use notify_debouncer_full::notify::event::{AccessKind, AccessMode};
@@ -1923,14 +1431,6 @@ fn is_read_only_event(kind: &notify_debouncer_full::notify::EventKind) -> bool {
 mod tests {
     use super::*;
 
-    /// `[sync]` decides what travels, so a running service has to see it
-    /// change: a layer appearing beside the stack, an edit to one and an
-    /// edit through a link each give a new answer. The fleet acts on one
-    /// only after it has stood still for a whole reload, keeps a running
-    /// job when the new file does not load, and asks for a full reconcile
-    /// only after the job list has carried the new rules to the worker.
-    /// The fleet half is pinned on the source, for the reason the test
-    /// below gives.
     #[test]
     fn an_edit_to_a_configuration_layer_reaches_the_running_service() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1953,7 +1453,6 @@ mod tests {
         std::fs::write(&project_layer, "[sync]\nexclude = [\"a\", \"c\"]\n").unwrap();
         let edited = config_stamps(&project);
         assert_ne!(edited, local, "the project layer changed");
-        // A layer that is a link: the edit lands on the file it points at.
         let target = tmp.path().join("dotfiles-ulak.toml");
         std::fs::write(&target, "[sync]\nexclude = [\"d\"]\n").unwrap();
         std::fs::remove_file(dir.join(crate::config::LOCAL_CONFIG)).unwrap();
@@ -1962,8 +1461,6 @@ mod tests {
         std::fs::write(&target, "[sync]\nexclude = [\"d\", \"e\"]\n").unwrap();
         assert_ne!(config_stamps(&project), linked, "an edit through a link");
 
-        // Rules read from a parent: a layer that appears beside the
-        // project becomes the config home and must be noticed as well.
         let app = dir.join("app");
         std::fs::create_dir(&app).unwrap();
         std::fs::write(app.join("compose.yaml"), "services: {}\n").unwrap();
@@ -2026,22 +1523,6 @@ mod tests {
         );
     }
 
-    /// A workspace nothing can advance must not set the sleep floor.
-    ///
-    /// `wait()` sleeps until the earliest `due` of the workspaces it
-    /// looks at, floored at 50 ms, and that sleep belongs to the whole
-    /// DESTINATION. So a `due` left in the past is not "try again soon"
-    /// — it is twenty passes a second, over every workspace on the
-    /// worker. Two paths left one there: a UUID mismatch, where `tend`
-    /// returns at its first line and only a probe can ever clear the
-    /// state; and a failed resolve, which is the expensive one, because
-    /// nothing is cached and each pass pays a full bootstrap round trip
-    /// to the server.
-    ///
-    /// Pinned on the source because the alternative is a live `Dest`,
-    /// which needs a server, an ssh link and a resolved project — and
-    /// what broke here was one missing clause and one missing
-    /// assignment, both of which read plainly right here.
     #[test]
     fn nothing_that_cannot_advance_drags_the_sleep_to_its_floor() {
         let mine = include_str!("service.rs");
@@ -2071,9 +1552,6 @@ mod tests {
 
     #[test]
     fn one_round_answers_link_stack_and_ownership() {
-        // One batched `docker ps` script answers three separate
-        // questions. The manifests ride along so the ownership check
-        // costs no extra SSH trip.
         let text = "{\"com.docker.compose.project\":\"app-9f2\",\"com.docker.compose.project.config_files\":\"/home/dev/.ulak/workspaces/alice/a/proj/compose.yaml\",\"com.docker.compose.project.working_dir\":\"/home/dev/.ulak/workspaces/alice/a/proj\"}\n\
                     {\"com.docker.compose.project\":\"other-project\",\"com.docker.compose.project.config_files\":\"/home/dev/.ulak/workspaces/alice/b/proj/compose.yaml\",\"com.docker.compose.project.working_dir\":\"/home/dev/.ulak/workspaces/alice/b/proj\"}\n\
                     {\"com.docker.compose.project\":\"app-9f2\",\"com.docker.compose.project.config_files\":\"/home/dev/.ulak/workspaces/alice/a/proj/compose.yaml\",\"com.docker.compose.project.working_dir\":\"/home/dev/.ulak/workspaces/alice/a/proj\"}\n\
@@ -2094,21 +1572,9 @@ mod tests {
         assert_eq!(s.containers["app-9f2"].len(), 2);
         assert!(s.labels_readable);
         assert_eq!(s.manifests.get("aaa").map(String::as_str), Some("U-1"));
-        // No manifest is "not synced yet", never a conflict.
         assert!(!s.manifests.contains_key("bbb"));
     }
 
-    /// The compose model opens a tunnel for EVERY published port, and
-    /// that is right (the port is held for the service before it
-    /// starts); what was wrong was the report: `up -d web` of a
-    /// two-service model listed both ports the same way, and the user
-    /// went debugging a server-side service they had never started.
-    /// The stamp is what tells "open and answered" from "open, nobody
-    /// home" — and it must not touch what `states()` decided about the
-    /// port being bound at all.
-    /// A busy port's line ends with the way to bring it home elsewhere,
-    /// and a port a remap already chose points back at the remap rather
-    /// than suggesting a second one on top of it.
     #[test]
     fn a_busy_port_names_the_remap_that_would_bring_it_home() {
         let tunnel = |local, remote| forward::Tunnel {
@@ -2152,12 +1618,6 @@ mod tests {
         );
     }
 
-    /// The `[forward]` settings — remap, extra, reverse — are read from
-    /// the job's own project, so an edited layer reaches the plan the same
-    /// way every other setting does: `reload` rebuilds the job, `take`
-    /// hands it over, `covers` compares both ends of each tunnel, and the
-    /// reverse set compares its own entries. Pinned on the source because
-    /// the path runs through a live ssh worker.
     #[test]
     fn the_tunnel_plan_reads_the_forward_settings_from_the_job_it_was_handed() {
         let mine = include_str!("service.rs");
@@ -2174,9 +1634,6 @@ mod tests {
             body.contains("changed = true") && body.contains("the ports to forward changed"),
             "a set rebuilt for a new plan is a change, not \"the tunnels stopped\""
         );
-        // The reverse tunnels are tended on every pass: nothing between
-        // the plan and them may return early, or a steady local set
-        // would leave a refused reverse port unretried forever.
         let reverse = body
             .find("tend_reverse(ssh, id, m, plan.reverse)")
             .expect("the reverse tunnels follow the same plan");
@@ -2221,14 +1678,10 @@ mod tests {
             Some(false),
             "the never-started service's port must say nobody is behind it"
         );
-        // The stamp answers its own question and nobody else's.
         assert!(tunnels[0].open && tunnels[1].open && !tunnels[2].open);
         assert_eq!(tunnels[2].service_running, Some(true));
     }
 
-    /// A `[forward] extra` port belongs to no service, so the probe has
-    /// nothing to say about it: it keeps `None` and never reads "no
-    /// container is running for it" while the stack runs fine.
     #[test]
     fn an_extra_port_is_not_stamped_with_a_service_nobody_named() {
         let mut tunnels = vec![
@@ -2260,12 +1713,6 @@ mod tests {
         assert!(s.containers.is_empty());
     }
 
-    /// A row Ulak cannot read is not an empty server. Treating it as one
-    /// would let a stack whose ownership is UNKNOWN keep syncing and keep
-    /// its tunnels — the exact assumption the workspace labels exist to
-    /// stop — so the probe fails closed and `settle` blocks instead.
-    /// Wide by design: a garbled row means the destination's answer as a
-    /// whole is untrustworthy, not that one project is.
     #[test]
     fn an_unreadable_container_label_blocks_the_probe() {
         let s = parse_probe("not-json\n");
@@ -2275,10 +1722,6 @@ mod tests {
 
     #[test]
     fn asking_about_a_workspace_does_not_create_one() {
-        // A read that writes is how 22 directories appeared in the
-        // developer's real state dir, one per `cargo test` run — and,
-        // with a service enumerating workspaces around the clock, they would
-        // never go away again. The question must leave nothing behind.
         let unknown = format!("no-such-workspace-{}", std::process::id());
         assert!(crate::invocation::recorded_uuid(&unknown).is_none());
         let path = intent::workspace_dir_path(&unknown).expect("a state dir");
@@ -2291,20 +1734,13 @@ mod tests {
 
     #[test]
     fn a_workspace_without_a_recorded_uuid_is_never_called_foreign() {
-        // The check must be silent about workspaces it cannot judge: a
-        // machine that has never synced this workspace has nothing to
-        // compare, and refusing on ignorance would break the first run.
         let unknown = format!("no-such-workspace-{}", std::process::id());
         assert!(mismatch(&unknown, Some(&"U-1".to_string()), "srv", "ulak sync").is_none());
-        // And no manifest on the server is simply "not synced yet".
         assert!(mismatch(&unknown, None, "srv", "ulak sync").is_none());
     }
 
     #[test]
     fn the_backoff_ladder_climbs_and_then_plateaus() {
-        // It starts fast because the common case is a link that is
-        // already back, and ends slow because a server unreachable for
-        // ten minutes is not reached by asking harder.
         assert!(BACKOFF.windows(2).all(|w| w[0] < w[1]), "{BACKOFF:?}");
         assert_eq!(BACKOFF[0], 2, "a woken laptop must not wait");
         assert!(
@@ -2317,30 +1753,21 @@ mod tests {
     fn only_a_real_suspend_tears_things_down() {
         let now = SystemTime::now();
 
-        // A normal tick sees nothing.
         let mut last = now;
         assert_eq!(woke(&mut last), None);
 
-        // An NTP step or a short VM pause: probe, do not demolish.
         let mut last = now - Duration::from_secs(30);
         assert_eq!(woke(&mut last), Some(false));
 
-        // A closed lid: everything is assumed dead.
         let mut last = now - Duration::from_secs(3600);
         assert_eq!(woke(&mut last), Some(true));
 
-        // A clock that stepped BACKWARDS is not a suspend.
         let mut last = now + Duration::from_secs(600);
         assert_eq!(woke(&mut last), None);
     }
 
     #[test]
     fn a_key_the_server_will_not_take_becomes_a_sentence_not_a_silence() {
-        // The exact stderr, measured against the test server with an
-        // isolated ssh config. Both runs — a key the server does not
-        // know, and a passphrase-protected key with no agent and no tty
-        // — printed THIS, with no prompt of any kind in between. So the
-        // service cannot tell the two apart and must not pretend to.
         let measured = "Permission denied, please try again.\n\
                         Permission denied, please try again.\n\
                         dev@203.0.113.10: Permission denied (publickey,password).\n";
@@ -2355,7 +1782,6 @@ mod tests {
             "and why the service could not just ask: {said}"
         );
 
-        // A rebuilt server is a different problem with a different fix.
         let host = ssh_trouble(
             "my-server",
             "@@@@@\nWARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\n",
@@ -2363,8 +1789,6 @@ mod tests {
         .expect("a changed host key must be named");
         assert!(host.contains("ssh-keygen -R my-server"), "{host}");
 
-        // An ordinary unreachable server says nothing special, and must
-        // not be dressed up as an authentication problem.
         assert!(
             ssh_trouble(
                 "my-server",
@@ -2385,12 +1809,9 @@ mod tests {
         assert!(w.covers(Path::new("/p/shared/x.env")));
         assert!(!w.covers(Path::new("/p/app/node_modules/x/y.js")));
         assert!(!w.covers(Path::new("/p/app/.git/objects/ab")));
-        // A sibling repo in the same monorepo must never wake a sync.
         assert!(!w.covers(Path::new("/p/other-repo/file")));
     }
 
-    /// Protect entries never appear in walk.excludes. Omitting them from
-    /// watcher pruning made ignored build logs wake a full sync repeatedly.
     #[test]
     fn protected_churn_is_filtered_without_hiding_a_named_sibling() {
         let watch = Watch {
@@ -2407,9 +1828,6 @@ mod tests {
         format!("ulak {} shop", tail.join(" "))
     }
 
-    /// A reconcile that held files is a success with trouble: the note
-    /// names the count, the first files and what settles them, and a
-    /// clean reconcile clears it.
     #[test]
     fn a_held_conflict_becomes_the_stacks_note_and_a_clean_reconcile_clears_it() {
         let conflicts: Vec<String> = ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs"]
@@ -2457,7 +1875,6 @@ mod tests {
             AccessKind, AccessMode, CreateKind, ModifyKind, RemoveKind,
         };
 
-        // inotify emits these when Ulak itself reads or hashes the tree.
         assert!(is_read_only_event(&EventKind::Access(AccessKind::Any)));
         assert!(is_read_only_event(&EventKind::Access(AccessKind::Read)));
         assert!(is_read_only_event(&EventKind::Access(AccessKind::Open(
@@ -2473,7 +1890,6 @@ mod tests {
             AccessMode::Any
         ))));
 
-        // Finished writes and real filesystem mutations must still trigger a sync.
         assert!(!is_read_only_event(&EventKind::Access(AccessKind::Close(
             AccessMode::Write
         ))));

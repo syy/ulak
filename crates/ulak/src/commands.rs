@@ -1,23 +1,4 @@
-//! The daily pair: status / clean. Each stays a thin composition of the
-//! tested building blocks.
-//!
-//! `status --json` answers in the same three scopes from the same reads,
-//! through pure builders (`stack_json`). It keeps the report's rule about
-//! history: a stack nobody left up lists no tunnels.
-//!
-//! `dev` used to live here, and with it a `Babysat` machine that watched
-//! background children for an unexpected death. Both are gone. The work
-//! moved into the service, and the babysitting moved into the thing that
-//! actually needed it: a tunnel child that owns its own connection
-//! (`forward.rs`), where an exit means failure and nothing else.
-//!
-//! `shell` used to live here too. `shell <service>` was
-//! `docker compose exec <svc> bash||sh` spelled a second way, and the
-//! bare form was one ssh call into the workspace directory — neither is
-//! Ulak's own capability, and the first was a second answer to a
-//! question `ulak docker compose exec` already answers. Refusals that
-//! need a session on the server name the host through `ulak status`
-//! now, or hand over the `scp -r` that does the specific job.
+//! The daily pair: status / clean.
 
 use std::process::ExitCode;
 
@@ -30,17 +11,6 @@ use crate::lockfile::WorkspaceLock;
 use crate::ssh::sh_quote;
 use crate::ui::{self, fail};
 
-// ─── status ─────────────────────────────────────────────────────────
-
-/// What this MACHINE is doing — every workspace at once, from local files
-/// only.
-///
-/// The workspaces a user leaves up accumulate, and what was settled about
-/// it is: not a TTL and not an `adopt` command, because
-/// docker does not forget a stack either. The problem was never that
-/// they pile up, it is that there was nowhere to SEE them piled. Every
-/// number here is read from disk — no ssh, no docker, so it answers
-/// instantly and works with the laptop shut off the network.
 fn fleet() -> Result<ExitCode> {
     let s = ui::style_stdout();
     let health = crate::agent::health();
@@ -64,9 +34,6 @@ fn fleet() -> Result<ExitCode> {
                 selector: crate::management::selector_in(&catalog, desired),
                 destination: desired.destination.clone(),
                 files: None,
-                // A compose file that is gone is a checkout that was deleted
-                // or moved. Named rather than hidden, because the workspace
-                // it left on a server is still taking up space there.
                 detail: row_detail(
                     desired,
                     rebuilt.is_ok(),
@@ -81,18 +48,10 @@ fn fleet() -> Result<ExitCode> {
         })
         .collect();
     print_stacks(rows, &s);
-    // By name, from right here: "cd into it" named no directory, and a
-    // checkout with two stacks answered the cd with a refusal.
     println!("\ndetails for one: ulak status <name>");
     finish_fleet(health)
 }
 
-/// Every stack declared in this directory, side by side.
-///
-/// Status used to refuse here and print each stack's full invocation.
-/// But it asks nothing that needs ONE stack: "what is going on here?" has
-/// an answer for all of them, read from local files like the fleet's, plus
-/// the name that opens one in full.
 fn here(several: &crate::management::Several) -> Result<ExitCode> {
     let s = ui::style_stdout();
     let health = crate::agent::health();
@@ -132,21 +91,15 @@ fn here(several: &crate::management::Several) -> Result<ExitCode> {
     finish_fleet(health)
 }
 
-/// One stack as the fleet and the directory view list it.
 struct Row {
     live: bool,
-    /// What `ulak status <name>` takes to open it.
     selector: String,
     destination: String,
-    /// Its Compose files. Only the directory view shows them: there they
-    /// are what tells apart two stacks of one checkout.
     files: Option<String>,
     detail: String,
-    /// `--raw`: its whole invocation, on a line of its own below it.
     full: Option<String>,
 }
 
-/// The last column: what the service last saw for a live stack.
 fn row_detail(
     desired: &crate::intent::Desired,
     rebuilds: bool,
@@ -158,9 +111,6 @@ fn row_detail(
             "{}the compose file it named is gone — its workspace may still be on {}{}",
             s.dim, desired.destination, s.off
         ),
-        // Not "ulak docker compose up -d starts it": that bare line starts
-        // whatever Docker discovers, which in a checkout with two stacks is
-        // at most one of them. `ulak status <name>` spells the exact one.
         (true, false) => match desired.updated_unix {
             0 => format!("{}not maintained{}", s.dim, s.off),
             at => format!("{}not maintained · since {}{}", s.dim, ago(at), s.off),
@@ -169,7 +119,6 @@ fn row_detail(
     }
 }
 
-/// Print the count line and the rows.
 fn print_stacks(rows: Vec<Row>, s: &ui::Style) {
     let live = rows.iter().filter(|row| row.live).count();
     println!(
@@ -184,8 +133,6 @@ fn print_stacks(rows: Vec<Row>, s: &ui::Style) {
     }
 }
 
-/// The rows, live first and then by name, in aligned columns. Built apart
-/// from the printing so the layout has a test.
 fn stack_lines(mut rows: Vec<Row>, s: &ui::Style) -> Vec<String> {
     rows.sort_by(|a, b| {
         (!a.live, &a.selector, &a.destination).cmp(&(!b.live, &b.selector, &b.destination))
@@ -209,7 +156,6 @@ fn stack_lines(mut rows: Vec<Row>, s: &ui::Style) -> Vec<String> {
                 line.push_str(&format!("{}{f:<files$}{}  ", s.dim, s.off));
             }
             line.push_str(&row.detail);
-            // Under the name column, so the row still reads first.
             let full = row
                 .full
                 .as_ref()
@@ -226,17 +172,6 @@ fn fleet_detail(status: Option<&crate::intent::Status>, s: &ui::Style) -> String
     if st.connection != "up" {
         return format!("{}link {}{}", s.red, st.connection, s.off);
     }
-    // A real stack publishes a lot — measured, one workspace held 21 open
-    // ports. Printing them all turns one row into an unreadable line and
-    // buries the twenty other workspaces under it, so the fleet view counts
-    // and the per-project `status` lists.
-    //
-    // A port that is open with no container behind it is NOT "home":
-    // home means a connect reaches the service, and this one accepts and
-    // then dies. It is not "not tunneled" either — the port is bound and
-    // safe — so it is its own count. `None` counts as home: an older
-    // service's file simply does not know, and crying wolf over every
-    // port of a mixed-version machine would be worse than the gap.
     let open: Vec<u32> = st
         .tunnels
         .iter()
@@ -283,12 +218,8 @@ fn fleet_detail(status: Option<&crate::intent::Status>, s: &ui::Style) -> String
     out
 }
 
-/// How many conflicted files `status` lists before it counts the rest.
 const LISTED_CONFLICTS: usize = 10;
 
-/// The `conflicts` rows of `status`: every held file up to a bound, under
-/// one label, so the note's "a.rs, b.rs and 4 more" has its full answer
-/// one line down. Nothing at all when nothing is held.
 fn conflict_lines(conflicts: &[String], s: &ui::Style) -> Vec<String> {
     let mut lines: Vec<String> = conflicts
         .iter()
@@ -318,17 +249,6 @@ fn conflict_lines(conflicts: &[String], s: &ui::Style) -> Vec<String> {
     lines
 }
 
-/// One open tunnel as `status` lists it. A function rather than the
-/// `println!` itself so the THIRD state has a test: the port is bound
-/// (deliberately, from the moment the stack was declared) but no
-/// container answers behind it — a connect succeeds and then dies. Said
-/// here, where the expectation is created, because the `compose ps` a
-/// few lines down shows that service missing and one screen must not
-/// contradict itself. `None` is an older service's report and renders
-/// as it always did. A port `[forward] remap` moved names the server's
-/// port after the service, the one number the local side no longer says;
-/// a `[forward] extra` port, which no service owns, reads `server:<port>`
-/// (`intent::forward_target`).
 fn tunnel_line(t: &crate::intent::TunnelState, s: &ui::Style) -> String {
     let nobody = match t.service_running {
         Some(false) => format!("   {}(no container is running for it){}", s.dim, s.off),
@@ -343,9 +263,6 @@ fn tunnel_line(t: &crate::intent::TunnelState, s: &ui::Style) -> String {
     )
 }
 
-/// One port that could not be taken, as `status` warns about it: the
-/// LOCAL number is what `lsof` must be asked about, and a remapped one
-/// also names the server port it was meant to reach.
 fn blocked_line(t: &crate::intent::TunnelState) -> String {
     format!(
         "{} NOT tunneled ({}) — who holds it: lsof -i :{}",
@@ -355,8 +272,6 @@ fn blocked_line(t: &crate::intent::TunnelState) -> String {
     )
 }
 
-/// One `[forward] reverse` tunnel as `status` lists it: the server's port
-/// first, because that is the one something on the server connects to.
 fn reverse_line(r: &crate::intent::ReverseState, s: &ui::Style) -> String {
     format!(
         "server:{} {}→{} localhost:{}",
@@ -364,8 +279,6 @@ fn reverse_line(r: &crate::intent::ReverseState, s: &ui::Style) -> String {
     )
 }
 
-/// A reverse tunnel the server refused or dropped. The holder, if any, is
-/// on the SERVER, so that is where the question is asked.
 fn reverse_refused_line(r: &crate::intent::ReverseState, dest: &str) -> String {
     format!(
         "server:{} NOT reverse-forwarded (→ localhost:{}) — the server refused it or the connection ended; who holds it there: ssh {dest} ss -ltnp 'sport = :{}'",
@@ -381,10 +294,6 @@ fn finish_fleet(health: crate::agent::Health) -> Result<ExitCode> {
 }
 
 pub fn status(globals: &[String], stack: Option<&str>, json: bool) -> Result<ExitCode> {
-    // Typed anywhere else, this is not a mistake to correct. The answer
-    // to "these workspaces pile up" is not a TTL, it is being able to SEE
-    // them — and seeing them must not need a new
-    // command, because the question is the same one: what is going on?
     let selected = match crate::management::locate(globals, "status", &[], stack)? {
         crate::management::Context::Project(selected) => selected,
         crate::management::Context::Several(several) if json => return here_json(&several),
@@ -407,9 +316,6 @@ pub fn status(globals: &[String], stack: Option<&str>, json: bool) -> Result<Exi
         footprint,
     } = bound;
     let s = ui::style_stdout();
-    // The name `ulak status <name>` takes leads, rather than the workspace
-    // directory's name: one checkout can hold several stacks, and naming
-    // the directory made `ulak status shop-test` answer "project shop".
     let identity = project.compose_identity();
     println!("{}stack{}     {identity}", s.bold, s.off);
     println!(
@@ -418,14 +324,10 @@ pub fn status(globals: &[String], stack: Option<&str>, json: bool) -> Result<Exi
         s.off,
         project.inv.project_dir.display()
     );
-    // The captured invocation is shown, not implied: a `-p` or `-f` set
-    // must never steer a command invisibly.
     println!("{}compose{}   {}", s.bold, s.off, project.inv.flags_line());
     if project.anchor != project.inv.project_dir {
         println!("{}anchor{}    {}", s.bold, s.off, project.anchor.display());
     }
-    // What actually travels — the answer the prototype could not give,
-    // because it sent a tree and hoped.
     let dirs = footprint.sync_dirs().len();
     let files = footprint.entries.iter().filter(|e| !e.is_dir).count();
     let server = footprint.server_refs.len();
@@ -443,14 +345,8 @@ pub fn status(globals: &[String], stack: Option<&str>, json: bool) -> Result<Exi
         project.remote_dir_shown()
     );
 
-    // Local truth, before a single byte goes over the wire: what did you
-    // ASK for, and what has the background actually managed? Everything
-    // above this line describes a workspace; these two lines are the first
-    // that describe its life.
     let id = crate::intent::stack_id(&dest, &identity);
     let live = crate::intent::read_desired(&id);
-    // Rendered from the pinned project, so when the config has moved on the
-    // lines carry the declared server — see `management::render_project`.
     let down = crate::management::compose_command_here(&project, &["down"]);
     let up = crate::management::compose_command_here(&project, &["up", "-d"]);
     match &live {
@@ -474,13 +370,6 @@ pub fn status(globals: &[String], stack: Option<&str>, json: bool) -> Result<Exi
         if st.pulled_total > 0 {
             line.push_str(&format!(" · {} file(s) came back", st.pulled_total));
         }
-        // A workspace nobody left up is not being maintained, so the last
-        // thing the service saw is HISTORY. Presenting it as current is
-        // how this command ends up announcing a port that closed hours
-        // ago — measured here: four hours after `down`, status still
-        // read "link up · localhost:5434" while nothing listened there,
-        // which is precisely the failure class the product exists to
-        // remove, committed by the product.
         if !live_now {
             println!(
                 "{}service{}   {}not maintained · last seen {}: {line}{}",
@@ -492,11 +381,6 @@ pub fn status(globals: &[String], stack: Option<&str>, json: bool) -> Result<Exi
             );
         } else {
             println!("{}service{}   {line}", s.bold, s.off);
-            // The addresses themselves, not a count. "2/3 tunnel(s)" told
-            // you that something was reachable without telling you WHERE,
-            // which is the one thing a port forward exists to answer —
-            // and it is the first question a user actually asked of this
-            // command.
             let mut first = true;
             for t in st.tunnels.iter().filter(|t| t.open) {
                 if first {
@@ -531,9 +415,6 @@ pub fn status(globals: &[String], stack: Option<&str>, json: bool) -> Result<Exi
             }
         }
     }
-    // The other half of that same answer: a stack you left up in another
-    // Compose project is still being maintained, still holding local ports, and
-    // until now there was nowhere that said so.
     let others = crate::intent::catalog()
         .iter()
         .filter(|(other, d)| d.live && *other != id)
@@ -569,8 +450,6 @@ pub fn status(globals: &[String], stack: Option<&str>, json: bool) -> Result<Exi
         }
         Stack::Unknown => {}
     }
-    // A refused deletion set used to leave the workspace quietly out of
-    // step. It says so now, every time, until it is done.
     let pending = crate::invocation::pending_deletions(&project.state_key(&dest));
     if pending > 0 {
         println!();
@@ -594,92 +473,56 @@ pub fn status(globals: &[String], stack: Option<&str>, json: bool) -> Result<Exi
     Ok(ExitCode::SUCCESS)
 }
 
-// ─── status --json ──────────────────────────────────────────────────
-
-/// `ulak status --json`: the same three scopes as the report, as data.
-/// Everything but `detail.remote` is read from local files, like the
-/// report; one stack also takes the report's one round trip. Keys are
-/// sorted by `ui::print_json`, lists here.
 #[derive(Debug, Serialize)]
 struct StatusJson {
-    /// `machine` (outside a project), `directory` (several stacks
-    /// declared here) or `stack` (one).
     scope: &'static str,
     service: crate::agent::Report,
-    /// Sorted by name, then server.
     stacks: Vec<StackJson>,
-    /// Other live stacks on this machine; absent in the machine scope,
-    /// whose `stacks` are all of them.
     #[serde(skip_serializing_if = "Option::is_none")]
     others_live: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<Detail>,
 }
 
-/// One stack, as every scope lists it.
 #[derive(Debug, PartialEq, Serialize)]
 struct StackJson {
-    /// What `ulak status <name>` takes.
     name: String,
     identity: String,
     destination: String,
     live: bool,
-    /// `idle`, `compose_missing`, `unreported`, or the service's last
-    /// link word: `up`, `down`, `blocked`.
     state: String,
-    /// Its Compose files, in the directory scope.
     #[serde(skip_serializing_if = "Option::is_none")]
     files: Option<String>,
-    /// When it was last declared up or down.
     declared_unix: u64,
-    /// When the service last reported on it; null when it never has.
     reported_unix: Option<u64>,
     last_sync_unix: Option<u64>,
     pulled_total: u64,
-    /// Only while live: a stopped stack's last report is history, and
-    /// listing its ports would announce ports nobody holds.
     tunnels: Vec<TunnelJson>,
-    /// `[forward] reverse` tunnels, only while live like `tunnels`;
-    /// absent when there are none, so a stack without them reads as before.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     reverse: Vec<ReverseJson>,
     conflicts: Vec<String>,
     note: Option<String>,
-    /// Files the project no longer has that are still on the server;
-    /// null when its declaration no longer rebuilds.
     pending_deletions: Option<usize>,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
 struct TunnelJson {
     local_port: u32,
-    /// The server's published port; differs from `local_port` only when
-    /// `[forward] remap` moved it.
     remote_port: u32,
-    /// Empty for a `[forward] extra` port, which no Compose service owns.
     service: String,
-    /// True for a `[forward] extra` port; absent otherwise.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     extra: bool,
-    /// False: the local port is held by something else.
     open: bool,
-    /// Whether a container was running behind it at the last probe;
-    /// null from a service too old to say, and for an extra port.
     service_running: Option<bool>,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
 struct ReverseJson {
-    /// The port the server's loopback listens on.
     remote_port: u32,
-    /// The port on this machine's loopback it reaches.
     local_port: u32,
-    /// False: the server refused it, or the ssh holding it ended.
     open: bool,
 }
 
-/// One stack's row, apart from every read. The same rules as the
-/// report's `row_detail` and `fleet_detail`.
 fn stack_json(
     name: String,
     desired: &crate::intent::Desired,
@@ -810,12 +653,10 @@ fn here_json(several: &crate::management::Several) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// The one stack's workspace, as the report's header lines show it.
 #[derive(Debug, Serialize)]
 struct Detail {
     local: String,
     compose: String,
-    /// Only when it differs from `local`.
     anchor: Option<String>,
     syncs: Syncs,
     workspace: String,
@@ -832,8 +673,6 @@ struct Syncs {
 #[derive(Debug, PartialEq, Serialize)]
 struct Remote {
     workspace_exists: bool,
-    /// Null when the engine did not answer; all zero when nothing
-    /// carries the project's label.
     containers: Option<Containers>,
     disk_free_gb: Option<u64>,
 }
@@ -859,8 +698,6 @@ fn one_json(bound: Bound) -> Result<ExitCode> {
     } = bound;
     let identity = project.compose_identity();
     let id = crate::intent::stack_id(&dest, &identity);
-    // Never declared: described as the idle stack it would be, so the
-    // shape does not change with history.
     let desired = crate::intent::read_desired(&id).unwrap_or_else(|| crate::intent::Desired {
         updated_unix: 0,
         ..crate::intent::Desired::of(&project, &dest, &identity, false)
@@ -903,9 +740,7 @@ fn one_json(bound: Bound) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// A wall-clock age in words. `SystemTime` on purpose: this measures how
-/// long ago something happened in the world, which is exactly the thing
-/// `Instant` cannot see across a laptop sleep.
+/// `SystemTime` on purpose: `Instant` cannot see across a laptop sleep.
 fn ago(unix: u64) -> String {
     let now = crate::intent::now_unix();
     if unix == 0 || unix > now {
@@ -920,17 +755,10 @@ fn ago(unix: u64) -> String {
     }
 }
 
-/// What the engine's own `.State` words add up to.
 #[derive(Debug, PartialEq)]
 enum Stack {
-    /// The roll-up line.
     Counts(String),
-    /// Nothing carries this project's label. That is NOT "0 running" —
-    /// it means the stack has never existed on this server, or was taken
-    /// down — and it deserves its own sentence.
     Absent,
-    /// The engine did not answer. `compose ps` has already printed the
-    /// real problem right above; a roll-up would only add noise.
     Unknown,
 }
 
@@ -954,8 +782,6 @@ fn summarize_states(states: &str) -> Stack {
     Stack::Counts(line)
 }
 
-/// The engine's `.State` words, counted. `None` when the engine did not
-/// answer — not zero containers, which is `Stack::Absent`'s sentence.
 fn count_states(states: &str) -> Option<Containers> {
     if states.contains("NO_ENGINE") {
         return None;
@@ -965,7 +791,7 @@ fn count_states(states: &str) -> Option<Containers> {
         match word {
             "running" => c.running += 1,
             "exited" | "dead" => c.exited += 1,
-            _ => c.other += 1, // created, restarting, paused, removing
+            _ => c.other += 1,
         }
     }
     c.total = c.running + c.exited + c.other;
@@ -977,29 +803,18 @@ struct Containers {
     total: usize,
     running: usize,
     exited: usize,
-    /// Created, restarting, paused, removing: "in between".
     other: usize,
 }
 
-/// What one round trip to the server says about one stack: the
-/// workspace, `compose ps -a`, the containers' states and free disk.
 #[derive(Debug, PartialEq)]
 struct Probe {
     missing: bool,
-    /// `compose ps -a` as the server printed it.
     ps: Vec<String>,
     states: String,
     disk_free_gb: Option<u64>,
 }
 
 impl Probe {
-    /// `ps` without -a shows RUNNING containers only, so a stopped stack
-    /// printed nothing but a column header (73 bytes, exit 0) and "never
-    /// started", "shut down cleanly" and "crashed 43 hours ago" all
-    /// looked identical. `-a` shows them; the state roll-up underneath
-    /// answers the question at a glance. Both travel in ONE round trip,
-    /// and the count comes from the engine's own label filter so it needs
-    /// no compose model at all.
     fn ask(project: &config::Project, ssh: &crate::ssh::Ssh, identity: &str) -> Result<Probe> {
         let script = format!(
             "if [ -d {dir} ]; then echo ULAK_WORKSPACE_OK; else echo ULAK_WORKSPACE_MISSING; fi\n\
@@ -1036,26 +851,14 @@ impl Probe {
     }
 }
 
-// ─── clean ──────────────────────────────────────────────────────────
-
-/// What `ulak clean` was asked to do. clap has already refused the
-/// combinations that contradict each other (`cli.rs`).
 pub struct CleanArgs<'a> {
     pub stack: Option<&'a str>,
     pub forget: Option<&'a str>,
-    /// With `forget`: every checkout on this machine, not only this one.
     pub all: bool,
-    /// Declarations whose checkout is gone from this machine.
     pub prune: bool,
-    /// The answer to `all`'s and `prune`'s question, given up front.
     pub yes: bool,
 }
 
-/// `clean` removes the remote workspace; `--forget-destination` removes
-/// this checkout's memory that it ever declared a stack on one server, and
-/// `--all` every checkout's; `--prune` removes the declarations whose
-/// checkout is gone. The split is the point: the first needs the server,
-/// the others exist precisely because a server or a checkout is gone.
 pub fn clean(globals: &[String], args: &CleanArgs<'_>) -> Result<ExitCode> {
     match (args.forget, args.prune) {
         (Some(destination), _) if args.all => forget_everywhere(globals, destination, args.yes),
@@ -1065,12 +868,6 @@ pub fn clean(globals: &[String], args: &CleanArgs<'_>) -> Result<ExitCode> {
     }
 }
 
-/// Retire what this checkout declared on a server that no longer exists.
-///
-/// Reaches for nothing: no `Ssh`, no `management::project` (which would
-/// select by today's config and re-derive a destination the flag already
-/// named), no Docker labels, no protect prompt. Everything it can refuse it
-/// refuses from local files, and the source-pinning test below keeps it so.
 fn forget_destination(globals: &[String], destination: &str) -> Result<ExitCode> {
     if !globals.is_empty() {
         return Err(fail!(
@@ -1083,29 +880,17 @@ fn forget_destination(globals: &[String], destination: &str) -> Result<ExitCode>
         ))
         .into_err());
     }
-    // Trimmed, not validated: the value is only ever COMPARED against
-    // destinations that were validated when their declaration was rebuilt.
-    // A value that matches nothing cannot report a false success —
-    // `declared_on` refuses and names what was declared — and the config
-    // validator would answer a typo by offering to edit a TOML file the
-    // value never came from.
     let destination = destination.trim();
     let workspaces = crate::management::declared_on(destination)?;
-    // The human waits for the locks: a concurrent `up` on this checkout may
-    // be re-declaring the very stack this retires, and one of the two would
-    // otherwise lose silently. Every matching workspace is held before the
-    // first removal, in `declared_on`'s sorted order, so two overlapping
-    // forgets cannot wait on each other.
+    // Every matching workspace is locked before the first removal, in sorted
+    // order, so two overlapping forgets cannot wait on each other.
     let _locks = workspaces
         .iter()
         .map(|id| WorkspaceLock::acquire(id))
         .collect::<Result<Vec<_>>>()?;
 
-    // Declarations FIRST. They are the entire wedge — management selection,
-    // the service worker and `Fleet::reload` all read `desired.json` — and
-    // they are the only removal here with no data-safety consequence, since
-    // a declaration describes intent and never bytes. A failure below still
-    // leaves the user unwedged.
+    // Declarations FIRST: the only removal here with no data-safety consequence,
+    // so a failure below still leaves the user unwedged.
     let mut report = crate::intent::Retired::default();
     for workspace_id in &workspaces {
         let part = crate::intent::retire_declarations(workspace_id, destination);
@@ -1125,8 +910,6 @@ fn forget_destination(globals: &[String], destination: &str) -> Result<ExitCode>
             .now("remove them by hand — nothing else on this machine points at them")
             .into_err());
     }
-    // A cached model for that server is only a cache: safe to drop, and
-    // wrong to keep once nothing will ever be resolved against it again.
     for workspace_id in &workspaces {
         crate::footprint::forget_cache_destination(workspace_id, destination);
     }
@@ -1141,8 +924,6 @@ fn forget_destination(globals: &[String], destination: &str) -> Result<ExitCode>
     Ok(ExitCode::SUCCESS)
 }
 
-/// What the retirement prints. Built here and printed by the caller: the
-/// words are the deliverable, and cargo gives tests a pipe, not a tty.
 fn forget_receipt(destination: &str, report: &crate::intent::Retired) -> Vec<String> {
     let mut lines = vec![format!(
         "{destination} is no longer declared here — it was not contacted, and nothing on it was deleted"
@@ -1157,9 +938,8 @@ fn forget_receipt(destination: &str, report: &crate::intent::Retired) -> Vec<Str
             format!("retired {} — it was already idle", stack.identity)
         });
     }
-    // Aimed: with the declaration gone, nothing pins that server any more,
-    // and a bare `ulak clean` would select by today's config and remove the
-    // REPLACEMENT server's workspace.
+    // Aimed: with the declaration gone, a bare `ulak clean` would select by today's
+    // config and remove the REPLACEMENT server's workspace.
     lines.push(format!(
         "this checkout still remembers what it sent to {destination}; if that server ever answers again, remove those files properly with: {}",
         crate::management::aimed_at(destination, "ulak clean")
@@ -1167,21 +947,9 @@ fn forget_receipt(destination: &str, report: &crate::intent::Retired) -> Vec<Str
     lines
 }
 
-// ─── offline sweeps ─────────────────────────────────────────────────
-//
-// `--forget-destination <HOST> --all` and `--prune` act on every checkout
-// on this machine, including ones that no longer exist, so they list what
-// they will retire and ask first; `--yes` is the answer for a teardown
-// script. They contact no server — the source-pinning test below holds
-// them to that as it holds `forget_destination` — and they retire through
-// `intent::retire_where`, which leaves every receipt under `workspaces/`.
-// Locks are taken after the answer, never across a prompt, and the
-// retirement re-reads each declaration under them: only one that is still
-// exactly what was listed goes (`as_listed`), because the answer may have
-// taken minutes and `up` declares before it takes the workspace lock.
+// Sweeps take locks after the answer, never across a prompt, and retire only
+// declarations still exactly as listed: `up` declares before it locks.
 
-/// Retire one dead server's declarations from every checkout on this
-/// machine, deleted worktrees included.
 fn forget_everywhere(globals: &[String], destination: &str, yes: bool) -> Result<ExitCode> {
     let destination = destination.trim();
     no_globals(
@@ -1211,10 +979,6 @@ fn forget_everywhere(globals: &[String], destination: &str, yes: bool) -> Result
         .iter()
         .map(|id| WorkspaceLock::acquire(id))
         .collect::<Result<Vec<_>>>()?;
-    // Exactly what was listed, unchanged: a stack declared on this server
-    // while the question waited — even from a listed checkout, whose lock
-    // is held here — is an `up` in progress, not something the user was
-    // shown.
     let listed: Listed<'_> = found
         .iter()
         .map(|(stack_id, desired)| (stack_id.as_str(), desired))
@@ -1240,7 +1004,6 @@ fn forget_everywhere(globals: &[String], destination: &str, yes: bool) -> Result
     Ok(ExitCode::SUCCESS)
 }
 
-/// Retire the declarations whose checkout or Compose file is gone.
 fn prune(globals: &[String], yes: bool) -> Result<ExitCode> {
     no_globals(
         globals,
@@ -1270,9 +1033,6 @@ fn prune(globals: &[String], yes: bool) -> Result<ExitCode> {
         .iter()
         .map(|id| WorkspaceLock::acquire(id))
         .collect::<Result<Vec<_>>>()?;
-    // Exactly what was listed, unchanged, and still gone: a worktree
-    // recreated at that path, or a stack declared again, after the answer
-    // is not what the user agreed to retire.
     let listed: Listed<'_> = found
         .iter()
         .map(|gone| (gone.stack_id.as_str(), &gone.desired))
@@ -1294,8 +1054,6 @@ fn prune(globals: &[String], yes: bool) -> Result<ExitCode> {
 const NOTHING_TO_PRUNE: &str =
     "every stack declared on this machine still has its checkout — nothing to prune";
 
-/// Compose globals select by file; these select by server or by absence.
-/// Silently ignoring `-f` would let a user believe they had scoped it.
 fn no_globals(globals: &[String], selects: &str, retry: &str) -> Result<()> {
     if globals.is_empty() {
         return Ok(());
@@ -1308,13 +1066,10 @@ fn no_globals(globals: &[String], selects: &str, retry: &str) -> Result<()> {
     .into_err())
 }
 
-/// `--yes`, or a yes at a terminal. `ui::confirm` answers no without one,
-/// so a script that forgot `--yes` stops here having changed nothing.
 fn agreed(yes: bool, question: &str, retry: &str) -> Result<()> {
     agreed_with(yes, || ui::confirm(question), retry)
 }
 
-/// `agreed` with the question handed in, so tests never meet a terminal.
 fn agreed_with(yes: bool, ask: impl FnOnce() -> Result<bool>, retry: &str) -> Result<()> {
     if yes || ask()? {
         return Ok(());
@@ -1328,20 +1083,12 @@ fn agreed_with(yes: bool, ask: impl FnOnce() -> Result<bool>, retry: &str) -> Re
     )
 }
 
-/// What a sweep listed before it asked, by stack id.
 type Listed<'a> = std::collections::BTreeMap<&'a str, &'a crate::intent::Desired>;
 
-/// Whether a declaration read under the locks is one the user was shown,
-/// field for field. Both sweeps select through this, so neither retires a
-/// stack declared, or declared again, while the question waited.
 fn as_listed(listed: &Listed<'_>, stack_id: &str, desired: &crate::intent::Desired) -> bool {
     listed.get(stack_id).is_some_and(|was| *was == desired)
 }
 
-/// `no_failures`, after saying what DID go. A sweep that fails on its
-/// third declaration has still retired two, and the service has already
-/// stopped keeping them: the error alone would leave that unreported, and
-/// for a live stack would drop the only line that says how to stop it.
 fn settled(
     report: &crate::intent::Retired,
     what: &str,
@@ -1360,8 +1107,6 @@ fn settled(
     Err(failure)
 }
 
-/// What a sweep had already retired when it failed; empty when nothing
-/// was. Never the success headline: the claim it makes is not true yet.
 fn partial_receipt(
     report: &crate::intent::Retired,
     line: fn(&crate::intent::RetiredStack) -> String,
@@ -1377,8 +1122,6 @@ fn partial_receipt(
     lines
 }
 
-/// Declarations are the whole wedge; one that could not be removed is
-/// named, never folded into a success.
 fn no_failures(report: &crate::intent::Retired, what: &str) -> Result<()> {
     if report.failures.is_empty() {
         return Ok(());
@@ -1402,7 +1145,6 @@ fn print_receipt(lines: Vec<String>) {
     }
 }
 
-/// What `--forget-destination <HOST> --all` is about to retire.
 fn forget_all_plan(destination: &str, found: &[(String, crate::intent::Desired)]) -> Vec<String> {
     let width = found
         .iter()
@@ -1445,9 +1187,6 @@ fn forget_all_line(stack: &crate::intent::RetiredStack) -> String {
     }
 }
 
-/// `remaining` is what is still declared on that server once the listed
-/// declarations went: one made while the question waited. "Declared
-/// nowhere" is said only when that is what the catalog now shows.
 fn forget_all_receipt(
     destination: &str,
     report: &crate::intent::Retired,
@@ -1470,8 +1209,6 @@ fn forget_all_receipt(
             crate::management::forget_all_command(destination)
         ));
     }
-    // Aimed for the reason `forget_receipt` gives: nothing pins that server
-    // any more, and a bare `ulak clean` would clean the replacement.
     lines.push(format!(
         "each checkout still remembers what it sent to {destination}; if that server ever answers again, remove those files properly from each one with: {}",
         crate::management::aimed_at(destination, "ulak clean")
@@ -1479,7 +1216,6 @@ fn forget_all_receipt(
     lines
 }
 
-/// What `--prune` is about to retire, and why each one.
 fn prune_plan(found: &[crate::management::Gone]) -> Vec<String> {
     let mut lines = vec![format!(
         "{} stack declaration(s) whose checkout is gone from this machine:",
@@ -1532,12 +1268,7 @@ fn prune_line(stack: &crate::intent::RetiredStack) -> String {
 }
 
 fn clean_remote(globals: &[String], stack: Option<&str>) -> Result<ExitCode> {
-    // Cleaning asks who owns an already-transported directory, not what
-    // today's Compose model says. Going through `config::bind` here made
-    // a syntax error in compose.yaml prevent the very cleanup that could
-    // safely remove its old workspace. The invocation fixes the local
-    // workspace id; intent and Docker's labels below decide whether it is
-    // still in use. No resolved model or project identity participates.
+    // Must not depend on today's Compose model: a broken compose.yaml must not block cleanup.
     let project = crate::management::project(
         globals,
         "clean",
@@ -1551,13 +1282,8 @@ fn clean_remote(globals: &[String], stack: Option<&str>) -> Result<ExitCode> {
     let state = project.state_key(&dest);
     let _lock = WorkspaceLock::acquire(workspace_id)?;
 
-    // A sync workspace can serve several Docker stacks (`-p a`, `-p b`),
-    // on this destination. Removing its bytes because the CURRENT identity
-    // happens to be down would leave another one running over a vanished
-    // tree. A different destination has a different remote filesystem and
-    // destination-specific receipts, so it neither vetoes this clean nor
-    // loses its ledger. The declaration is pinned at `up`, so this remains
-    // answerable even after the compose file changes or stops parsing.
+    // One workspace can serve several Docker stacks on this destination; removing
+    // it because the CURRENT identity is down would strand another running one.
     let mut live: Vec<_> = crate::intent::catalog()
         .into_iter()
         .filter(|(_, desired)| {
@@ -1573,12 +1299,6 @@ fn clean_remote(globals: &[String], stack: Option<&str>) -> Result<ExitCode> {
             .collect::<Vec<_>>()
             .join(", ");
         let first = &live[0];
-        // Both pastes come from pinned projects, so `render_project` aims
-        // them at the declared server when the config has moved — which is
-        // the trap that closed the loop on the user who reported this: the
-        // declared server was gone, `down` re-bound to its replacement and
-        // addressed a stack that did not exist there. The hand-spelled
-        // fallback has no project to carry the pin, so it is aimed here.
         let stop = match first.project_for_stack(&first.stack_id()) {
             Ok(first_project) => format!(
                 "stop each one first, for example: {}",
@@ -1612,17 +1332,8 @@ fn clean_remote(globals: &[String], stack: Option<&str>) -> Result<ExitCode> {
         .into_err());
     }
 
-    // Local intent is the service contract; Docker's own labels are the
-    // independent data-safety check. Created and stopped containers
-    // count too: they still retain bind mounts into the workspace and
-    // can be started again without another Compose invocation. Reading
-    // every Compose container catches an explicit `-p` stack even if
-    // local state was reset, without inventing a second Ulak ledger on
-    // the server.
-    //
-    // How the labels are asked for is `compose::label_format`'s decision,
-    // including why `{{.Labels}}` cannot be used and why it must stay one
-    // `docker ps` round.
+    // Docker's labels are the independent data-safety check: created and stopped
+    // containers still hold bind mounts into the workspace.
     let labels = compose::container_labels(&ssh, None)?;
     let existing = compose::projects_using_workspace(&labels, &project.remote_workspace_root());
     if !existing.is_empty() {
@@ -1642,8 +1353,6 @@ fn clean_remote(globals: &[String], stack: Option<&str>) -> Result<ExitCode> {
     }
 
     // Resist when protect paths exist: they are server-owned DATA.
-    // Spelled from the layout the server holds, which no model was
-    // resolved here to say: the one this machine last recorded.
     let laid_out = crate::invocation::workspace_anchor(workspace_id, project.anchor.clone());
     let protect =
         crate::walk::rebase(&project.config.sync, &project.inv.project_dir, &laid_out).protect;
@@ -1665,10 +1374,8 @@ fn clean_remote(globals: &[String], stack: Option<&str>) -> Result<ExitCode> {
         }
     }
 
-    // Containers may have written ROOT-owned files into bind mounts
-    // (measured on the non-root fixture): when plain rm fails, a
-    // throwaway busybox container deletes as root — docker access is
-    // root-equivalent on the server anyway, and it stays a visible argv.
+    // Containers may have written root-owned files into bind mounts; a throwaway
+    // busybox container deletes as root when plain rm fails.
     let hash_dir = project.remote_workspace_root();
     let namespace_dir = project.remote_namespace_root();
     let script = format!(
@@ -1732,11 +1439,6 @@ fn confirm(question: &str) -> Result<bool> {
 mod tests {
     use super::*;
 
-    /// The receipt is the only thing that tells a user what an offline
-    /// retirement did and, above all, what it did NOT do: the server was
-    /// never contacted, so nothing there changed. A user who reads it as
-    /// "the workspace is gone from that machine" leaves a stale copy behind
-    /// believing they cleaned up.
     #[test]
     fn the_receipt_says_the_server_was_never_contacted_and_nothing_there_deleted() {
         let report = crate::intent::Retired {
@@ -1765,8 +1467,6 @@ mod tests {
         );
     }
 
-    /// An idle declaration costs the user nothing when it goes, and saying
-    /// "the service stops keeping it" about one would be false.
     #[test]
     fn an_idle_declaration_is_not_reported_as_losing_its_service() {
         let report = crate::intent::Retired {
@@ -1783,11 +1483,6 @@ mod tests {
         assert!(!said.contains("closes its tunnels"), "{said}");
     }
 
-    /// The whole promise of `--forget-destination` is that it works when
-    /// the server does not. One `?` on anything that reaches the network
-    /// would put the escape behind the very failure it exists to escape,
-    /// and a green suite cannot show that — the scenario needs a destroyed
-    /// server. So the function's source is read back instead.
     #[test]
     fn the_offline_forget_reaches_for_nothing() {
         let src = include_str!("commands.rs");
@@ -1822,9 +1517,6 @@ mod tests {
         }
     }
 
-    /// The machine-wide sweeps make the same promise as the per-checkout
-    /// forget, from every directory and for checkouts that no longer exist:
-    /// they work when the server does not. Read back the same way.
     #[test]
     fn the_offline_sweeps_reach_for_nothing() {
         let src = include_str!("commands.rs");
@@ -1893,9 +1585,6 @@ mod tests {
         }
     }
 
-    /// Before asking, the machine-wide forget lists every declaration it
-    /// will retire with the checkout it came from — a deleted worktree's
-    /// marked as such — and says the server will not be contacted.
     #[test]
     fn the_machine_wide_forget_lists_each_checkout_and_promises_no_contact_before_asking() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1927,8 +1616,6 @@ mod tests {
         );
     }
 
-    /// The receipt names each checkout a stack came from, and the way back
-    /// is aimed at the retired server so it never cleans its replacement.
     #[test]
     fn the_machine_wide_receipt_names_every_checkout_and_aims_the_way_back() {
         let report = crate::intent::Retired {
@@ -1955,9 +1642,6 @@ mod tests {
         );
         assert!(said.contains("env ULAK_HOST=dead-box ulak clean"), "{said}");
 
-        // A stack declared while the question waited was not retired, so
-        // the server is still declared: the receipt counts what went and
-        // hands back the command that lists the rest.
         let said = forget_all_receipt("dead-box", &report, 1).join("\n");
         assert!(
             said.starts_with("retired 2 declaration(s) on dead-box")
@@ -1971,10 +1655,6 @@ mod tests {
         );
     }
 
-    /// Under the locks a sweep retires only what it listed, field for
-    /// field. `up` declares before it takes the workspace lock, so a stack
-    /// declared from a LISTED checkout while the question waited shares
-    /// that checkout's workspace and server and must still be refused.
     #[test]
     fn a_sweep_retires_only_the_declarations_it_listed_unchanged() {
         let shown = declared("api", "dead-box", "/src/one", true);
@@ -1997,17 +1677,11 @@ mod tests {
         assert!(!as_listed(&Listed::new(), "stack-a", &shown));
     }
 
-    /// The source half of the same rule: both sweeps hand `retire_where` a
-    /// selector that goes through `as_listed`, and the machine-wide forget
-    /// no longer selects by server and workspace alone.
     #[test]
     fn both_sweeps_select_through_the_listed_check() {
         let src = include_str!("commands.rs");
         for (name, next) in [
-            (
-                "fn forget_everywhere(",
-                "\n/// Retire the declarations whose",
-            ),
+            ("fn forget_everywhere(", "\nfn prune("),
             ("fn prune(", "\nconst NOTHING_TO_PRUNE"),
         ] {
             let start = src
@@ -2028,8 +1702,6 @@ mod tests {
         }
     }
 
-    /// A sweep that fails part-way says what it had already retired — with
-    /// a live stack's way to stop it — and never as a success.
     #[test]
     fn a_partial_failure_still_reports_what_was_retired() {
         let report = crate::intent::Retired {
@@ -2071,9 +1743,6 @@ mod tests {
         assert!(settled(&crate::intent::Retired::default(), "x", prune_line).is_ok());
     }
 
-    /// Prune says which path went for each declaration, flags the live
-    /// ones, and promises no server contact before asking; its receipt
-    /// hands a live stack's owner the command that stops it on the server.
     #[test]
     fn prune_lists_the_missing_path_and_hands_a_live_stack_its_way_to_stop() {
         let found = vec![
@@ -2119,9 +1788,6 @@ mod tests {
         );
     }
 
-    /// Without `--yes` the question decides, and a no — which is what
-    /// `ui::confirm` answers without a terminal — retires nothing and hands
-    /// back the command that says yes up front.
     #[test]
     fn a_sweep_needs_yes_up_front_or_at_the_prompt() {
         assert!(agreed_with(true, || panic!("--yes must not ask"), "x").is_ok());
@@ -2132,8 +1798,6 @@ mod tests {
         assert!(text.contains("ulak clean --prune --yes"), "{text}");
     }
 
-    /// Compose globals select by file; the sweeps never read one, so a
-    /// `-f` beside them is refused with the command that works.
     #[test]
     fn compose_globals_are_refused_by_the_sweeps_with_the_command_that_works() {
         assert!(
@@ -2163,8 +1827,6 @@ mod tests {
         );
     }
 
-    /// A declaration that could not be removed is named, never folded into
-    /// a success.
     #[test]
     fn a_retirement_failure_is_reported_with_its_path() {
         let report = crate::intent::Retired {
@@ -2186,9 +1848,6 @@ mod tests {
         assert!(no_failures(&crate::intent::Retired::default(), "x").is_ok());
     }
 
-    /// `ulak docker --help` ends by pointing at Ulak's own root commands,
-    /// and it kept naming `shell` for as long as `shell` had not existed.
-    /// A sentence in a help screen is a promise; this reads it back.
     #[test]
     fn every_root_command_named_in_docker_help_still_exists() {
         let help = crate::catalog::help(&[]).expect("the docker help tree to render");
@@ -2205,9 +1864,6 @@ mod tests {
         named.sort();
         assert!(named.len() >= 4, "parsed nothing useful from: {line}");
 
-        // Both directions: a name the sentence invents fails, and so does a
-        // root command the sentence forgot. `docker` is the tree the reader
-        // is already inside, and `help` is clap's own.
         let mut real: Vec<String> = crate::cli::completion_command()
             .get_subcommands()
             .map(|c| c.get_name().to_string())
@@ -2220,16 +1876,7 @@ mod tests {
         );
     }
 
-    /// The fleet's "home" count is a promise that a connect reaches the
-    /// service. A tunnel that is open with no container behind it
-    /// accepts the connect and then dies, so counting it as home is the
-    /// exact lie `ulak status` printed on a real server — while an older
-    /// service's report, which does not carry the answer at all, must
-    /// keep counting as it always did rather than alarm a whole machine
-    /// over a version skew.
-    /// Cargo gives tests a pipe, so this is what `style_stdout()` would
-    /// answer — spelled out so a `--nocapture` run cannot turn it into
-    /// escape codes and fail the string assertions below.
+    // Cargo gives tests a pipe; spelled out so `--nocapture` cannot add escape codes.
     fn plain() -> ui::Style {
         ui::Style {
             dim: "",
@@ -2242,10 +1889,6 @@ mod tests {
         }
     }
 
-    /// The line a user reads for each open port. Measured on a real
-    /// server before the fix: a never-started service's port was listed
-    /// exactly like a running one, and the user went to debug a
-    /// server-side service that had never been brought up.
     #[test]
     fn an_open_port_with_nobody_behind_it_is_listed_with_the_reason() {
         let mut t = crate::intent::TunnelState {
@@ -2271,8 +1914,6 @@ mod tests {
         );
     }
 
-    /// A remapped port says the server's number after the service; a
-    /// plain one reads exactly as it always did.
     #[test]
     fn a_remapped_port_names_the_server_port_and_a_plain_one_is_unchanged() {
         let mut t = crate::intent::TunnelState {
@@ -2305,9 +1946,6 @@ mod tests {
         );
     }
 
-    /// Held files are listed by name under one label and bounded; the
-    /// fleet row counts them. With none held neither says a word, so a
-    /// healthy stack reads exactly as it did.
     #[test]
     fn status_lists_held_conflicts_and_says_nothing_without_them() {
         let plain = plain();
@@ -2350,7 +1988,7 @@ mod tests {
             connection: "up".into(),
             tunnels: vec![
                 tunnel(8080, true, Some(true)),
-                tunnel(8081, true, None), // an older service: not known
+                tunnel(8081, true, None),
                 tunnel(8082, true, Some(false)),
                 tunnel(8083, false, Some(true)),
             ],
@@ -2371,9 +2009,6 @@ mod tests {
 
     #[test]
     fn the_state_roll_up_separates_never_started_from_stopped() {
-        // The measured hole: with `ps` (no -a) a stopped stack printed a
-        // bare column header and exit 0, so "never came up" and
-        // "crashed 43 hours ago" were the same output.
         assert_eq!(
             summarize_states("running\nrunning\nexited\n"),
             Stack::Counts("3 container(s): 2 running, 1 exited".into())
@@ -2382,11 +2017,7 @@ mod tests {
             summarize_states("exited\ndead\ncreated\n"),
             Stack::Counts("3 container(s): 0 running, 2 exited, 1 in between".into())
         );
-        // Nothing under the label at all is NOT "0 running" — it is a
-        // stack that has never existed here, and it gets its own line.
         assert_eq!(summarize_states("\n  \n"), Stack::Absent);
-        // A broken engine must not be reported as an empty stack: the
-        // compose error printed above is the real news.
         assert_eq!(summarize_states("NO_ENGINE\n"), Stack::Unknown);
     }
 
@@ -2401,10 +2032,6 @@ mod tests {
         }
     }
 
-    /// Live first, then by name, with every column starting at the same
-    /// place however long the names are. The directory view has a files
-    /// column because there it is what tells two stacks of one checkout
-    /// apart; the fleet has none.
     #[test]
     fn stack_rows_put_live_first_and_line_up_their_columns() {
         let lines = stack_lines(
@@ -2424,7 +2051,6 @@ mod tests {
         let fleet = stack_lines(vec![row("a-long-name", true, None, "x")], &plain());
         assert_eq!(fleet, vec![" live  a-long-name  devbox  x"]);
 
-        // `--raw` puts each whole invocation under its own row.
         let mut full = row("shop", true, None, "x");
         full.full = Some("ulak -f /code/compose.yaml -p shop status".into());
         assert_eq!(
@@ -2436,9 +2062,6 @@ mod tests {
         );
     }
 
-    /// An idle row never claims that a bare `up -d` starts it: in a
-    /// checkout with two stacks that line starts whichever one Docker
-    /// discovers.
     #[test]
     fn an_idle_row_says_since_when_and_promises_no_bare_command() {
         let mut desired = crate::intent::Desired {
@@ -2503,8 +2126,6 @@ mod tests {
         }
     }
 
-    /// A live stack's report travels whole: every tunnel with both of its
-    /// port numbers, sorted, and its conflicts sorted.
     #[test]
     fn a_live_stack_lists_its_tunnels_with_both_ports_and_its_conflicts() {
         let st = reported();
@@ -2532,8 +2153,6 @@ mod tests {
         assert!(row.note.is_some());
     }
 
-    /// The report's rule for history, kept in the JSON: a stopped stack
-    /// announces no port, conflict or note, only when it was last seen.
     #[test]
     fn an_idle_stack_announces_no_ports_and_a_lost_compose_file_says_so() {
         let st = reported();
@@ -2572,9 +2191,6 @@ mod tests {
         assert_eq!((silent.reported_unix, silent.last_sync_unix), (None, None));
     }
 
-    /// An extra port reads `server:<port>`, owned by no service; a reverse
-    /// tunnel reads server first, and a refused one is asked about on the
-    /// server, where its holder would be.
     #[test]
     fn extra_and_reverse_tunnels_say_which_end_listens() {
         let extra = crate::intent::TunnelState {
@@ -2609,9 +2225,6 @@ mod tests {
         );
     }
 
-    /// `--json` marks an extra and lists reverse tunnels sorted by server
-    /// port, only while the stack is live; a stack with neither keeps the
-    /// pinned shape below, keys and all.
     #[test]
     fn status_json_marks_extras_and_lists_reverse_tunnels_while_live() {
         let mut st = reported();
@@ -2681,8 +2294,6 @@ mod tests {
         );
     }
 
-    /// The whole machine-scope document: keys sorted, stacks by name, no
-    /// escape codes. Generated, never hand-written.
     #[test]
     fn the_status_json_shape_is_pinned() {
         let st = reported();
@@ -2729,8 +2340,6 @@ mod tests {
         insta::assert_snapshot!(json);
     }
 
-    /// One round trip's answer, read apart: the workspace marker, compose's
-    /// own table, the engine's states and the free space.
     #[test]
     fn the_server_probe_reads_its_three_sections() {
         let text = "ULAK_WORKSPACE_OK\nNAME   IMAGE\nweb    nginx\n==ULAK:states==\nrunning\nexited\ncreated\n==ULAK:disk==\n/dev/sda1 100 50 20971520 50% /\n";

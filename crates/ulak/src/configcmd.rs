@@ -1,30 +1,4 @@
-//! `ulak config`: which setting is in effect, and which layer won it.
-//!
-//! `doctor` JUDGES — it reaches the server, weighs what it finds and
-//! exits on a verdict. This one only REPORTS, from local files and the
-//! environment, with no round trip. Keeping them apart is why neither
-//! grows the other's job.
-//!
-//! Explicit root globals or owned `COMPOSE_*` input select Compose's config
-//! home. Without them, the nearest Ulak config is the reporting boundary and
-//! wins before Compose walks up to an unrelated ancestor file. This command
-//! reports local configuration, not a stack lifecycle, so Desired is not an
-//! input here.
-//!
-//! Two rules the rest of the file is built around:
-//!
-//! It runs even when a layer will not parse. Every other command refuses
-//! there, and must — but a diagnostic that dies on the thing it exists to
-//! diagnose is the dead end `ui.rs` forbids. So a broken layer is shown
-//! with its error, the readable layers still report, and the exit code
-//! carries the failure. A selected server profile no layer defines is
-//! the same case: reported under PROFILES with the refusal every other
-//! command gives, and the exit code fails.
-//!
-//! It never prints a secret. The output is written to be pasted into a
-//! bug report and read by an agent that logs it, so a variable marked
-//! `secret` shows only that it is set. `--json` obeys the same rule; the
-//! machine-readable copy of a leak is still a leak.
+//! `ulak config`: which setting is in effect and which layer won it; it never prints a secret.
 
 use std::collections::BTreeMap;
 use std::process::ExitCode;
@@ -36,12 +10,8 @@ use crate::config::{self, Config, LayerState, Source};
 use crate::ui;
 
 pub fn run(globals: &[String], json: bool) -> Result<ExitCode> {
-    // Deliberately NOT `Project::locate`: that loads the layers itself
-    // and refuses a file it cannot parse, which would make this command
-    // die on exactly the state it exists to explain. Only the explicit
-    // invocation or local workspace boundary is borrowed — enough to know
-    // which directory's layers apply — and the merge is then run in
-    // reporting mode.
+    // Not `Project::locate`: it refuses a layer that will not parse, the very state this command
+    // exists to explain.
     let cwd = std::env::current_dir()?
         .canonicalize()
         .context("cannot canonicalize current directory")?;
@@ -62,9 +32,6 @@ pub fn run(globals: &[String], json: bool) -> Result<ExitCode> {
                     .map(|n| config::sanitize_name(&n.to_string_lossy())),
                 config::find_config_home(&inv.project_dir),
             ),
-            // No compose file here: still worth answering, because "what is
-            // this machine set to" is a question people ask from anywhere,
-            // and `status` already answers its own version of it.
             Err(e) if globals.is_empty() && config::is_projectless(&e) => (None, cwd),
             Err(e) => return Err(e),
         },
@@ -73,9 +40,6 @@ pub fn run(globals: &[String], json: bool) -> Result<ExitCode> {
 
     let env: BTreeMap<String, String> = std::env::vars().collect();
     let mut report = Report::build(name, &resolved, &env);
-    // Read here, not in `build`: the declarations live in local state, and
-    // the pure builder stays a function of the layers so its tests never
-    // touch a state directory.
     report.declared = crate::management::declared_here()
         .into_iter()
         .map(|(identity, destination)| DeclaredRow {
@@ -97,9 +61,6 @@ pub fn run(globals: &[String], json: bool) -> Result<ExitCode> {
     Ok(exit_code(report.broken))
 }
 
-/// The header's first rule ends here: a layer that will not parse is
-/// reported rather than fatal, and the exit code is then the only thing
-/// left to tell a pipeline the config is unusable.
 fn exit_code(broken: bool) -> ExitCode {
     if broken {
         ExitCode::FAILURE
@@ -113,19 +74,10 @@ struct Report {
     #[serde(skip_serializing_if = "Option::is_none")]
     project: Option<String>,
     layers: Vec<LayerRow>,
-    /// Files at the prototype's `.config/` location, which no layer read.
-    /// Absent from the JSON when there are none, so the pinned shape holds.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     ignored: Vec<String>,
-    /// Stacks declared for this directory. The `host` row says where the
-    /// config points; these say where Ulak's own bare commands actually go
-    /// while a declaration stands, and the two can differ. Absent from the
-    /// JSON when there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     declared: Vec<DeclaredRow>,
-    /// The server profiles the layers define, and the one this command
-    /// selected. Absent from the JSON when there are neither, so the
-    /// pinned shape holds for a config that uses none.
     #[serde(skip_serializing_if = "Option::is_none")]
     profiles: Option<ProfilesRow>,
     settings: Vec<SettingRow>,
@@ -138,9 +90,7 @@ struct Report {
 struct LayerRow {
     label: &'static str,
     path: String,
-    /// `loaded`, `absent`, or `broken`.
     state: &'static str,
-    /// ULAK_CONFIG named this file instead of the default location.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pointed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -151,19 +101,15 @@ struct LayerRow {
 struct SettingRow {
     key: &'static str,
     value: String,
-    /// `default`, a file path, or `env`.
     from: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     variable: Option<&'static str>,
-    /// The selected profile that won this key; `from` is then the file
-    /// that wrote it under `[profiles.<name>]`.
     #[serde(skip_serializing_if = "Option::is_none")]
     profile: Option<String>,
 }
 
 #[derive(Serialize)]
 struct ProfilesRow {
-    /// Every `[profiles.<name>]` the layers define, sorted.
     defined: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     active: Option<ActiveRow>,
@@ -172,12 +118,9 @@ struct ProfilesRow {
 #[derive(Serialize)]
 struct ActiveRow {
     name: String,
-    /// `--server-profile`, or `env` with the variable beside it.
     from: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     variable: Option<&'static str>,
-    /// `false` when no layer defines it: every other command refuses then,
-    /// and this report fails with the same words.
     found: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
@@ -187,10 +130,6 @@ struct ActiveRow {
 struct DeclaredRow {
     identity: String,
     destination: String,
-    /// `configured` when the layers name a different server, `unconfigured`
-    /// when they name none, `invalid` when the host they name could never
-    /// reach OpenSSH; absent when they agree. Graded by `config::drift_of`,
-    /// the same judge every route uses.
     #[serde(skip_serializing_if = "Option::is_none")]
     drift: Option<&'static str>,
 }
@@ -201,15 +140,11 @@ struct EnvRow {
     /// Absent for a secret: the value never leaves the process.
     #[serde(skip_serializing_if = "Option::is_none")]
     value: Option<String>,
-    /// `setting`, `ulak`, `test-hook` or `unknown`.
     role: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     key: Option<&'static str>,
 }
 
-/// A rendered line and the stream it belongs on. The table is report
-/// output and goes to stdout; a layer's parse error is a diagnostic and
-/// keeps `ui::dim`'s stderr, so the two cannot be one `Vec<String>`.
 enum Line {
     Out(String),
     Dim(String),
@@ -251,7 +186,6 @@ impl Report {
                     Source::Default => ("default".to_string(), None, None),
                     Source::File(p) => (p.display().to_string(), None, None),
                     Source::Env(var) => ("env".to_string(), Some(var), None),
-                    // Typed for this command: the flag itself is the layer.
                     Source::Flag(flag) => (flag.to_string(), None, None),
                     Source::Profile { name, file } => {
                         (file.display().to_string(), None, Some(name))
@@ -271,7 +205,6 @@ impl Report {
         let active = resolved.profile.as_ref().map(|selected| {
             let (from, variable) = match &selected.from {
                 Source::Env(var) => ("env".to_string(), Some(*var)),
-                // A selection is only ever typed or exported.
                 _ => (config::PROFILE_FLAG_NAME.to_string(), None),
             };
             ActiveRow {
@@ -319,10 +252,6 @@ impl Report {
         }
     }
 
-    /// The whole human form, rendered but not yet emitted. What the
-    /// table decides — a newline escaped, a secret shown only as `set`,
-    /// an error kept under the layer it belongs to — is testable this
-    /// way and invisible inside a `println!`.
     fn lines(&self, s: &ui::Style) -> Vec<Line> {
         let mut out = Vec::new();
         out.push(Line::Out(match &self.project {
@@ -347,8 +276,6 @@ impl Report {
                 }
             }
         }
-        // Under the layers, in the same table, because that is where a
-        // user looks for the file they edited and does not find it.
         for path in &self.ignored {
             out.push(Line::Out(format!("  {:<10} {:<44} ignored", "stale", path)));
             out.push(Line::Dim(
@@ -356,7 +283,6 @@ impl Report {
             ));
         }
 
-        // Before the settings, because the active one explains rows below.
         if let Some(profiles) = &self.profiles {
             out.push(Line::Out(format!("\n{}PROFILES{}", s.bold, s.off)));
             if let Some(active) = &profiles.active {
@@ -400,9 +326,6 @@ impl Report {
             )));
         }
 
-        // After the settings, because it qualifies the `host` row just
-        // above: this is the report the user reached for when the two
-        // disagreed, and it used to show only the half that had moved.
         if !self.declared.is_empty() {
             out.push(Line::Out(format!("\n{}DECLARED{}", s.bold, s.off)));
             for row in &self.declared {
@@ -410,9 +333,6 @@ impl Report {
                     "  {:<22} on {}",
                     row.identity, row.destination
                 )));
-                // Only a disagreement earns the line: with no host at all
-                // there is no second answer, and the routing side says the
-                // same (`DestinationDrift::Unconfigured`).
                 if row.drift == Some("invalid") {
                     out.push(Line::Dim(
                         "    the configured host above is not a valid SSH destination; Ulak's own commands here refuse until it is fixed".to_string(),
@@ -433,9 +353,7 @@ impl Report {
             out.push(Line::Out("  no ULAK_* variables are set".to_string()));
         }
         for row in &self.environment {
-            // A list variable holds newlines by design; printed raw it
-            // would tear the table in half, so it is shown the way it
-            // would be typed back into a shell.
+            // A list variable holds newlines; shown as typed back into a shell, so rows stay whole.
             let shown = row
                 .value
                 .as_deref()
@@ -456,7 +374,6 @@ impl Report {
     }
 }
 
-/// Every setting, rendered the way the user would write it back.
 fn settings_of(c: &Config) -> Vec<(&'static str, String)> {
     vec![
         ("host", c.host.clone().unwrap_or_else(|| "(not set)".into())),
@@ -480,8 +397,6 @@ fn settings_of(c: &Config) -> Vec<(&'static str, String)> {
     ]
 }
 
-/// `SERVER:LOCAL` pairs in server-port order — the spelling
-/// `ULAK_FORWARD_REMAP` takes, so the value reads back as typed.
 fn remap(map: &BTreeMap<u16, u16>) -> String {
     if map.is_empty() {
         return "(none)".to_string();
@@ -492,8 +407,6 @@ fn remap(map: &BTreeMap<u16, u16>) -> String {
         .join(", ")
 }
 
-/// A `[forward] extra` or `reverse` list in its own `BIND:TARGET`
-/// spelling, the order `config.rs` sorted it into.
 fn ports<T: std::fmt::Display>(v: &[T]) -> String {
     if v.is_empty() {
         return "(none)".to_string();
@@ -509,10 +422,7 @@ fn list(v: &[String]) -> String {
     }
 }
 
-/// Every `ULAK_*` in the environment, labelled. This is the only place a
-/// typo shows itself: Ulak deliberately says nothing about a name it does
-/// not recognise, because the prefix is not its property — someone's own
-/// wrapper script may own `ULAK_DEPLOY_TARGET`.
+// Unknown `ULAK_*` names are shown but never warned about: the prefix is not Ulak's property.
 fn environment_of(env: &BTreeMap<String, String>) -> Vec<EnvRow> {
     env.iter()
         .filter(|(k, _)| k.starts_with("ULAK_"))
@@ -553,9 +463,7 @@ mod tests {
         std::fs::write(path, text).unwrap();
     }
 
-    /// The styles `ui` hands a redirected stdout. Passing them in keeps
-    /// the assertions off `is_terminal`, which cargo answers with a pipe
-    /// today and a tty under `--nocapture`.
+    // Passed in: cargo answers `is_terminal` with a pipe today and a tty under `--nocapture`.
     fn plain() -> ui::Style {
         ui::Style {
             dim: "",
@@ -578,10 +486,6 @@ mod tests {
             .collect()
     }
 
-    /// The one row whose first column is `label`. A variable's name also
-    /// appears in the settings row it won, and a layer's path inside the
-    /// setting that came from it, so a row is found by the column it
-    /// owns rather than by the name turning up anywhere on the line.
     fn row_for<'a>(lines: &'a [String], label: &str) -> &'a str {
         let head = format!("  {label} ");
         let found: Vec<&String> = lines.iter().filter(|l| l.starts_with(&head)).collect();
@@ -593,10 +497,6 @@ mod tests {
         config::resolve_layers_in(home, None, &env(vars)).unwrap()
     }
 
-    /// The DECLARED section grades a declaration exactly as routing does:
-    /// a config naming another server is a disagreement worth the escape
-    /// line, a config naming none is not. A first draft compared the
-    /// rendered host text instead, and "(not set)" read as a disagreement.
     #[test]
     fn a_declared_row_earns_the_escape_line_only_when_the_config_disagrees() {
         let tmp = tempfile::tempdir().unwrap();
@@ -647,8 +547,6 @@ mod tests {
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(json["declared"][0]["drift"], "unconfigured");
 
-        // A host that is there and unusable is neither: the row says so
-        // and offers no retirement, because the fix is the host line.
         report.declared[0].drift = Some("invalid");
         let lines = rendered(&report);
         assert!(
@@ -670,11 +568,6 @@ mod tests {
         );
     }
 
-    /// A file at the prototype's `.config/` location looks like the one to
-    /// edit and is not read. Measured on a real checkout: the stale copy
-    /// named a destroyed server, the live one its replacement, and the
-    /// report listed only the files it had read — so nothing said which of
-    /// the two the user was looking at.
     #[test]
     fn a_stale_layer_under_dot_config_is_listed_as_ignored() {
         let tmp = tempfile::tempdir().unwrap();
@@ -723,8 +616,6 @@ mod tests {
         );
     }
 
-    /// `--json` is a machine contract: an agent parses it, and a field
-    /// quietly renamed breaks that agent with no test failing here first.
     #[test]
     fn the_json_shape_is_pinned() {
         let tmp = tempfile::tempdir().unwrap();
@@ -749,23 +640,16 @@ mod tests {
                 ("ULAK_DEPLOY_TARGET", "someone-elses"),
             ]),
         );
-        // The tempdir differs per run; the SHAPE is what is pinned.
         let json = serde_json::to_string_pretty(&report)
             .unwrap()
             .replace(tmp.path().to_str().unwrap(), "[HOME]");
         insta::assert_snapshot!(json);
     }
 
-    /// The output is written to be pasted into a bug report and logged by
-    /// an agent. A machine-readable copy of a leak is still a leak, so
-    /// the JSON obeys the same rule as the printed form.
     #[test]
     fn a_secret_variable_never_carries_its_value_into_either_form() {
         let secret = "-----BEGIN OPENSSH PRIVATE KEY-----\nhorse-battery\n";
-        // Named outright, because a loop over "whatever is marked secret"
-        // passes by running zero times the moment the flag is dropped —
-        // measured: clearing it broke nothing and every test stayed
-        // green. The key material must BE marked, and that is the claim.
+        // Named outright: a loop over whatever is marked secret passes by running zero times.
         let marked: Vec<&str> = config::ENV_VARS
             .iter()
             .filter(|v| v.secret)
@@ -790,9 +674,6 @@ mod tests {
         }
     }
 
-    /// Ulak says nothing about a name it does not know — the `ULAK_`
-    /// prefix is not its property — but it must still SHOW it, because
-    /// this listing is the only place a typo becomes visible.
     #[test]
     fn every_ulak_variable_is_listed_and_labelled() {
         let rows = environment_of(&env(&[
@@ -810,9 +691,6 @@ mod tests {
         assert!(!rows.iter().any(|r| r.name == "PATH"));
     }
 
-    /// A diagnostic that dies on the thing it diagnoses is the dead end
-    /// `ui.rs` forbids: the readable layers still report, and the exit
-    /// code carries the failure.
     #[test]
     fn a_broken_layer_is_reported_rather_than_fatal_but_still_fails() {
         let tmp = tempfile::tempdir().unwrap();
@@ -836,7 +714,6 @@ mod tests {
         assert_eq!(host.value, "still-read", "the readable layers still report");
     }
 
-    /// Which layer won is the whole question this command answers.
     #[test]
     fn each_setting_names_the_layer_that_won_it() {
         let tmp = tempfile::tempdir().unwrap();
@@ -857,10 +734,6 @@ mod tests {
         assert_eq!(row("sync.protect").from, "default");
     }
 
-    /// The configured profiles and the active one are reported in both
-    /// forms, and a key a profile won names the profile and the file that
-    /// wrote it. With no profile anywhere the section is absent, so the
-    /// pinned JSON shape holds.
     #[test]
     fn the_profiles_and_the_active_one_are_reported_in_both_forms() {
         let tmp = tempfile::tempdir().unwrap();
@@ -911,14 +784,12 @@ mod tests {
             row_for(&lines, "sync.no_history")
         );
 
-        // Selected through the environment, the variable is named.
         let vars = env(&[("ULAK_PROFILE", "cpu")]);
         let resolved = config::resolve_layers_in(home, None, &vars).unwrap();
         let json = serde_json::to_value(Report::build(None, &resolved, &vars)).unwrap();
         assert_eq!(json["profiles"]["active"]["from"], "env");
         assert_eq!(json["profiles"]["active"]["variable"], "ULAK_PROFILE");
 
-        // None defined and none selected: no section at all.
         let bare = tempfile::tempdir().unwrap();
         write(&bare.path().join("ulak.toml"), "host = \"h\"\n");
         let report = Report::build(None, &resolved_in(bare.path(), &[]), &BTreeMap::new());
@@ -928,9 +799,6 @@ mod tests {
         assert!(!rendered(&report).iter().any(|l| l.contains("PROFILES")));
     }
 
-    /// A profile no layer defines is reported, not fatal, like a broken
-    /// layer: the report still renders, names the profiles that exist, and
-    /// the exit code fails with the refusal every other command gives.
     #[test]
     fn an_unknown_profile_is_reported_and_fails_the_report() {
         let tmp = tempfile::tempdir().unwrap();
@@ -960,12 +828,9 @@ mod tests {
                 .any(|l| l.contains("pick one that is defined: gpu")),
             "{lines:?}"
         );
-        // The host row still reports the files' answer, unaffected.
         assert!(row_for(&lines, "host").contains(" h "), "{lines:?}");
     }
 
-    /// `--host` is the top layer for `host`, over `ULAK_HOST` and every
-    /// file, and the report names the flag as the layer that won it.
     #[test]
     fn a_host_typed_as_a_flag_is_reported_as_won_by_the_flag() {
         let tmp = tempfile::tempdir().unwrap();
@@ -996,10 +861,6 @@ mod tests {
         );
     }
 
-    /// A list variable is newline-separated by design, so its value
-    /// reaches the report carrying real newlines. Printed raw it tore
-    /// the ENVIRONMENT table in half and the rows below it lost their
-    /// columns; it is shown the way it would be typed back instead.
     #[test]
     fn a_multi_line_variable_is_shown_on_one_line_with_its_newline_escaped() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1014,9 +875,6 @@ mod tests {
         assert!(!row.contains('\n'), "the row tore the table: {row:?}");
     }
 
-    /// The printed form is the one people paste into a bug report, so it
-    /// obeys the same rule as `--json`: whatever the inventory marks
-    /// secret shows that it is set and nothing more.
     #[test]
     fn a_secret_variable_prints_that_it_is_set_and_never_its_value() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1040,10 +898,6 @@ mod tests {
         }
     }
 
-    /// The command exists to explain a layer that will not parse, so the
-    /// reason has to reach the reader — and it belongs under the row it
-    /// is about, on `ui::dim`'s stderr, because it is a diagnostic and
-    /// not part of the table that `ulak config > file` captures.
     #[test]
     fn a_broken_layer_prints_its_reason_under_its_own_row() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1075,10 +929,6 @@ mod tests {
         assert_eq!(under, expected, "the reason did not follow its own row");
     }
 
-    /// This listing is the only place a typo becomes visible, so every
-    /// row has to say what its name means — including the two that mean
-    /// "not yours to worry about", which an unlabelled row would leave
-    /// looking like a setting that silently did nothing.
     #[test]
     fn every_environment_row_says_what_its_name_means() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1098,9 +948,6 @@ mod tests {
         assert!(row_for(&lines, "ULAK_HOTS").ends_with("not an Ulak setting"));
     }
 
-    /// An empty ENVIRONMENT heading reads as truncated output. Saying so
-    /// is the difference between "nothing is set" and "the report gave
-    /// up", which is the whole question someone runs this to settle.
     #[test]
     fn an_empty_environment_says_so_rather_than_printing_a_bare_heading() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1116,9 +963,6 @@ mod tests {
         );
     }
 
-    /// `ulak config` is run from anywhere — the heading is what tells the
-    /// reader whether the settings below belong to a project or only to
-    /// the machine, and a blank there makes the two indistinguishable.
     #[test]
     fn the_heading_names_the_project_or_says_this_machine() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1129,9 +973,6 @@ mod tests {
         assert_eq!(rendered(&anonymous)[0], "ulak config — this machine");
     }
 
-    /// A setting nobody wrote still has an answer, and a blank cell would
-    /// read as one Ulak failed to compute. Each unset value says which
-    /// kind of nothing it is: absent, derived, or an empty list.
     #[test]
     fn a_setting_nobody_wrote_names_the_kind_of_nothing_it_is() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1146,9 +987,6 @@ mod tests {
         assert!(row_for(&lines, "host").contains("(not set)"));
     }
 
-    /// "Which layer won" is the question, and `env` alone does not answer
-    /// it: the reader has to know which variable to unset, which is a
-    /// different name from the setting's own.
     #[test]
     fn a_setting_won_by_the_environment_names_the_variable_that_won_it() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1164,9 +1002,6 @@ mod tests {
         assert!(row.contains("false"), "the winning value is wrong: {row:?}");
     }
 
-    /// The remap row reads back in the spelling `ULAK_FORWARD_REMAP`
-    /// takes, in server-port order, names the layer that set it, and
-    /// says `(none)` when nothing is remapped — in both forms.
     #[test]
     fn the_remap_row_reads_back_as_server_colon_local_pairs() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1197,8 +1032,6 @@ mod tests {
         assert_eq!(entry["from"], local.display().to_string());
     }
 
-    /// The extra and reverse rows read back in the `BIND:TARGET`
-    /// spelling the lists take, sorted, and `(none)` when empty.
     #[test]
     fn the_port_list_rows_read_back_as_typed() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1217,9 +1050,6 @@ mod tests {
         assert_eq!(settings["forward.reverse"].as_str(), "8000, 19003:9003");
     }
 
-    /// ULAK_CONFIG relocates the global layer rather than adding one,
-    /// so its row shows a path that is nowhere near the default. Without
-    /// the marker the reader cannot tell that from a stale checkout.
     #[test]
     fn a_relocated_global_layer_says_which_variable_moved_it() {
         let tmp = tempfile::tempdir().unwrap();

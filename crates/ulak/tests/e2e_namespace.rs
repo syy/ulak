@@ -1,11 +1,3 @@
-//! Client namespace parity and isolation.
-//!
-//! These scenarios use one absolute project path and one SSH account from
-//! two independent local state roots. That is the ordinary collision shape:
-//! two laptops or agents both clone a repository to the same path. The
-//! transported bytes must separate without changing the Compose project name
-//! Docker itself resolves.
-
 mod common;
 
 use std::path::{Path, PathBuf};
@@ -83,14 +75,7 @@ fn run_as(ws: &Workspace, server: &TestServer, home: &Path, args: &[&str]) -> Ou
     command.output().unwrap()
 }
 
-/// The remote workspace path, asked of the command that reports it.
-///
-/// Only `sync` prints the `~/.ulak/workspaces/…` line; every passthrough
-/// route prints `workspace synced (n pushed, m deleted)` and stops there.
-/// Reading a `docker compose up` for the path therefore finds nothing at
-/// all — which is how three scenarios here failed against code that was
-/// right. Keeping the question in one place is what stops the next test
-/// from picking a route that does not answer it.
+// Only `sync` prints the remote workspace; passthrough routes print a count only.
 fn remote_dir_of(mut command: Command) -> String {
     command.arg("sync");
     let out = command.output().unwrap();
@@ -150,8 +135,6 @@ fn independent_clients_with_the_same_checkout_path_never_share_a_workspace() {
     let first_root = cleanup.remember(&first_dir);
     let first_namespace = namespace(&ws.home);
 
-    // A second command from the same client must address the same place:
-    // automatic means no configuration, not a fresh random choice per run.
     ws.write("proof.txt", "same client, next command\n");
     let again = run_as(&ws, &server, &ws.home, &["sync"]);
     assert_success(&again, "the first client's second sync");
@@ -169,8 +152,6 @@ fn independent_clients_with_the_same_checkout_path_never_share_a_workspace() {
     assert!(first_dir.contains(&format!("/workspaces/{first_namespace}/")));
     assert!(second_dir.contains(&format!("/workspaces/{second_namespace}/")));
 
-    // Assert on bytes, not just command status: each locator holds its own
-    // server-side file, and cleaning one cannot touch the other's receipt.
     server.ssh(&format!(
         "printf FIRST > {first_dir}/owner.txt; printf SECOND > {second_dir}/owner.txt"
     ));
@@ -263,10 +244,6 @@ fn configured_client_namespaces_move_files_but_never_rename_the_docker_project()
     );
 }
 
-/// A project name proves only which Docker stack a container belongs to;
-/// its Compose path labels prove which transported workspace it is using.
-/// After client B recreates A's project, A's service must drop its tunnel
-/// and leave A's now-unused bytes untouched.
 #[test]
 fn a_service_never_adopts_same_named_containers_from_another_workspace() {
     let Some(server) = TestServer::shared() else {
@@ -353,9 +330,7 @@ fn a_service_never_adopts_same_named_containers_from_another_workspace() {
     );
     drop(released);
 
-    // Trigger A's watcher only after the mismatch is established. A probe
-    // that checked just the project label would sync this into a workspace
-    // no running container uses.
+    // Trigger A's watcher only after the mismatch is established.
     ws.write("a-service-must-not-sync.txt", "A must leave this local\n");
     std::thread::sleep(Duration::from_secs(3));
     let untouched = server.ssh(&format!(
@@ -426,10 +401,7 @@ fn historical_compose(name: Option<&str>) -> String {
     )
 }
 
-/// These scenarios are about which name Compose itself resolves, so the
-/// ambient `COMPOSE_PROJECT_NAME` must never reach the child: it outranks
-/// both `.env` and top-level `name:` in Docker's own cascade and would
-/// decide the very thing under test.
+// `COMPOSE_PROJECT_NAME` outranks `.env` and `name:`; it would decide the thing under test.
 fn historical_command(ws: &Workspace, server: &TestServer) -> Command {
     let mut command = ws.ulak(server);
     command.env_remove("COMPOSE_PROJECT_NAME");
@@ -554,17 +526,11 @@ fn historical_name_source_stays_pinned(source: HistoricalNameSource) {
     );
 }
 
-/// Changing an implicit `.env` after `up` names a future stack, not the
-/// running one. The service must still resolve interpolation and footprint
-/// paths with the identity stored in that running stack's declaration.
 #[test]
 fn a_service_resolves_a_historical_dot_env_name_with_the_declared_identity() {
     historical_name_source_stays_pinned(HistoricalNameSource::DotEnv);
 }
 
-/// A changed top-level `name:` has the same historical boundary as `.env`.
-/// It must not retarget either the service probe or `${COMPOSE_PROJECT_NAME}`
-/// inside the model of the stack that was already declared.
 #[test]
 fn a_service_resolves_a_historical_top_level_name_with_the_declared_identity() {
     historical_name_source_stays_pinned(HistoricalNameSource::TopLevel);

@@ -1,12 +1,3 @@
-//! The server's file inventory for the pull's creating pass.
-//!
-//! Only footprint roots are enumerated, without following symlinks, and
-//! protected or excluded directories are pruned on the server so they are
-//! never scanned merely to learn that none of it may come home. `find`
-//! supplies names only; ownership and deletion are decided locally
-//! (selection.rs, sync.rs). The listing can run beside the survey's local
-//! hashing (`inventory_in_background`).
-
 use std::process::Command;
 
 use anyhow::Result;
@@ -17,11 +8,6 @@ use crate::ssh::{Ssh, sh_quote};
 use crate::ui::fail;
 use crate::walk;
 
-/// Enumerate only footprint roots, without following symlinks. `find`
-/// supplies names, never ownership or deletion decisions. The byte index
-/// in selection.rs makes those decisions locally. Directory exclusions
-/// are pruned remotely so a protected database or ignored dependency tree
-/// is not scanned merely to discover that none of it may come home.
 pub(crate) fn remote_files(
     project: &Project,
     fp: &Footprint,
@@ -33,7 +19,6 @@ pub(crate) fn remote_files(
     inventory_run(cmd, script, ssh.dest.clone(), deadline)
 }
 
-/// The same listing, started beside the survey's hashing (see `Survey`).
 pub(crate) fn inventory_in_background(
     project: &Project,
     fp: &Footprint,

@@ -1,18 +1,3 @@
-//! Phase 0 smoke: the binary skeleton runs, and says the right things
-//! before it has been pointed at anything.
-//!
-//! Serverless, all of it, and that is a change: what used to stand here
-//! as well was `server_has_everything_ulak_needs`, which asserted that
-//! the fixture image has sshd, rsync >= 3.2, docker and compose v2. Every
-//! one of those is a fact about `e2e/sshd/Dockerfile` rather than about
-//! ulak, every one is already enforced by `wait_until_ready` or by
-//! `ulak doctor`, and a drifted fixture is a loud failure across every
-//! other binary in the suite. It cost this one its whole 19 s — a DinD
-//! boot for four tests that finish in milliseconds. The single claim in
-//! it that was about the SUITE rather than the image — that the exercised
-//! ssh user is not root — moved to e2e_seed.rs, which owns the harness's
-//! own contract and already has a server.
-
 mod common;
 
 use assert_cmd::Command as AssertCommand;
@@ -40,15 +25,7 @@ fn completions_generate_for_all_shells() {
             .stdout(predicates::str::contains("ulak"));
     }
 
-    // Whole command names, never substrings: a `contains("rm")` stays
-    // green after `rm` disappears, because `rmi` is still there.
-    //
-    // The EXHAUSTIVE pin moved. `docs/docker-commands.md` is generated
-    // from the routing table and a unit test fails when the two drift,
-    // which covers all 274 command paths instead of the top-level 58.
-    // What is worth checking from out here is the property that file
-    // cannot check: that the help a user actually reads still lists
-    // them, once each, in the sections it claims to have.
+    // Whole command names, never substrings: `contains("rm")` passes while `rmi` exists.
     let help = AssertCommand::cargo_bin("ulak")
         .unwrap()
         .args(["docker", "--help"])
@@ -89,9 +66,6 @@ fn completions_generate_for_all_shells() {
         "a command is listed twice: {listed:?}"
     );
 
-    // Every branch the old hand-written enum had, plus the ones whose
-    // absence was the reason it was replaced. `rm` and `rmi` are both
-    // here on purpose — they are the pair a substring check confuses.
     for must in [
         "build",
         "compose",
@@ -153,23 +127,6 @@ fn misplaced_commands_point_to_the_branch_that_really_exists() {
         .stderr(predicates::str::contains("ulak docker compose up -d"));
 }
 
-// `server_has_everything_ulak_needs` used to be here; see the module
-// doc for why it is not, and where its one surviving claim went.
-
-/// The off switch for the background service must not be the thing that
-/// breaks the program.
-///
-/// Measured: `[service] auto = false` — the line the docs themselves
-/// recommended — hit `deny_unknown_fields`, and status, doctor, sync and
-/// clean ALL exited 1 with "unknown field `service`".
-///
-/// `config.rs` pins the parse and what the values do. What only the
-/// binary can answer is whether a command carrying that file gets far
-/// enough to do its job, so the assertion is that it reaches the missing
-/// host and says so — a positive claim. It used to be two negative
-/// substring checks behind a 20 s connect timeout, one of which had
-/// stopped being able to fail: it looked for "not valid ulak TOML" and
-/// the code says "not valid Ulak TOML".
 #[test]
 fn the_service_switch_in_the_global_config_does_not_break_the_cli() {
     let ws = Workspace::new();

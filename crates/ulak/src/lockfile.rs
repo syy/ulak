@@ -1,13 +1,4 @@
-//! Per-workspace lock: sync/up/build/clean on the SAME workspace serialize.
-//!
-//! A local OS file lock is the right scope for the race it guards:
-//! "a background sync runs while a manual `up` reads the tree", and both
-//! processes live on this machine.
-//!
-//! It is NOT a claim on the remote workspace. Independent clients receive
-//! separate namespaces, but two clients can deliberately configure the same
-//! one and their local locks still cannot see each other. The manifest UUID
-//! on the server is the final ownership proof for that explicit-sharing case.
+//! Local per-workspace locks; not a claim on the remote workspace (its manifest UUID is).
 
 use std::fs::{File, OpenOptions};
 use std::path::PathBuf;
@@ -20,22 +11,11 @@ pub struct WorkspaceLock {
     file: File,
 }
 
-/// The one long-lived ulak service allowed on this machine.
-///
-/// Per-workspace locks protect a short reconcile from a command in the
-/// foreground. They cannot stop two service loops from observing the
-/// same intent and racing to own the same tunnels. This lock lives for
-/// the whole service process, and the OS releases it even after SIGKILL.
 pub struct ServiceLock {
     file: File,
 }
 
 impl ServiceLock {
-    /// Take the machine-wide service door without waiting.
-    ///
-    /// A second launchd/systemd job must exit cleanly rather than sit in
-    /// a restart loop. The service already holding this file remains the
-    /// sole writer of the heartbeat, status files and local tunnels.
     pub fn try_acquire() -> Result<Option<ServiceLock>> {
         let dir = crate::invocation::state_dir_required()?.join("service");
         crate::invocation::private_dir(&dir)
@@ -65,8 +45,6 @@ impl Drop for ServiceLock {
 }
 
 impl WorkspaceLock {
-    /// Acquire the lock for a workspace (by path-hash), waiting with a
-    /// visible message if another ulak holds it.
     pub fn acquire(path_hash: &str) -> Result<WorkspaceLock> {
         let path = lock_path(path_hash)?;
         let file = File::create(&path)
@@ -87,14 +65,7 @@ impl WorkspaceLock {
         Ok(WorkspaceLock { file })
     }
 
-    /// Take the lock only if it is free, and never wait.
-    ///
-    /// This is the ONLY door the service uses. "A human always wins" is
-    /// not a policy the service can follow by being polite — it follows
-    /// from the service having no way to queue behind anyone. A tick
-    /// that cannot get the lock is simply skipped; the next one is at
-    /// most a few seconds away, and whatever held the lock was doing the
-    /// same work anyway.
+    // The service's only door: it never queues behind a person, it skips the tick.
     pub fn try_acquire(path_hash: &str) -> Result<Option<WorkspaceLock>> {
         let path = lock_path(path_hash)?;
         let file = File::create(&path)
@@ -116,9 +87,7 @@ impl Drop for WorkspaceLock {
 }
 
 fn lock_path(path_hash: &str) -> Result<PathBuf> {
-    // Through the one state root, or a service started with a different
-    // XDG_STATE_HOME than the shell would take a DIFFERENT lock and the
-    // serialization this file promises would quietly stop happening.
+    // Via the one state root: a different XDG_STATE_HOME must not yield a different lock.
     let dir = crate::invocation::state_dir_required()?.join("locks");
     crate::invocation::private_dir(&dir)
         .with_context(|| format!("cannot create {}", dir.display()))?;
@@ -141,7 +110,6 @@ mod tests {
             tx.send(()).unwrap();
         });
 
-        // While the first lock is held, the second must not acquire.
         assert!(
             rx.recv_timeout(std::time::Duration::from_millis(300))
                 .is_err(),
@@ -157,10 +125,6 @@ mod tests {
 
     #[test]
     fn the_service_door_never_waits() {
-        // The whole "a human always wins" promise: the service asks, and
-        // if the answer is no it skips the tick instead of queueing. A
-        // blocking acquire here would put the service's 15-minute
-        // reconcile in front of the user's next command.
         let hash = format!("try-{}", std::process::id());
         let held = WorkspaceLock::acquire(&hash).unwrap();
 

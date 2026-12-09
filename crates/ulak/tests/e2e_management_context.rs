@@ -1,24 +1,3 @@
-//! Ulak's root management commands, after a non-standard Compose
-//! invocation has declared a stack.
-//!
-//! Docker deliberately does not remember `-f` or `-p`: a later bare
-//! `docker compose` invocation performs Docker's ordinary discovery again.
-//! Ulak's own commands answer a different question. A `desired.json` is a
-//! validated, complete declaration of the stack this workspace is already
-//! maintaining; losing it makes `status` fall out to the fleet, makes
-//! `doctor` silently skip Compose, and leaves `sync` and `clean` at a dead
-//! end unless every selector is typed again.
-//!
-//! These scenarios never manufacture that declaration. Each first runs an
-//! explicit, successful `up`, then omits the selectors only from Ulak's own
-//! command. One scenario also leaves a standard Compose file in an ancestor:
-//! bare Docker must discover that decoy while root `status` stays with the
-//! declared child. That pair is the boundary the fix must preserve.
-//!
-//! The tests share one server and therefore give every Compose project a
-//! scenario-specific `-p` name. The only image they run is handed to the
-//! server by `needs_image`; nothing here pulls from a registry.
-
 mod common;
 
 use std::path::PathBuf;
@@ -30,11 +9,7 @@ use common::{TestServer, Workspace, desired_for, extract_remote_dir};
 const COMPOSE_FILE: &str = "compose.context.yaml";
 const IMAGE: &str = "redis:7.2";
 
-/// One real declaration plus enough information to repeat it explicitly.
-///
-/// Teardown owns the same exact invocation. It is deliberately a value,
-/// rather than a last line in each test, so a red assertion still takes the
-/// scenario's container and remote workspace off a real host.
+// A value, not a last line, so a red assertion still removes the scenario's stack.
 struct DeclaredProject {
     server: Arc<TestServer>,
     ws: Workspace,
@@ -60,9 +35,7 @@ impl DeclaredProject {
         ws.set_host(&server.alias);
 
         let (cwd, compose_rel, payload) = if nested {
-            // This is a working decoy, not merely a file with the right
-            // name. The test below first proves that bare Docker really
-            // discovers it from the child directory.
+            // A working decoy: the test first proves bare Docker discovers it from the child.
             ws.write(
                 "compose.yaml",
                 &format!("services:\n  ancestor_decoy:\n    image: {IMAGE}\n"),
@@ -123,9 +96,7 @@ impl DeclaredProject {
         }
     }
 
-    /// The explicit accepting case is part of every regression: if it did
-    /// not create a valid declaration, a later bare command would prove
-    /// nothing about whether that declaration can be recovered.
+    // Without a valid declaration, a later bare command would prove nothing.
     fn assert_declared(&self) {
         assert!(
             self.up.status.success(),
@@ -233,8 +204,6 @@ impl Drop for DeclaredProject {
     }
 }
 
-/// A second identity over the same invocation, owned separately so an
-/// ambiguity assertion cannot leave its container behind on a real host.
 struct ExtraStack<'a> {
     project: &'a DeclaredProject,
     identity: String,
@@ -248,9 +217,6 @@ impl Drop for ExtraStack<'_> {
     }
 }
 
-/// A declaration made from this directory is the one project-level status
-/// can describe. Falling out to the fleet loses its compose files, footprint
-/// and remote workspace even though all of them are present in Desired.
 #[test]
 fn bare_status_reuses_a_declared_nonstandard_compose_context() {
     let Some(server) = TestServer::shared() else {
@@ -276,9 +242,6 @@ fn bare_status_reuses_a_declared_nonstandard_compose_context() {
     );
 }
 
-/// Compose-free doctor is a useful command in a genuinely Compose-free
-/// workspace. It is not a valid substitute once this directory has declared
-/// an exact Compose model: silently skipping that model is a false diagnosis.
 #[test]
 fn bare_doctor_checks_the_declared_nonstandard_compose_model() {
     let Some(server) = TestServer::shared() else {
@@ -306,9 +269,6 @@ fn bare_doctor_checks_the_declared_nonstandard_compose_model() {
     );
 }
 
-/// The accepting control names the exact invocation once; a later bare sync
-/// must move the bytes belonging to that same footprint. Exit status alone is
-/// not evidence here — the server's copy has to contain the new bytes.
 #[test]
 fn bare_sync_uses_the_declared_nonstandard_compose_footprint() {
     let Some(server) = TestServer::shared() else {
@@ -346,9 +306,6 @@ fn bare_sync_uses_the_declared_nonstandard_compose_footprint() {
     );
 }
 
-/// `clean` must resolve the same workspace before applying its independent
-/// intent and Docker-label safety gates. With a live declaration its safe
-/// answer is a named refusal, never "no compose file".
 #[test]
 fn bare_clean_sees_the_live_stack_declared_by_a_nonstandard_context() {
     let Some(server) = TestServer::shared() else {
@@ -372,8 +329,6 @@ fn bare_clean_sees_the_live_stack_declared_by_a_nonstandard_context() {
             && text.contains(&project.identity),
         "clean did not reach the live-stack safety gate for the declared workspace:\n{text}"
     );
-    // The way out is spelled for this shell and still names the exact
-    // stack: its nonstandard file and its project name.
     assert!(
         text.contains(&format!(
             "ulak docker compose -f {COMPOSE_FILE} -p {} down --remove-orphans",
@@ -383,9 +338,6 @@ fn bare_clean_sees_the_live_stack_declared_by_a_nonstandard_context() {
     );
 }
 
-/// Docker's ancestor discovery remains Docker's answer. The same ancestor
-/// must not steal Ulak's root management command from a child that already
-/// has one exact, validated declaration of its own.
 #[test]
 fn an_ancestor_compose_file_cannot_steal_a_declared_child_management_context() {
     let Some(server) = TestServer::shared() else {
@@ -424,13 +376,6 @@ fn an_ancestor_compose_file_cannot_steal_a_declared_child_management_context() {
     );
 }
 
-/// Two equally specific declarations are two real Docker stacks, not two
-/// spellings of one answer, and no command may guess between them. What
-/// each one does instead is its own: `status` shows both side by side,
-/// commands that act on one refuse without a terminal and list each choice
-/// as its short named command — `clean` above all, which must never remove
-/// a workspace by accident — and each named command then works, from the
-/// checkout and from anywhere else.
 #[test]
 fn equally_specific_declarations_are_shown_together_and_chosen_by_name() {
     let Some(server) = TestServer::shared() else {
@@ -480,7 +425,6 @@ fn equally_specific_declarations_are_shown_together_and_chosen_by_name() {
         "status printed raw invocations instead of the names:\n{text}"
     );
 
-    // The full invocations are still there, asked for.
     let raw = project
         .ws
         .ulak(&project.server)
@@ -560,8 +504,6 @@ fn equally_specific_declarations_are_shown_together_and_chosen_by_name() {
         "a refused clean touched a declaration"
     );
 
-    // Each named choice is a working command, from the checkout and from
-    // a directory that has nothing to do with it.
     let named = project
         .ws
         .ulak(&project.server)
@@ -602,10 +544,6 @@ fn both(out: &Output) -> String {
     )
 }
 
-/// Process environment is input to this invocation, not remembered state.
-/// Ignoring it would make `COMPOSE_PROJECT_NAME=other ulak clean` address
-/// the old declared stack even though Docker and the old root path addressed
-/// `other`, which is an unsafe precedence reversal.
 #[test]
 fn current_compose_environment_wins_over_a_declared_context() {
     let Some(server) = TestServer::shared() else {
@@ -643,9 +581,6 @@ fn current_compose_environment_wins_over_a_declared_context() {
     );
 }
 
-/// `ulak config` reports the nearest Ulak configuration boundary; Compose
-/// discovery is irrelevant to that local question. An ancestor Compose file
-/// must not make the child report its parent's host or project name.
 #[test]
 fn config_uses_the_nearest_ulak_workspace_below_an_ancestor_compose_project() {
     let ws = Workspace::new();
@@ -685,10 +620,6 @@ fn config_uses_the_nearest_ulak_workspace_below_an_ancestor_compose_project() {
     );
 }
 
-/// `config` normally reports the nearest Ulak workspace, but an owned
-/// Compose environment names the current invocation explicitly. It must
-/// keep the same precedence it had before workspace-boundary discovery was
-/// added, rather than silently reporting the child configuration.
 #[test]
 fn config_honors_current_compose_environment_over_the_local_workspace() {
     let ws = Workspace::new();
@@ -724,9 +655,6 @@ fn config_honors_current_compose_environment_over_the_local_workspace() {
     );
 }
 
-/// `init` runs before any stack declaration exists, so its next step cannot
-/// rely on declaration recovery. A nonstandard Compose invocation must be
-/// carried into the doctor command it prints.
 #[test]
 fn explicit_init_prints_an_exact_doctor_command_before_any_declaration() {
     let ws = Workspace::new();
@@ -754,9 +682,6 @@ fn explicit_init_prints_an_exact_doctor_command_before_any_declaration() {
     );
 }
 
-/// An explicit first doctor likewise has no Desired record to recover on
-/// the next Docker command. Its ready line must remain on the exact model it
-/// just checked instead of sending `up` through Docker's default discovery.
 #[test]
 fn explicit_doctor_prints_an_exact_up_command_without_a_declaration() {
     let Some(server) = TestServer::shared() else {
@@ -786,9 +711,6 @@ fn explicit_doctor_prints_an_exact_up_command_without_a_declaration() {
     );
 }
 
-/// A first explicit sync can fail before any Desired declaration exists.
-/// Its dry-run and deletion-budget remedies must retain the exact custom
-/// invocation; a bare retry cannot rediscover this Compose file.
 #[test]
 fn explicit_sync_refusal_prints_exact_retry_commands_without_a_declaration() {
     let Some(server) = TestServer::shared() else {

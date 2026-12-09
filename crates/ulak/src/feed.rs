@@ -1,45 +1,4 @@
-//! The dashboard's long-lived work: the snapshot poller, the remote
-//! streams (`docker events`, `docker stats`, `docker logs -f`), one-shot
-//! fetches (an inspect, or the tail of the service's own log), the tasks
-//! a keypress starts, and the local state reader.
-//!
-//! **The UI thread never waits.** Every byte that crosses the network or
-//! a pipe crosses it here, in a worker, and comes back as a `Msg` — the
-//! same invariant `service.rs` keeps for its own main loop, for the same
-//! reason: a loop that blocks on a dead link cannot even draw the words
-//! "link down".
-//!
-//! **Every child has an owner.** Dropping a `Stream` or a `Task` ends its
-//! process. A remote stream needs more than that: killing the local mux
-//! client does NOT end the remote command. Measured against Docker 29.6.2
-//! on Ubuntu 26.04 with OpenSSH multiplexing: `docker events` was still
-//! running on the server after its `ssh` was `kill -9`ed, and would have
-//! stayed until it next wrote to the dead channel — on a quiet daemon,
-//! indefinitely. So each remote stream runs under `watchdog`, which ties
-//! the remote command's life to its ssh channel's stdin: when our end of
-//! that pipe closes — `Drop`, a crash, the dashboard killed by a signal —
-//! the remote side reads EOF and kills the command (measured: gone within
-//! the same second). The reverse also holds: when the command ends on its
-//! own, the watcher is killed and ssh exits (measured: ~1 s).
-//!
-//! **A stack's logs are one session.** Every session the dashboard holds
-//! is a slot on the master the service shares, and sshd gives a master
-//! ten (`MaxSessions`). A stack log view used to follow each container
-//! in its own session: an 18-container stack asked for 18 more, and ten
-//! were refused (measured against OpenSSH 9.6p1: "Session open refused
-//! by peer"). ssh then falls back to a fresh connection for each one, and
-//! the service's own probe has to fall back the same way. When that probe
-//! fails, the service decides the link is down and closes every tunnel.
-//! So `watchdog_stack` runs all of a stack's `docker logs` in one session
-//! and tags each line with the container it came from.
-//!
-//! **No child reads the terminal.** The dashboard holds it in raw mode,
-//! and an ssh that inherited stdin would eat keypresses. stdin is a pipe
-//! this process holds, or null; stdout and stderr are always piped.
-//!
-//! **Eras.** Messages from the poller and the daemon feeds carry
-//! the era of the server they came from. Switching servers bumps
-//! it; the receiver drops whatever an old worker still had in flight.
+//! Dashboard workers: the UI thread never waits, and no child reads the raw-mode terminal.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
@@ -56,24 +15,13 @@ use crate::proc;
 use crate::ssh::{Ssh, sh_quote};
 use crate::verbs::Driver;
 
-/// How often the snapshot is re-read when nothing pokes it. `docker
-/// events` is what makes changes appear at once; this is the safety net,
-/// paced like the service's own probe (`service::PROBE_EVERY`), because
-/// every round is one more line in the audit trail.
 const POLL_EVERY: Duration = Duration::from_secs(15);
 
-/// `docker info` and `df` change slowly and `info` is the slow call.
 const INFO_EVERY: Duration = Duration::from_secs(60);
 
-/// Pokes arriving this close together share one round: a `compose up`
-/// emits a burst of events for every container it touches.
 const DEBOUNCE: Duration = Duration::from_millis(200);
 
-/// What the first round, and the first after a failure, asks for: every
-/// list, so the tabs can count, but not `docker system df`, which walks
-/// every layer and volume to size them (measured on Docker 29.6.2 with
-/// 19 images: ~0.9 s, against ~0.3 s for everything else together). Only
-/// the Images and Volumes tabs show it, and they ask for it themselves.
+/// Not `docker system df`, which walks every layer and volume; Images and Volumes ask for it.
 const FIRST: Want = Want {
     images: true,
     volumes: true,
@@ -82,14 +30,10 @@ const FIRST: Want = Want {
     usage: false,
 };
 
-/// Retry ladder after a failed round, in seconds.
 const BACKOFF: &[u64] = &[2, 5, 10, 30];
 
-/// The local files (`intent`, the service heartbeat) are re-read this
-/// often. They are tiny and the read never touches the network.
 const LOCAL_EVERY: Duration = Duration::from_secs(3);
 
-/// How long a stopped task gets after SIGINT before it is killed.
 const CANCEL_GRACE: Duration = Duration::from_secs(3);
 
 pub enum Msg {
@@ -106,18 +50,15 @@ pub enum Msg {
         era: u64,
         event: Event,
     },
-    /// A daemon feed's channel is open, before it has said anything.
     FeedUp {
         era: u64,
         feed: Feed,
     },
-    /// A daemon feed (`events`, `stats`) ended; the app restarts it.
     FeedEnded {
         era: u64,
         feed: Feed,
         why: String,
     },
-    /// Log lines; `source` says which container of a stack view.
     Lines {
         stream: u64,
         source: usize,
@@ -149,25 +90,17 @@ pub enum Feed {
     Stats,
 }
 
-/// What this machine knows without asking any server.
 #[derive(Debug, Clone, Default)]
 pub struct Local {
     pub catalog: Vec<(String, Desired)>,
     pub statuses: Vec<(String, Status)>,
-    /// How to drive each declared stack whose declaration still rebuilds.
     pub drivers: BTreeMap<String, Driver>,
     pub service_line: String,
     pub service_problem: Option<String>,
-    /// `agent::Health::running`.
     pub service_running: bool,
-    /// `agent::Health::installed`.
     pub service_installed: bool,
 }
 
-// ─── the poller ─────────────────────────────────────────────────────
-
-/// Re-reads the snapshot on a cadence, on demand, and with backoff.
-/// Dropping it stops the thread at its next wake.
 pub struct Poller {
     poke: Sender<Want>,
     interest: Arc<Mutex<Want>>,
@@ -212,8 +145,6 @@ impl Poller {
                         }
                     }
                     Err(_) => {
-                        // Ask everything again once the link is back: the
-                        // screen may have missed a whole stack meanwhile.
                         pending = FIRST;
                         wait = Duration::from_secs(BACKOFF[failures.min(BACKOFF.len() - 1)]);
                         failures += 1;
@@ -227,20 +158,16 @@ impl Poller {
         Poller { poke, interest }
     }
 
-    /// Refresh now, including these sections.
     pub fn poke(&self, want: Want) {
         let _ = self.poke.send(want);
     }
 
-    /// The sections every round includes from now on — what is on screen.
     pub fn interest(&self, want: Want) {
         *self.interest.lock().unwrap_or_else(|p| p.into_inner()) = want;
     }
 }
 
-/// One round over the link. A timeout or an ssh-level failure (255)
-/// retires the shared master, as `Ssh::run_script` does: it carried the
-/// command that just failed, so it is the prime suspect.
+// A timeout or ssh failure (255) retires the shared master, which carried the failed command.
 fn round(ssh: &Ssh, want: Want) -> std::result::Result<Snapshot, String> {
     let out = ssh
         .probe(&engine::script(want))
@@ -270,10 +197,6 @@ fn last_words(stderr: &[u8]) -> Option<String> {
         .map(str::to_string)
 }
 
-// ─── remote streams ─────────────────────────────────────────────────
-
-/// A remote command whose output arrives over time. Dropping it closes
-/// the watchdog's stdin, then kills the local ssh.
 pub struct Stream {
     stdin: Option<ChildStdin>,
     child: Arc<Mutex<Option<Child>>>,
@@ -290,21 +213,8 @@ impl Drop for Stream {
     }
 }
 
-/// The remote side of a stream: the command in the background, a watcher
-/// reading the ssh channel's stdin, and whichever ends first ends the
-/// other. One line, `;`-joined, because `Remote::script` hands it to the
-/// login shell inside `sh -c '…'` and a csh-family shell refuses a
-/// newline inside single quotes.
-///
-/// fd 3 keeps the channel's stdin: a non-interactive sh gives every
-/// background job `/dev/null` as stdin, so the watcher must read an fd
-/// that rule does not touch. `read` is a builtin, so killing the watcher
-/// subshell leaves no orphan `cat` holding the channel open.
-///
-/// The first line is always `UP`: proof the channel is open and the
-/// script running. `docker events` on a quiet daemon prints nothing for
-/// hours, and a feed that only counted as live after its first event
-/// read as down on exactly the servers where nothing was wrong.
+// Killing a mux ssh client leaves the remote command running, so a watcher reading fd 3
+// (background jobs get /dev/null) ends it on EOF. One line: csh rejects newlines in quotes.
 pub fn watchdog(argv: &[String]) -> String {
     let docker = std::iter::once("docker".to_string())
         .chain(argv.iter().map(|a| sh_quote(a)))
@@ -317,23 +227,13 @@ pub fn watchdog(argv: &[String]) -> String {
     )
 }
 
-/// The line `watchdog` prints before anything else.
+// Proof the channel is open: `docker events` on a quiet daemon prints nothing for hours.
 const UP: &str = "==ULAK:stream-up==";
 
-/// What `watchdog_stack` prints, untagged, when one container's logs end.
 const ENDED: &str = "==ULAK:ended==";
 
-/// The remote side of a stack's log view: one `docker <argv>` per
-/// container in a single session, each line tagged `<source>\t` by awk.
-/// awk flushes every line, so the containers interleave line by line.
-///
-/// A pipeline's `$!` is its last stage. Killing awk would leave a quiet
-/// container's `docker logs -f` running on the server, so the watcher
-/// ends the whole session with `kill 0` instead. sshd starts each session
-/// in a process group of its own, and nothing else is in that group
-/// (measured with a bash login shell: the remote `sh` is the leader of
-/// its own session and group). Untagged `ENDED <source>` lines mark a
-/// container whose logs ended on their own, e.g. because it was removed.
+// One session for all containers (sshd's `MaxSessions`). `$!` is only awk, the pipeline's
+// last stage, so the watcher ends the session's process group with `kill 0`.
 pub fn watchdog_stack(argvs: &[Vec<String>]) -> String {
     let mut line = format!("echo {UP}; exec 3<&0 </dev/null; ");
     let mut pids = Vec::new();
@@ -356,36 +256,18 @@ pub fn watchdog_stack(argvs: &[Vec<String>]) -> String {
     line
 }
 
-/// What a stream does with the lines it reads.
 #[derive(Clone)]
 pub enum Sink {
-    /// `docker logs`: both pipes carry the container's own output.
-    Logs {
-        stream: u64,
-        source: usize,
-    },
-    /// `watchdog_stack`: stdout carries every container's lines, each
-    /// tagged with its source; stderr is the session's own.
-    Stack {
-        stream: u64,
-        sources: usize,
-    },
-    Stats {
-        era: u64,
-    },
-    Events {
-        era: u64,
-    },
+    Logs { stream: u64, source: usize },
+    Stack { stream: u64, sources: usize },
+    Stats { era: u64 },
+    Events { era: u64 },
 }
 
-/// Start `docker <argv>` on the server as a stream. The argv must have
-/// been validated by the caller (`verbs`), like every other route.
 pub fn stream(ssh: &Ssh, argv: &[String], sink: Sink, out: Sender<Msg>) -> Result<Stream> {
     open(ssh, watchdog(argv), sink, out)
 }
 
-/// Follow several containers' logs in one session (`watchdog_stack`);
-/// source `i` is `argvs[i]`. Validated by the caller, like `stream`.
 pub fn stack_logs(
     ssh: &Ssh,
     argvs: &[Vec<String>],
@@ -399,12 +281,10 @@ pub fn stack_logs(
     open(ssh, watchdog_stack(argvs), sink, out)
 }
 
-/// One line of `watchdog_stack`'s stdout.
 #[derive(Debug, PartialEq)]
 enum Tagged<'a> {
     Line(usize, &'a str),
     Ended(usize),
-    /// Not from a container: the session's own words, kept as the reason.
     Other,
 }
 
@@ -438,7 +318,6 @@ fn open(ssh: &Ssh, remote: String, sink: Sink, out: Sender<Msg>) -> Result<Strea
     let stderr = child.stderr.take();
     let child = Arc::new(Mutex::new(Some(child)));
 
-    // stderr: container output for logs, the reason for anything else.
     let tail = Arc::new(Mutex::new(Vec::<String>::new()));
     let err_thread = stderr.map(|pipe| {
         let sink = sink.clone();
@@ -464,7 +343,6 @@ fn open(ssh: &Ssh, remote: String, sink: Sink, out: Sender<Msg>) -> Result<Strea
 
     let owner = Arc::clone(&child);
     std::thread::spawn(move || {
-        // A stack's sources that already said they ended.
         let mut ended = match &sink {
             Sink::Stack { sources, .. } => vec![false; *sources],
             _ => Vec::new(),
@@ -589,8 +467,7 @@ fn open(ssh: &Ssh, remote: String, sink: Sink, out: Sender<Msg>) -> Result<Strea
     Ok(Stream { stdin, child })
 }
 
-/// Lines from a pipe, decoded for display. Log output is not a path, so
-/// a lossy decode is the honest rendering of bytes that are not UTF-8.
+// Log output is not a path: a lossy decode is the honest rendering of non-UTF-8 bytes.
 fn lines(pipe: impl Read) -> impl Iterator<Item = String> {
     let mut reader = BufReader::new(pipe);
     std::iter::from_fn(move || {
@@ -607,9 +484,6 @@ fn lines(pipe: impl Read) -> impl Iterator<Item = String> {
     })
 }
 
-// ─── one-shot fetches ───────────────────────────────────────────────
-
-/// Run one remote `docker` read (an inspect) and hand back its stdout.
 pub fn fetch(req: u64, ssh: Ssh, argv: Vec<String>, out: Sender<Msg>) {
     std::thread::spawn(move || {
         let remote = crate::docker::Remote { ssh };
@@ -631,9 +505,6 @@ pub fn fetch(req: u64, ssh: Ssh, argv: Vec<String>, out: Sender<Msg>) {
     });
 }
 
-/// Read the tail of the background service's log on this machine, off
-/// the UI thread like every other read, and hand it back as a fetch.
-/// Each line loses its escape sequences: the text lands in cells as is.
 pub fn service_log(req: u64, lines: usize, out: Sender<Msg>) {
     std::thread::spawn(move || {
         let result = crate::agent::log_tail(lines)
@@ -649,22 +520,13 @@ pub fn service_log(req: u64, lines: usize, out: Sender<Msg>) {
     });
 }
 
-// ─── tasks ──────────────────────────────────────────────────────────
-
-/// A command a keypress started: its output streams into the task list,
-/// it can be cancelled, and the dashboard never waits on it.
-///
-/// Not bounded by a deadline, deliberately, like every foreground stream
-/// (`proc.rs`): its output is on screen and it can be cancelled.
 pub struct Task {
     pid: u32,
     child: Arc<Mutex<Option<Child>>>,
 }
 
 impl Task {
-    /// What Ctrl-C would do in a terminal: SIGINT, via the `kill` binary
-    /// (production `unsafe` belongs to `dirfd.rs` alone), then SIGKILL if
-    /// it is still there after a grace.
+    // SIGINT via the `kill` binary: production `unsafe` belongs to `dirfd.rs` alone.
     pub fn cancel(&self) {
         let mut kill = Command::new("kill");
         kill.args(["-INT", &self.pid.to_string()]);
@@ -692,8 +554,6 @@ impl Drop for Task {
     }
 }
 
-/// Start `cmd` as task `id`. `audit` is the redacted remote line for an
-/// ssh task; a task that is Ulak itself audits on its own.
 pub fn task(id: u64, mut cmd: Command, audit: Option<String>, out: Sender<Msg>) -> Result<Task> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -758,10 +618,6 @@ pub fn task(id: u64, mut cmd: Command, audit: Option<String>, out: Sender<Msg>) 
     Ok(Task { pid, child })
 }
 
-// ─── local state ────────────────────────────────────────────────────
-
-/// Re-reads this machine's own files on a cadence. Dropping the handle
-/// stops the thread at its next wake.
 pub struct LocalReader {
     _stop: Sender<()>,
 }
@@ -775,8 +631,6 @@ pub fn local(out: Sender<Msg>) -> LocalReader {
                 .iter()
                 .filter_map(|(id, _)| Some((id.clone(), crate::intent::read_status(id)?)))
                 .collect();
-            // Through the same validation the service and root commands
-            // use: a declaration is untrusted input until it rebuilds.
             let drivers = catalog
                 .iter()
                 .filter_map(|(id, d)| {
@@ -810,8 +664,6 @@ pub fn local(out: Sender<Msg>) -> LocalReader {
 mod tests {
     use super::*;
 
-    /// The wrapper must be one line (a csh login shell rejects a newline
-    /// inside the `sh -c '…'` quotes) and quote every argv word.
     #[test]
     fn the_watchdog_is_one_line_and_quotes_every_word() {
         let line = watchdog(&["logs".into(), "-f".into(), "it's".into()]);
@@ -824,9 +676,6 @@ mod tests {
         assert!(line.ends_with("exit $s"));
     }
 
-    /// The watchdog's contract, run locally under `sh`: closing stdin
-    /// ends a command that would otherwise never end, and a command that
-    /// ends on its own ends the wrapper while stdin is still open.
     #[test]
     fn the_watchdog_ends_with_its_stdin_and_with_its_command() {
         let script = watchdog(&[]).replacen("docker", "sleep 30", 1);
@@ -907,8 +756,6 @@ mod tests {
         assert_eq!(tagged("1\t\tindented", 2), Tagged::Line(1, "\tindented"));
         assert_eq!(tagged("1\t", 2), Tagged::Line(1, ""));
         assert_eq!(tagged(&format!("{ENDED} 1"), 2), Tagged::Ended(1));
-        // A source the view does not have, and anything untagged, is the
-        // session talking rather than a container.
         assert_eq!(tagged("2\tbeyond", 2), Tagged::Other);
         assert_eq!(tagged(&format!("{ENDED} 2"), 2), Tagged::Other);
         assert_eq!(tagged("x\tnot a source", 2), Tagged::Other);
@@ -916,9 +763,6 @@ mod tests {
         assert_eq!(tagged("", 2), Tagged::Other);
     }
 
-    /// A stand-in `docker` for running `watchdog_stack` locally: the last
-    /// word names how it behaves, and a follower records its pid first,
-    /// so a test can prove nothing it started outlives the session.
     fn fake_docker(dir: &std::path::Path) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let bin = dir.join("bin");
@@ -942,9 +786,7 @@ mod tests {
         bin
     }
 
-    /// Run the script the way sshd would: in a process group of its own,
-    /// which is what makes `kill 0` end exactly what the script started
-    /// (and, here, not the test runner).
+    // A process group of its own, as sshd gives, so `kill 0` spares the test runner.
     fn run_stack(dir: &std::path::Path, ids: &[&str]) -> std::process::Child {
         use std::os::unix::process::CommandExt;
         let argvs: Vec<Vec<String>> = ids
@@ -993,7 +835,6 @@ mod tests {
             "every container ending must end the session while stdin is open"
         );
         assert_eq!(got.first().map(String::as_str), Some(UP), "{got:?}");
-        // Each container's own order is kept; the interleaving is not.
         for (source, want) in [
             (0, vec!["a one", "a two"]),
             (1, vec!["b one", "b two"]),
@@ -1039,7 +880,6 @@ mod tests {
             let _ = child.kill();
         }
         assert!(ended.is_some(), "closing stdin must end the session");
-        // `kill 0` reached the followers themselves, not just the script.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while pids.iter().any(|p| alive(p)) && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));

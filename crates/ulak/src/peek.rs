@@ -1,8 +1,4 @@
 //! The preview under a list: what the selected row is, in a few lines.
-//!
-//! Drawn below the list on a screen tall enough for both. One box per
-//! kind of row, a labelled fact per line (`field`); a value too long for
-//! the box ends in `…` instead of being cut mid-word.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -17,8 +13,6 @@ use crate::cells::{
 use crate::theme::{ACCENT, BAD, BUSY, GOOD, bold, dim, dot};
 use crate::view::group_summary;
 
-/// One `[forward] reverse` tunnel on a stack's preview: the server's port
-/// first, the way `ulak status` lists it.
 fn reverse_word(r: &crate::intent::ReverseState) -> String {
     format!(
         "server:{}→localhost:{}{}",
@@ -34,7 +28,6 @@ pub(crate) fn preview(f: &mut Frame, area: Rect, app: &App) {
     };
     let width = area.width.saturating_sub(2) as usize;
     let (title, lines) = preview_lines(app, row, width);
-    // A value too long for the box ends in "…" instead of being cut mid-word.
     let lines: Vec<Line> = lines
         .into_iter()
         .map(|line| {
@@ -49,9 +42,6 @@ pub(crate) fn preview(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-/// The files the service holds as sync conflicts, as many as fit and the
-/// rest counted. The note names a few in a sentence; this is the list a
-/// user goes looking for. No line at all when nothing is held.
 fn conflicts_line(conflicts: &[String], width: usize) -> Option<Line<'static>> {
     if conflicts.is_empty() {
         return None;
@@ -325,7 +315,6 @@ pub(crate) fn stack_preview(app: &App, row: Row, width: usize) -> (String, Vec<L
     };
     let id = crate::intent::stack_id(&dest, &identity);
     let mut lines = vec![
-        // The end of a path names the project; keep that when it is long.
         Line::from(field(
             "from",
             Span::raw(fit_tail(&cwd, width.saturating_sub(10))),

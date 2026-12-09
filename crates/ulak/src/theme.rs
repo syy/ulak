@@ -1,10 +1,4 @@
-//! The dashboard's palette, and the styles and scrollbar every screen
-//! shares.
-//!
-//! Named colours, so the dashboard follows the terminal's theme instead
-//! of fighting it. The cursor row is the exception: a fixed grey
-//! (`cursor`), because the palette's own "dark grey" washes out
-//! coloured text on some themes.
+//! The dashboard's palette, and the styles and scrollbar every screen shares.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -26,7 +20,6 @@ pub(crate) const MUTED: Color = Color::DarkGray;
 
 pub(crate) const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-/// Colours for the containers of a stack log view, in order.
 pub(crate) const SOURCES: &[Color] = &[
     Color::Cyan,
     Color::Magenta,
@@ -46,8 +39,7 @@ pub(crate) fn bold() -> Style {
     Style::new().add_modifier(Modifier::BOLD)
 }
 
-/// A fixed grey rather than the palette's "dark grey", which some themes
-/// make so light that coloured text on the cursor row washes out.
+// Fixed grey: the palette's "dark grey" washes out coloured text on some themes.
 fn cursor() -> Style {
     Style::new()
         .fg(Color::White)
@@ -55,8 +47,6 @@ fn cursor() -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
-/// The cursor's row: highlighted, with quiet text lifted so it stays
-/// readable on the highlight.
 pub(crate) fn under_cursor(line: Line<'static>) -> Line<'static> {
     let spans = line
         .spans

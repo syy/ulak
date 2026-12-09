@@ -1,36 +1,4 @@
-//! `ulak ui`: the dashboard's terminal, its loop, and the one place an
-//! `app::Effect` becomes a process.
-//!
-//! `app.rs` decides and `view.rs` draws; this module owns what neither may
-//! touch — the terminal, the workers in `feed.rs`, and every child they
-//! start. Four orderings here are load-bearing:
-//!
-//! - **Connect before raw mode.** The first connection to a server may
-//!   need a passphrase or a host-key answer. It is made while the
-//!   terminal is still a terminal; every later reader runs `Ssh::batch`
-//!   and rides the warm master, so nothing can prompt over the frame.
-//!   Switching to a server with no live master steps out of the screen
-//!   for the same reason.
-//! - **`ui::hush` outlives the screen.** Locals drop in reverse order, so
-//!   the hush guard is declared first: the terminal is restored, and only
-//!   then are the warnings held meanwhile printed — moved, never lost.
-//! - **Nothing the user does reaches the shell.** Whatever is still in
-//!   the terminal's input queue when the screen is given back is read by
-//!   whoever reads next: the shell after quitting, or the child the
-//!   dashboard steps out for. So the mouse reports only what the app
-//!   reads (`ClicksOnly`), the loop reads a burst of input in one frame
-//!   instead of one event per frame, waiting for tasks to stop happens
-//!   inside the loop — drawn, and still reading — rather than after it,
-//!   and `settle` stops the mouse and swallows what is in flight before
-//!   the terminal changes hands. Measured before, on a macOS pty: the
-//!   four seconds `q` waited left every motion report, click and key made
-//!   meanwhile for the shell, `^[[<35;54;11M` and all.
-//! - **Leaving stops children the way Ctrl-C would.** Running tasks get
-//!   SIGINT and a grace to finish (`app::LEAVE_GRACE`, counted by the app)
-//!   before anything is killed. A Ulak child stopped mid-sync does not
-//!   unwind, it dies of the signal, and that is safe by construction:
-//!   its workspace lock is an OS file lock and its state lands through
-//!   a temporary file and a rename.
+//! `ulak ui`: the dashboard's terminal, its loop, and where an `app::Effect` becomes a process.
 
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
@@ -56,32 +24,18 @@ use crate::ssh::Ssh;
 use crate::ui::{self, fail};
 use crate::verbs::{self, Driver};
 
-/// The longest the loop sleeps waiting for input: the spinner's pace.
 const FRAME: Duration = Duration::from_millis(100);
 
-/// With nothing moving and nothing new, a frame this often still keeps
-/// the clock-based words ("synced 4s ago") honest.
 const IDLE_FRAME: Duration = Duration::from_secs(1);
 
-/// Messages handled per frame at most, so a log flood cannot starve
-/// the keyboard.
 const DRAIN: usize = 4_000;
 
-/// Input events handled per frame at most. A held arrow key, a wheel
-/// fling or a paste is a burst, and a burst read one event per frame
-/// lagged behind the hand and was still queued when the screen was
-/// given back.
 const BATCH: usize = 256;
 
-/// Input quiet for this long when the terminal changes hands means the
-/// terminal has nothing more on its way to us.
 const SETTLED: Duration = Duration::from_millis(50);
 
-/// The most `settle` waits, however busy the input stays.
 const SETTLE_AT_MOST: Duration = Duration::from_millis(500);
 
-/// A shell that ends faster than this almost certainly failed to start;
-/// its last words are kept on screen until a key is pressed.
 const QUICK_EXIT: Duration = Duration::from_secs(2);
 
 pub fn run(globals: &[String]) -> Result<ExitCode> {
@@ -96,6 +50,7 @@ pub fn run(globals: &[String]) -> Result<ExitCode> {
     let start = locate(globals)?;
     warm(&start.ssh);
 
+    // Declared before the screen, so it drops after the terminal is restored.
     let _hush = ui::hush();
     let mut screen = Screen::enter()?;
     let (tx, rx) = std::sync::mpsc::channel::<Msg>();
@@ -104,12 +59,10 @@ pub fn run(globals: &[String]) -> Result<ExitCode> {
     let mut world = World::start(&app, start.ssh, tx);
     let result = event_loop(&mut screen, &mut app, &mut world, &rx);
     if result.is_ok() {
-        // The loop gave running tasks their grace itself, on screen.
         world.leave(&rx, &[], Duration::ZERO);
         drop(screen);
     } else {
-        // A loop that failed did not; the terminal goes back first, so
-        // nobody types into a frozen frame while they stop.
+        // The terminal goes back first, so nobody types into a frozen frame while tasks stop.
         let running: Vec<u64> = app
             .tasks
             .iter()
@@ -122,26 +75,17 @@ pub fn run(globals: &[String]) -> Result<ExitCode> {
     result.map(|()| ExitCode::SUCCESS)
 }
 
-// ─── where to look ──────────────────────────────────────────────────
-
 struct Start {
     dest: String,
     here: Option<Here>,
     known: Vec<String>,
-    /// Interactive: it may prompt, before the screen is taken.
     ssh: Ssh,
 }
 
-/// The same selection `ulak status` makes: a project when there is one,
-/// else the workspace's server, else the servers this machine declared
-/// stacks on. Several stacks declared here are each a group on their
-/// server already, so none is singled out.
 fn locate(globals: &[String]) -> Result<Start> {
     let mut known = declared_servers();
     match crate::management::locate(globals, "ui", &[], None)? {
         Context::Project(project) => {
-            // Binding asks the server's compose for the project's real
-            // name, which takes a round trip: say so before the wait.
             ui::info(&format!(
                 "opening {} on {}…",
                 project.compose_identity(),
@@ -165,7 +109,6 @@ fn locate(globals: &[String]) -> Result<Start> {
         }
         Context::Several(several) => {
             let listed = several.listed();
-            // `--host` names the server outright; otherwise a live stack's.
             let dest = match crate::config::host_flag() {
                 Some(typed) => typed.to_string(),
                 None => listed
@@ -225,7 +168,6 @@ fn locate(globals: &[String]) -> Result<Start> {
     }
 }
 
-/// A local path as a person reads it: the home directory as `~`.
 fn tilde(path: &std::path::Path) -> String {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     match home.as_deref().and_then(|h| path.strip_prefix(h).ok()) {
@@ -234,7 +176,6 @@ fn tilde(path: &std::path::Path) -> String {
     }
 }
 
-/// Destinations this machine declared stacks on, live ones first.
 fn declared_servers() -> Vec<String> {
     let catalog = crate::intent::catalog();
     let mut live: Vec<String> = Vec::new();
@@ -252,9 +193,7 @@ fn declared_servers() -> Vec<String> {
     live
 }
 
-/// Open the shared connection while a prompt can still be answered. A
-/// failure is not fatal: the dashboard shows the link as down and keeps
-/// retrying, which is more useful than refusing to open.
+// Before raw mode, while a passphrase or host-key prompt can still be answered.
 fn warm(ssh: &Ssh) {
     match ssh.probe("true") {
         Ok(b) if b.status.success() => {}
@@ -275,8 +214,6 @@ fn warm(ssh: &Ssh) {
     }
 }
 
-/// Whether a shared master is already up for this server: asked of the
-/// local socket only, so it costs nothing and never prompts.
 fn master_alive(ssh: &Ssh) -> bool {
     let mut check = std::process::Command::new("ssh");
     check
@@ -286,13 +223,9 @@ fn master_alive(ssh: &Ssh) -> bool {
     proc::run_bounded(&mut check, None, proc::PROBE).is_ok_and(|b| b.status.success())
 }
 
-// ─── the terminal ───────────────────────────────────────────────────
-
 type Term = Terminal<CrosstermBackend<std::io::Stdout>>;
 
-/// Raw mode, the alternate screen and mouse reports, for as long as it
-/// lives — including through a panic, whose hook puts the terminal back
-/// before the message is printed.
+// Restored on drop, and by the panic hook before the panic message is printed.
 struct Screen {
     term: Term,
 }
@@ -308,14 +241,11 @@ impl Screen {
         Ok(Screen { term: fresh()? })
     }
 
-    /// Give the terminal back for a foreground child, then take it again.
     fn suspended<T>(&mut self, f: impl FnOnce() -> T) -> Result<T> {
         settle();
         restore();
         let out = f();
         take()?;
-        // A new terminal's buffers are blank, like the screen `take` left:
-        // the next frame is drawn whole.
         self.term = fresh()?;
         Ok(out)
     }
@@ -323,8 +253,7 @@ impl Screen {
 
 impl Drop for Screen {
     fn drop(&mut self) {
-        // A panic's hook has restored the terminal already, and a panic
-        // is no time to wait on input.
+        // The panic hook restored the terminal already, and a panic is no time to wait on input.
         if !std::thread::panicking() {
             settle();
         }
@@ -332,15 +261,8 @@ impl Drop for Screen {
     }
 }
 
-/// The mouse reporting the dashboard reads: presses and releases, the
-/// wheel among them (`?1000h`), in SGR form so a click past column 223
-/// still has its column (`?1006h`).
-///
-/// crossterm's `EnableMouseCapture` asks for every motion as well
-/// (`?1003h`): each move over the window became a report the app threw
-/// away, but read and drawn for one frame each, and still queued when
-/// the screen was given back. `DisableMouseCapture` turns off all of it,
-/// so it stays the way out.
+// `?1000h` presses and the wheel, `?1006h` SGR for columns past 223. Not crossterm's
+// `EnableMouseCapture`, which also reports every motion (`?1003h`).
 struct ClicksOnly;
 
 impl ratatui::crossterm::Command for ClicksOnly {
@@ -351,10 +273,8 @@ impl ratatui::crossterm::Command for ClicksOnly {
 
 const CLICKS_ONLY: &str = "\x1b[?1000h\x1b[?1006h";
 
-/// Not every terminal blanks its alternate screen, and ratatui draws
-/// differences against a blank one — so the screen is cleared here, by
-/// hand: `Terminal::clear` asks the terminal where its cursor is, and a
-/// terminal that never answers turns that into a startup failure.
+// Cleared by hand: not every terminal blanks its alternate screen, and `Terminal::clear`
+// queries the cursor, which a terminal that never answers turns into a startup failure.
 fn take() -> Result<()> {
     enable_raw_mode().context("cannot put the terminal in raw mode")?;
     execute!(
@@ -371,13 +291,8 @@ fn fresh() -> Result<Term> {
     Terminal::new(CrosstermBackend::new(std::io::stdout())).context("cannot draw on this terminal")
 }
 
-/// Stop the mouse, then read and drop whatever is already on its way —
-/// reports the terminal sent before it saw the stop, keys typed into a
-/// screen that is closing — until the input has been quiet for
-/// `SETTLED`. Left in the queue, they are read by whoever reads the
-/// terminal next. Raw mode stays on throughout: dropped to cooked mode
-/// with input queued, the tty echoes it, which is the `^[[<0;12;40m`
-/// left on the prompt.
+// Raw mode stays on: cooked mode would echo queued input onto the prompt. Anything left
+// queued is read by whoever reads the terminal next.
 fn settle() {
     let _ = execute!(std::io::stdout(), DisableMouseCapture);
     let started = Instant::now();
@@ -401,8 +316,6 @@ fn restore() {
     let _ = disable_raw_mode();
 }
 
-// ─── the loop ───────────────────────────────────────────────────────
-
 fn event_loop(
     screen: &mut Screen,
     app: &mut App,
@@ -415,8 +328,6 @@ fn event_loop(
     let mut hits = Hits::default();
     let mut held: Option<Event> = None;
     loop {
-        // Draw only when something changed, a spinner turns, or the idle
-        // frame is due: a still dashboard should cost nothing.
         if dirty || last_draw.elapsed() >= IDLE_FRAME {
             app.clock = unix_now();
             screen
@@ -433,8 +344,6 @@ fn event_loop(
             let event = match held.take() {
                 Some(event) => event,
                 None => {
-                    // Only the first wait is a wait: the rest of a burst
-                    // is already here.
                     let wait = if read == 0 { wait } else { Duration::ZERO };
                     if !event::poll(wait).context("cannot read the terminal")? {
                         break;
@@ -456,9 +365,8 @@ fn event_loop(
                 Event::Mouse(mouse) => fx.extend(app.on_mouse(mouse, &hits, now)),
                 _ => {}
             }
-            // Each effect runs before the next event is handled: an
-            // effect may take the terminal (`e`, a server switch), and
-            // the keys behind it must not be read as if it had not.
+            // Each effect runs before the next event: one may take the terminal (`e`, a switch),
+            // and the keys behind it must not be read as if it had not.
             if turn == Turn::Last || !fx.is_empty() || app.quit {
                 break;
             }
@@ -484,17 +392,11 @@ fn event_loop(
     }
 }
 
-/// What one input event does to the rest of a frame's read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Turn {
-    /// Handle it and read on: keys, the wheel, a release.
     Read,
-    /// Handle it, then draw before reading more: a click, a resize.
     Last,
-    /// Not in this frame. A click is aimed at what is on screen, which
-    /// the events read before it in the same frame may have changed —
-    /// a tab switched, a dialog opened — so it waits for the frame they
-    /// produce, and is aimed at that.
+    /// A click aims at the frame the events read before it produce, so it waits for that frame.
     Hold,
 }
 
@@ -519,13 +421,8 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-// ─── effects ────────────────────────────────────────────────────────
-
-/// Every worker and child the dashboard owns. Dropping it ends them all.
 struct World {
-    /// Interactive: for the foreground shell, which has the terminal.
     ssh: Ssh,
-    /// The same server for background readers, which must never prompt.
     quiet: Ssh,
     out: Sender<Msg>,
     poller: Poller,
@@ -555,8 +452,6 @@ impl World {
         world
     }
 
-    /// (Re)start one daemon feed. A failure to start is reported the way
-    /// an ended feed is, so the app's backoff covers both.
     fn feed(&mut self, which: Feed, era: u64) {
         let started = match which {
             Feed::Events => verbs::events_argv().and_then(|argv| {
@@ -608,7 +503,6 @@ impl World {
             }
             Effect::Shell(c) => self.shell(&c, screen)?,
             Effect::OpenLogs { stream, ids } => {
-                // One session however many containers: see `feed.rs`.
                 let started = ids
                     .iter()
                     .map(|id| verbs::logs_argv(id))
@@ -666,8 +560,6 @@ impl World {
         Ok(())
     }
 
-    /// A shell inside a container, in the foreground: the dashboard steps
-    /// out of the way and comes back when it ends.
     fn shell(&mut self, c: &Container, screen: &mut Screen) -> Result<()> {
         let (mut cmd, redacted) = verbs::shell(&self.ssh, c)?;
         let name = c.name.clone();
@@ -704,7 +596,6 @@ impl World {
             }
         };
         if !master_alive(&ssh) {
-            // The first connection may ask something; let it be asked.
             screen.suspended(|| {
                 ui::info(&format!("connecting to {dest}…"));
                 warm(&ssh);
@@ -722,14 +613,8 @@ impl World {
         Ok(())
     }
 
-    /// End every stream and task. `running` — the tasks the app still
-    /// sees running — are first stopped the way Ctrl-C would and given
-    /// up to `grace` to finish.
-    ///
-    /// Only those: `tasks` keeps every task ever started, and one that
-    /// ended long ago will neither answer a SIGINT (its pid may be
-    /// somebody else's by now) nor report done a second time. Waiting
-    /// for all of them was a full grace on every quit after any task.
+    // Only `running`: an ended task's pid may be somebody else's by now. A Ulak child killed
+    // mid-sync is safe: its lock is an OS file lock and its state lands by rename.
     fn leave(&mut self, rx: &Receiver<Msg>, running: &[u64], grace: Duration) {
         self.events = None;
         self.stats = None;
@@ -756,8 +641,7 @@ impl World {
     }
 }
 
-/// Put text on the clipboard: `pbcopy` on macOS, where Terminal.app
-/// ignores OSC 52; elsewhere OSC 52, which also crosses an ssh session.
+// `pbcopy` on macOS, where Terminal.app ignores OSC 52; OSC 52 elsewhere, across ssh too.
 fn copy(text: &str) {
     if cfg!(target_os = "macos") {
         let text = text.to_string();
@@ -782,7 +666,6 @@ fn copy(text: &str) {
     }
 }
 
-/// Standard base64 with padding, for OSC 52.
 fn base64(bytes: &[u8]) -> String {
     const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -849,12 +732,9 @@ mod tests {
     #[test]
     fn the_mouse_reports_clicks_and_the_wheel_and_never_motion() {
         assert_eq!(ansi(ClicksOnly), "\x1b[?1000h\x1b[?1006h");
-        // The reason for ClicksOnly: crossterm 0.29's own capture asks for
-        // every motion. An upgrade that changes it fails here, and the
-        // rationale above wants reading again.
+        // crossterm 0.29's capture asks for every motion; an upgrade that changes it fails here.
         let theirs = ansi(EnableMouseCapture);
         assert!(theirs.contains("\x1b[?1003h"), "{theirs:?}");
-        // Its teardown stays the way out, so it must cover ours.
         let off = ansi(DisableMouseCapture);
         for mode in ["\x1b[?1000l", "\x1b[?1006l"] {
             assert!(off.contains(mode), "{off:?} leaves {mode:?} on");

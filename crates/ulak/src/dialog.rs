@@ -1,11 +1,4 @@
-//! The dialogs over the dashboard, and what keys do in them.
-//!
-//! A question, the filter, search and command prompts, the tasks list
-//! and the server picker. `app.rs` routes every key here while one is
-//! open (`App::on_key`) and `popup.rs` draws them. A question asks with
-//! No selected: Enter on a fresh dialog, Esc, `q` and a click outside it
-//! all decline, the same contract as `ui::confirm`, and a declined
-//! action says so rather than leaving a silence that reads as success.
+//! The dialogs over the dashboard; a question defaults to No, like `ui::confirm`.
 
 use std::time::Instant;
 
@@ -39,12 +32,9 @@ pub enum Prompt {
 pub struct Input {
     pub prompt: Prompt,
     pub text: String,
-    /// What the filter was before typing began, for Esc.
     pub before: String,
 }
 
-/// The ports list: what Ulak forwards for one stack, by its id, or for
-/// one service of it when `service` is not empty (`App::forwards`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ports {
     pub stack: String,
@@ -52,7 +42,6 @@ pub struct Ports {
     pub selected: usize,
 }
 
-/// `Leaving` is quitting while the tasks that were running stop: `App::leave`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Overlay {
     None,
@@ -94,8 +83,6 @@ impl App {
             None => Vec::new(),
             Some(false) => {
                 self.overlay = Overlay::None;
-                // Said, so an Enter on the default reads as the No it is
-                // and not as a command that ran and did nothing.
                 if let Then::Run(action) = &c.then {
                     self.toast(Tone::Note, format!("{}: cancelled", action.title), now);
                 }
@@ -151,7 +138,6 @@ impl App {
             _ => {}
         }
         if input.prompt == Prompt::Filter {
-            // Live: the list narrows as you type.
             self.filter = input.text.clone();
             self.fix_selection();
             self.select(0);

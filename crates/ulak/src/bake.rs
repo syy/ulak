@@ -1,36 +1,7 @@
 //! What a `docker buildx bake` invocation reads and writes locally.
 //!
-//! Bake targets live in HCL, JSON or Compose files with variables,
-//! functions, `inherits` chains and `--set` overrides layered on top.
-//! Ulak does not parse any of that: Buildx already resolves the whole
-//! thing, and `docker buildx bake --print` hands back the finished plan
-//! as JSON. The important boundary is where that command runs: Buildx is
-//! a SERVER dependency, never a local one. Ulak sends the definition
-//! files into a private bootstrap directory and asks the server's Buildx.
-//!
-//! The bootstrap reproduces the absolute local layout below itself:
-//! `<boot>/Users/you/repo/docker-bake.hcl`. Relative paths therefore
-//! resolve against the mirror of the local cwd, while absolute paths
-//! outside `<boot>` retain their normal meaning as paths on the server.
-//! If Compose `include:` or an explicit key makes Buildx ask for another
-//! local file, its fully resolved failure path is back-mapped and one
-//! more small bootstrap round carries it. This is the same measured
-//! mechanism the Compose footprint resolver uses.
-//!
-//! Two resolution rules decide every path below, and both were settled
-//! by running real builds rather than by reading docs:
-//!
-//!   * every relative path in the plan resolves against the process's
-//!     working directory — NOT against the bake file that declared it.
-//!     `cd sub && docker buildx bake -f ../docker-bake.hcl` with
-//!     `context = "ctx"` looks for `sub/ctx` and fails when only
-//!     `../ctx` exists. So `cwd` is load-bearing here, not incidental.
-//!   * `dockerfile` is the one exception: it resolves against the
-//!     target's own resolved context.
-//!
-//! Unit tests below replay recorded Buildx JSON and need no Docker. The
-//! live contract belongs in `e2e_bake`: the process under test is given a
-//! poisoned local `docker`, while the server provides the real Buildx.
+//! Relative plan paths resolve against cwd, not the bake file that declared
+//! them; `dockerfile` alone resolves against its target's context.
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -47,28 +18,14 @@ const MAX_BOOTSTRAP_ROUNDS: usize = 6;
 #[derive(Debug, Clone)]
 pub struct Target {
     pub name: String,
-    /// Build context, absolute. None when it is a URL or git ref —
-    /// the server fetches those itself.
     pub context: Option<PathBuf>,
-    /// Dockerfile, absolute, when it is a local file.
     pub dockerfile: Option<PathBuf>,
-    /// Named additional contexts that are local paths.
     pub contexts: Vec<(String, PathBuf)>,
-    /// Local paths this target READS (secrets, ssh keys, local cache).
     pub reads: Vec<PathBuf>,
-    /// Local paths this target WRITES (local outputs, metadata files).
     pub writes: Vec<Write>,
 }
 
-/// A path a build will create, and which SHAPE it will create.
-///
-/// The shape cannot be recovered by looking: a write path does not exist
-/// yet when the plan is made, so `is_dir()` on it answers false for a
-/// directory and a file alike. Only the exporter knows, and it says so in
-/// the plan — `type=local` writes a tree, `type=tar` writes one tarball.
-/// Guessing either way breaks the other: carried as a file, an exported
-/// directory never comes home; carried as a directory, a metadata file
-/// never does.
+/// A write path does not exist yet, so its shape comes from the exporter.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Write {
     pub path: PathBuf,
@@ -77,26 +34,16 @@ pub struct Write {
 
 #[derive(Debug, Clone)]
 pub struct Plan {
-    /// Definition/support files Buildx needed to resolve the Bake.
     pub files: Vec<PathBuf>,
     pub targets: Vec<Target>,
 }
 
-/// What resolving the Bake invocation produced.
 pub enum Resolution {
-    /// Buildx was asked for help; no definition needs bootstrapping.
     Forward,
-    /// `--list` is Buildx's already-formatted answer from the server.
     Answer(Answer),
-    /// A real bake, resolved by the server's `buildx bake --print`.
     Plan(Plan),
 }
 
-/// Resolve a Bake invocation with the server's Buildx.
-///
-/// `args` is the full Docker argv with the command path in front;
-/// `tail_start` is where Bake's own arguments begin (1 for `bake`, 2 for
-/// `buildx bake`). Nothing before it is scanned or rewritten.
 pub fn resolve(
     cwd: &Path,
     args: &[String],
@@ -106,17 +53,13 @@ pub fn resolve(
 ) -> Result<Resolution> {
     let tail = args.get(tail_start..).unwrap_or(&[]);
 
-    // Help needs neither a plan nor a local workspace mirror. It can go
-    // straight to Docker in the remote HOME, just like every daemon-only
-    // command.
     if boolean_flag(tail, &["-h", "--help"]) {
         return Ok(Resolution::Forward);
     }
 
     let mut files = definition_files(cwd, tail)?;
-    // Compose-flavoured Bake definitions auto-load `.env` from the
-    // working directory. Carry it into both the bootstrap and the real
-    // workspace so planning and building cannot interpolate differently.
+    // Compose-flavoured Bake auto-loads `.env` from the working directory; carry it
+    // so planning and building cannot interpolate differently.
     let dot_env = cwd.join(".env");
     if dot_env.is_file() {
         files.push(dot_env.canonicalize().unwrap_or(dot_env));
@@ -181,16 +124,8 @@ pub fn resolve(
     Ok(Resolution::Plan(resolve_plan(cwd, run.files, printed)?))
 }
 
-/// One `--print`, turned into the plan, given the definition files it was
-/// produced from.
-///
-/// Split out so everything downstream of Buildx can be unit-tested from
-/// recorded JSON without either local Docker or a server. Live parity is
-/// exercised by the server-backed Bake e2e suite.
 fn resolve_plan(cwd: &Path, files: Vec<PathBuf>, printed: PrintedPlan) -> Result<Plan> {
-    // Every target in the map, not just the ones named on the command
-    // line: a `contexts = { prev = "target:base" }` entry pulls `base`
-    // into the plan, and its context is as local as any other.
+    // Every target, not only the named ones: `target:base` contexts pull others in.
     let mut targets = Vec::with_capacity(printed.target.len());
     for (name, t) in printed.target {
         targets.push(resolve_target(cwd, &name, &t)?);
@@ -198,7 +133,6 @@ fn resolve_plan(cwd: &Path, files: Vec<PathBuf>, printed: PrintedPlan) -> Result
     Ok(Plan { files, targets })
 }
 
-/// The server-side Buildx's already-formatted `--list` answer.
 pub struct Answer {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
@@ -214,12 +148,6 @@ impl Answer {
     }
 }
 
-/// The `--metadata-file` path, which Buildx writes after a real bake.
-///
-/// It is deliberately outside `Plan`: `--print` neither reports nor
-/// writes it, and it belongs to the invocation rather than to any one
-/// target. Without pulling it back, `bake --metadata-file meta.json`
-/// leaves the user's file untouched on a run that reported success.
 pub fn metadata_file(cwd: &Path, args: &[String], tail_start: usize) -> Option<PathBuf> {
     let tail = args.get(tail_start..).unwrap_or(&[]);
     flag_values(tail, "--metadata-file")
@@ -236,9 +164,7 @@ fn resolve_target(cwd: &Path, name: &str, t: &PrintedTarget) -> Result<Target> {
         _ => None,
     };
 
-    // A `dockerfile-inline` target still prints `dockerfile: "Dockerfile"`,
-    // naming a file that need not exist. Treating that as an input fails
-    // every inline bake with a "cannot be read" that is our invention.
+    // A `dockerfile-inline` target still prints `dockerfile: "Dockerfile"`.
     let dockerfile = match (&context, t.dockerfile.as_deref()) {
         (Some(ctx), Some(raw)) if t.dockerfile_inline.is_none() && !is_remote(raw) => {
             Some(for_read(ctx, local_path(raw), name, "Dockerfile")?)
@@ -248,8 +174,6 @@ fn resolve_target(cwd: &Path, name: &str, t: &PrintedTarget) -> Result<Target> {
 
     let mut contexts = Vec::new();
     for (alias, raw) in &t.contexts {
-        // `target:other` names another target in this same plan and
-        // `docker-image://` names a registry image; neither is a path.
         if is_remote(raw) || raw.starts_with("target:") {
             continue;
         }
@@ -263,33 +187,17 @@ fn resolve_target(cwd: &Path, name: &str, t: &PrintedTarget) -> Result<Target> {
 
     let mut reads = Vec::new();
     for secret in &t.secret {
-        // `type=env` secrets carry `env` and no `src`: the value comes
-        // from the environment, so there is no file to carry.
         if let Some(src) = &secret.src {
             reads.push(for_read(cwd, src, name, "secret")?);
         }
     }
     for ssh in &t.ssh {
-        // A bare `default` is the agent socket, which forwards rather
-        // than syncs; only explicit key paths are files.
         for path in &ssh.paths {
             reads.push(for_read(cwd, path, name, "ssh key")?);
         }
     }
     for cache in &t.cache_from {
-        // A local cache that is not there is a cache MISS, not a
-        // failure. Measured on Buildx 0.33.0: a bake whose target says
-        // `cache-from = ["type=local,src=.buildcache"]` with no such
-        // directory builds and exits 0, saying only "WARNING: local
-        // cache import at .buildcache skipped due to err: … no such
-        // file or directory".
-        //
-        // `for_read`'s refusal turned that warning into a hard stop, so
-        // ulak refused the ordinary first run of a project that builds
-        // fine without it — a fresh clone, a cold CI, any build before
-        // the cache has been written once. `buildflags` already says
-        // this on the direct route, where `--cache-from` is the one
-        // carrier marked `strict: false` for exactly this reason.
+        // A missing local cache is a MISS, not a failure: Buildx warns and builds.
         if let Some(src) = cache.local_path(&cache.src)
             && let Ok(path) = for_read(cwd, src, name, "cache-from")
         {
@@ -301,8 +209,6 @@ fn resolve_target(cwd: &Path, name: &str, t: &PrintedTarget) -> Result<Target> {
 
     let mut writes: Vec<Write> = Vec::new();
     for out in &t.output {
-        // `dest: "-"` is stdout, and registry/image/cacheonly outputs
-        // carry no dest at all.
         if let Some(dest) = out.dest.as_deref().filter(|dest| *dest != "-") {
             writes.push(Write {
                 path: for_write(cwd, dest),
@@ -311,7 +217,6 @@ fn resolve_target(cwd: &Path, name: &str, t: &PrintedTarget) -> Result<Target> {
         }
     }
     for cache in &t.cache_to {
-        // A local cache export is always a directory of blobs.
         if let Some(dest) = cache.local_path(&cache.dest) {
             writes.push(Write {
                 path: for_write(cwd, dest),
@@ -320,10 +225,8 @@ fn resolve_target(cwd: &Path, name: &str, t: &PrintedTarget) -> Result<Target> {
         }
     }
     writes.sort();
-    // Two exporters aimed at one path is a broken bake, but if it
-    // happens the directory reading wins: descending into a path that
-    // turned out to be a file costs nothing, while treating a directory
-    // as a file loses everything inside it.
+    // Two exporters at one path: the directory reading wins, since treating a
+    // directory as a file loses everything inside it.
     writes.dedup_by(|a, b| {
         let same = a.path == b.path;
         if same {
@@ -342,7 +245,6 @@ fn resolve_target(cwd: &Path, name: &str, t: &PrintedTarget) -> Result<Target> {
     })
 }
 
-/// The Buildx whose `--print` output this parser was measured against.
 const MEASURED_BUILDX: &str = "v0.33.0";
 
 struct RemoteRun {
@@ -517,18 +419,10 @@ fn missing_local_paths(stderr: &str, boot: &Boot, cwd: &Path) -> Vec<PathBuf> {
         }
     };
 
-    // Absolute paths underneath the bootstrap can arrive anywhere in a
-    // diagnostic. Individual words are enough for these because Unix
-    // absolute paths with spaces are also caught by the structured
-    // `open`/`stat` scan below.
     for token in stderr.split_whitespace() {
         remember(token, false);
     }
 
-    // Buildx reports inputs discovered while loading in two common
-    // shapes: `open path: ...` for Compose includes and `stat path: ...`
-    // for secret/SSH files. Keep the whole field as well as individual
-    // words so paths containing spaces are not split beyond recovery.
     for line in stderr.lines() {
         for marker in ["open ", "stat "] {
             let mut rest = line;
@@ -576,11 +470,6 @@ fn missing_remote_buildx(ssh: &Ssh) -> anyhow::Error {
     .into_err()
 }
 
-/// Re-spell local `-f/--file` values for the mirrored remote cwd.
-///
-/// Relative spellings normally travel unchanged, but canonicalising and
-/// making them relative also covers an absolute `-f`, `..`, and a local
-/// symlink. Remote definitions are left for Buildx to fetch.
 pub fn rewrite_definition_args(cwd: &Path, args: &mut [String], tail_start: usize) -> Result<()> {
     rewrite_definition_tail(cwd, args.get_mut(tail_start..).unwrap_or(&mut []))
 }
@@ -645,12 +534,7 @@ fn relative_from(from: &Path, target: &Path) -> String {
     }
 }
 
-/// Which files this invocation reads its definition from.
-///
-/// `-f` wins when given. Otherwise Buildx reads EVERY default name it
-/// finds rather than the first, so all of them are inputs: a project
-/// with both `compose.yaml` and `docker-bake.hcl` has its plan built
-/// from the two together, and syncing only one would change the plan.
+/// Without `-f`, Buildx reads EVERY default name it finds, not the first.
 fn definition_files(cwd: &Path, tail: &[String]) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     let mut named = false;
@@ -661,8 +545,6 @@ fn definition_files(cwd: &Path, tail: &[String]) -> Result<Vec<PathBuf>> {
                 .now("write it to a file and pass it with -f, for example: ulak docker bake -f docker-bake.hcl")
                 .into_err());
         }
-        // A remote definition is the server's to fetch, exactly like a
-        // remote context.
         if is_remote(&raw) {
             continue;
         }
@@ -681,9 +563,6 @@ fn definition_files(cwd: &Path, tail: &[String]) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-/// The names Buildx looks for when no `-f` is given, in the order it
-/// reads them. Measured by creating all eight and watching every one
-/// get read.
 const DEFAULT_FILES: &[&str] = &[
     "compose.yaml",
     "compose.yml",
@@ -695,9 +574,6 @@ const DEFAULT_FILES: &[&str] = &[
     "docker-bake.override.hcl",
 ];
 
-/// Flags that take a separate value, so a scan never mistakes that
-/// value for something of its own — `--set '*.dockerfile=-f'` must not
-/// look like a `-f`.
 const VALUE_FLAGS: &[(&str, Option<&str>)] = &[
     ("--file", Some("-f")),
     ("--set", None),
@@ -712,10 +588,6 @@ const VALUE_FLAGS: &[(&str, Option<&str>)] = &[
     ("--list", None),
 ];
 
-/// Whether one of `names` appears as a flag in its own right.
-///
-/// Walks with the same value-skipping rule as `flag_values`, so
-/// `--set '*.dockerfile=--help'` is a value and not a request for help.
 fn boolean_flag(tail: &[String], names: &[&str]) -> bool {
     let mut i = 0;
     while i < tail.len() {
@@ -735,8 +607,6 @@ fn boolean_flag(tail: &[String], names: &[&str]) -> bool {
     false
 }
 
-/// Every value given to `long` (or its short spelling), in argv order,
-/// in both the `--flag value` and `--flag=value` spellings.
 fn flag_values(tail: &[String], long: &str) -> Vec<String> {
     let short = VALUE_FLAGS
         .iter()
@@ -753,23 +623,8 @@ fn flag_values(tail: &[String], long: &str) -> Vec<String> {
             i += 1;
             continue;
         }
-        // pflag also lets a shorthand carry its value inside its own
-        // word, and Buildx honours it: measured on v0.33.0 with a
-        // `release.hcl` and a `docker-bake.hcl` side by side, both
-        // `bake -frelease.hcl app --print` and `bake -f=release.hcl app
-        // --print` printed release.hcl's target where a bare `bake app
-        // --print` printed the default's.
-        //
-        // Walking past those two spellings left `definition_files` on
-        // its DEFAULT_FILES scan, so Buildx planned from the file the
-        // user named while Ulak carried a different one — or, in a
-        // project that keeps no `docker-bake.hcl`, carried no definition
-        // at all. pflag strips exactly one `=` between a shorthand and
-        // its attached value, so `-f=x` names `x` and `-f==x` names
-        // `=x`; that is the rule `buildflags::file_flag` already encodes
-        // for `docker build`, and this is the two agreeing again. An
-        // attached value consumes no following word, so this advances by
-        // one.
+        // pflag lets a shorthand attach its value (`-fx`, `-f=x`, one `=` stripped),
+        // matching `buildflags::file_flag`.
         if let Some(short) = short
             && let Some(rest) = arg.strip_prefix(short)
             && !rest.is_empty()
@@ -787,8 +642,6 @@ fn flag_values(tail: &[String], long: &str) -> Vec<String> {
             {
                 found.push(value.clone());
             }
-            // Skip the value either way: it belongs to this flag and is
-            // not an argument in its own right.
             i += 2;
             continue;
         }
@@ -797,14 +650,6 @@ fn flag_values(tail: &[String], long: &str) -> Vec<String> {
     found
 }
 
-/// A path the bake will read. It must exist — Buildx would fail on the
-/// server otherwise, and failing here names the target that owns it.
-///
-/// Whether it sits inside the project is NOT decided here: `plan` only
-/// reports what the bake touches. A context above the workspace is a
-/// real and legitimate shape (Compose's `additional_contexts: ../libs`
-/// prints exactly that), so the caller applies `require_inside` and
-/// decides.
 fn for_read(base: &Path, raw: &str, target: &str, label: &str) -> Result<PathBuf> {
     let path = join(base, raw);
     path.canonicalize().map_err(|_| {
@@ -817,13 +662,6 @@ fn for_read(base: &Path, raw: &str, target: &str, label: &str) -> Result<PathBuf
     })
 }
 
-/// A path the bake will write. It must NOT be required to exist —
-/// `output = ["type=local,dest=out/api"]` names a directory the build
-/// is about to create.
-///
-/// The deepest existing ancestor is still canonicalized, so a write
-/// under a symlinked directory compares equal to the same path reached
-/// as a read and the caller's dedup actually catches it.
 fn for_write(base: &Path, raw: &str) -> PathBuf {
     let path = join(base, raw);
     let mut rest = Vec::new();
@@ -855,8 +693,6 @@ fn join(base: &Path, raw: &str) -> PathBuf {
     }
 }
 
-/// Last resort for a path with no existing ancestor: fold away `.` and
-/// `..` textually so two spellings of one path still compare equal.
 fn lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for part in path.components() {
@@ -873,20 +709,9 @@ fn lexical(path: &Path) -> PathBuf {
     out
 }
 
-/// Buildx's own spelling for "this one is on the machine the command was
-/// typed on", and the single scheme that means the opposite of the rest.
-///
-/// It earns its keep with a REMOTE definition — the case
-/// `definition_files` hands to the server to fetch — where a bare
-/// relative path belongs to the fetched repository and `cwd://` is the
-/// only way left to name a directory here. Reading its `://` as "the
-/// server will fetch this" would skip precisely the directory that
-/// nothing can fetch.
+/// `cwd://` names this machine: the one scheme Buildx does not fetch.
 const CWD_SCHEME: &str = "cwd://";
 
-/// Contexts and definitions Buildx fetches itself. Matches the rule
-/// `docker build` already uses for its positional context, minus the one
-/// scheme that points back here.
 fn is_remote(raw: &str) -> bool {
     if raw.starts_with(CWD_SCHEME) {
         return false;
@@ -894,23 +719,9 @@ fn is_remote(raw: &str) -> bool {
     raw.contains("://") || raw.starts_with("git@")
 }
 
-/// The path a value names on this machine, once `cwd://` has had its say.
-///
-/// Every caller pairs this with `is_remote`, so that "not remote" and
-/// "here is the path" cannot drift apart. `--print` resolves the prefix
-/// away wherever it can — a target's own `context = "cwd://api"` comes
-/// back as plain `api` (measured, Buildx 0.33.0) — which leaves the
-/// named contexts as the place it survives into the plan; the other
-/// call sites keep it so that a Buildx which one day prints less than it
-/// resolves cannot turn a carried path into a directory called `cwd:`.
-///
-/// A bare `cwd://` names the working directory itself, and `join` reads
-/// the empty path that is left as exactly that.
 fn local_path(raw: &str) -> &str {
     raw.strip_prefix(CWD_SCHEME).unwrap_or(raw)
 }
-
-// ── the shape `--print` returns ─────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
 struct PrintedPlan {
@@ -919,10 +730,6 @@ struct PrintedPlan {
 }
 
 impl PrintedPlan {
-    /// Turn absolute paths below the remote bootstrap back into their
-    /// local absolute spelling. Other absolute paths stay untouched: the
-    /// footprint layer will report that they are outside the workspace
-    /// and the real Bake will interpret them on the server.
     fn back_map(&mut self, boot: &Boot) {
         for target in self.target.values_mut() {
             map_option(&mut target.context, boot);
@@ -1008,8 +815,6 @@ struct PrintedCache {
 }
 
 impl PrintedCache {
-    /// Only `type=local` cache lives on this filesystem; `registry`,
-    /// `gha` and `inline` name things the daemon reaches on its own.
     fn local_path<'a>(&self, side: &'a Option<String>) -> Option<&'a str> {
         match self.kind.as_deref() {
             Some("local") => side.as_deref(),
@@ -1028,22 +833,12 @@ struct PrintedOutput {
 }
 
 impl PrintedOutput {
-    /// Whether this exporter's `dest` is a directory or a single file.
-    ///
-    /// `local` unpacks a tree. `tar` is one archive. `docker` and `oci`
-    /// are archives too — unless `tar=false`, which makes them write an
-    /// unpacked image directory instead (measured: it arrives in the plan
-    /// as `"tar": "false"`).
+    /// `tar=false` makes `docker`/`oci` write an unpacked directory.
     fn writes_a_directory(&self) -> bool {
         match self.kind.as_deref() {
             Some("local") => true,
             Some("docker" | "oci") => self.tar.as_deref() == Some("false"),
-            // `tar` is the only remaining exporter that takes a dest,
-            // and it writes one archive. An exporter this map has not
-            // met is read the same way; there is no reading that is safe
-            // for both shapes, so it falls to the caller's own
-            // `is_dir || path.is_dir()` to correct it once the path
-            // exists, and to this map to be extended when one appears.
+            // An unknown exporter reads as a file; callers correct it once the path exists.
             _ => false,
         }
     }
@@ -1053,25 +848,13 @@ impl PrintedOutput {
 mod tests {
     use super::*;
 
-    /// One `docker buildx bake --print` as Buildx v0.33.0 really printed
-    /// it, together with the definition and the arguments that produced
-    /// it.
-    ///
-    /// Recording the answer lets every path rule be tested on a machine
-    /// with no Docker at all. Representative live shapes are also built
-    /// by `e2e_bake` against the server's Buildx.
     struct Recording {
-        /// The definition file's name and body, written into the project
-        /// before either half runs.
         file: (&'static str, &'static str),
-        /// Everything after `bake` on the command line.
         tail: &'static [&'static str],
         printed: &'static str,
     }
 
     impl Recording {
-        /// The plan the recording says this invocation has, with no
-        /// Buildx consulted.
         fn replay(&self, cwd: &Path) -> Result<Plan> {
             self.write_definition(cwd);
             let tail = v(self.tail);
@@ -1084,8 +867,6 @@ mod tests {
         }
     }
 
-    /// A context, a named context, a secret, both cache directions and a
-    /// local output — every kind of local path one target can name.
     const EVERYTHING: Recording = Recording {
         file: (
             "everything.hcl",
@@ -1123,8 +904,6 @@ mod tests {
 }"#,
     };
 
-    /// Every exporter that takes a `dest`, so the tree-or-file question
-    /// is answered from the plan rather than from the filesystem.
     const EXPORTERS: Recording = Recording {
         file: (
             "exporters.hcl",
@@ -1168,7 +947,6 @@ mod tests {
 }"#,
     };
 
-    /// Contexts the server fetches for itself.
     const REMOTE_CONTEXTS: Recording = Recording {
         file: (
             "remote.hcl",
@@ -1193,11 +971,6 @@ mod tests {
 }"#,
     };
 
-    /// The one scheme that points back at this machine, recorded because
-    /// the whole handling rests on a fact only Buildx can confirm: the
-    /// prefix SURVIVES `--print` on a named context, while the target's
-    /// own `context` has it resolved away. Read `://` as "the server
-    /// fetches it" and `common` is the directory nobody carries.
     const CWD_SCHEME_CONTEXTS: Recording = Recording {
         file: (
             "cwdscheme.hcl",
@@ -1229,9 +1002,6 @@ mod tests {
 }"#,
     };
 
-    /// The trap this module's `dockerfile` handling exists for: Buildx
-    /// prints `"dockerfile": "Dockerfile"` for an inline target too,
-    /// naming a file that need not exist.
     const INLINE_DOCKERFILE: Recording = Recording {
         file: (
             "inline.hcl",
@@ -1250,7 +1020,6 @@ mod tests {
 }"#,
     };
 
-    /// `api` was asked for; `base` arrives because `api` names it.
     const TARGET_CONTEXT: Recording = Recording {
         file: (
             "targetctx.hcl",
@@ -1280,8 +1049,6 @@ mod tests {
 }"#,
     };
 
-    /// One path named twice within a target, and one context shared by
-    /// three of them.
     const SHARED_CONTEXT: Recording = Recording {
         file: (
             "shared.hcl",
@@ -1315,7 +1082,6 @@ mod tests {
 }"#,
     };
 
-    /// A Compose file taken as a bake definition, found without `-f`.
     const COMPOSE: Recording = Recording {
         file: (
             "docker-compose.yml",
@@ -1343,8 +1109,6 @@ mod tests {
 }"#,
     };
 
-    /// A plan Buildx resolves happily and we cannot: the context is not
-    /// there. Both halves must fail, and in our words.
     const MISSING_CONTEXT: Recording = Recording {
         file: (
             "missing.hcl",
@@ -1383,16 +1147,6 @@ mod tests {
             .unwrap_or_else(|| panic!("target `{name}` missing from the plan"))
     }
 
-    /// A local cache that is not there is a cache MISS, not a failure.
-    /// Measured on Buildx 0.33.0: a bake whose target says `cache-from
-    /// = ["type=local,src=.buildcache"]` with no such directory builds
-    /// and exits 0, saying only "WARNING: local cache import at
-    /// .buildcache skipped due to err: … no such file or directory".
-    ///
-    /// `for_read`'s refusal turned that warning into a hard stop, so
-    /// ulak refused the ordinary first run of a project that builds
-    /// fine without it: a fresh clone, a cold CI, any build before the
-    /// cache has been written once.
     #[test]
     fn a_cache_that_is_not_written_yet_is_a_miss_and_not_a_refusal() {
         let temp = project();
@@ -1450,8 +1204,6 @@ mod tests {
     fn each_exporter_says_whether_its_dest_is_a_tree_or_a_single_file() {
         let temp = project();
         let cwd = temp.path().canonicalize().unwrap();
-        // None of these exist, which is the entire difficulty: the shape
-        // cannot be read off the filesystem, only off the exporter.
         let plan = EXPORTERS.replay(&cwd).unwrap();
         let dir = |rel: &str| Write {
             path: cwd.join(rel),
@@ -1498,10 +1250,6 @@ mod tests {
         let cwd = temp.path().canonicalize().unwrap();
         let plan = CWD_SCHEME_CONTEXTS.replay(&cwd).unwrap();
         let api = find(&plan, "api");
-        // `cwd://` is what a REMOTE definition uses to reach back to
-        // this machine, and a definition fetched by the server is a
-        // shape this module already supports — so these have to travel.
-        // Bare `cwd://` is the working directory itself.
         assert_eq!(
             api.contexts,
             vec![
@@ -1522,8 +1270,6 @@ mod tests {
     fn an_inline_dockerfile_is_not_mistaken_for_a_file_on_disk() {
         let temp = project();
         let cwd = temp.path().canonicalize().unwrap();
-        // `bare` deliberately holds no Dockerfile. Buildx names one all
-        // the same, and believing it would fail a build that is valid.
         let plan = INLINE_DOCKERFILE.replay(&cwd).unwrap();
         let t = find(&plan, "inline");
         assert_eq!(t.context.as_deref(), Some(cwd.join("bare").as_path()));
@@ -1534,8 +1280,6 @@ mod tests {
     fn a_target_pulled_in_by_another_targets_context_is_planned_too() {
         let temp = project();
         let cwd = temp.path().canonicalize().unwrap();
-        // Only `api` was asked for; `base` arrives because api depends
-        // on it, and its context has to be synced or the build starves.
         let plan = TARGET_CONTEXT.replay(&cwd).unwrap();
         assert_eq!(
             find(&plan, "base").context.as_deref(),
@@ -1558,8 +1302,6 @@ mod tests {
             vec![cwd.join("cache-in"), cwd.join("secrets/npmrc")],
             "the same file named by two secrets is one file"
         );
-        // Across targets the repetition is real and stays visible; the
-        // paths are canonical, so the caller's dedup collapses them.
         let shared: Vec<_> = plan
             .targets
             .iter()
@@ -1598,8 +1340,6 @@ mod tests {
     fn every_default_definition_file_present_is_an_input() {
         let temp = project();
         let cwd = temp.path().canonicalize().unwrap();
-        // Buildx reads all of these, not the first one it finds, so a
-        // plan built from both is only reproducible if both are synced.
         std::fs::write(
             cwd.join("docker-compose.yml"),
             "services:\n  web:\n    build: ./web\n",
@@ -1615,21 +1355,11 @@ mod tests {
             definition_files(&cwd, &v(&["api", "web"])).unwrap(),
             vec![cwd.join("docker-bake.hcl"), cwd.join("docker-compose.yml")]
         );
-        // A named `-f` replaces the defaults rather than adding to them.
         assert_eq!(
             definition_files(&cwd, &v(&["-f", "docker-bake.hcl"])).unwrap(),
             vec![cwd.join("docker-bake.hcl")]
         );
 
-        // And the two spellings that keep the value inside the flag's
-        // own word. Measured on Buildx v0.33.0 with a `release.hcl` and
-        // a `docker-bake.hcl` side by side: `bake -frelease.hcl app
-        // --print` and `bake -f=release.hcl app --print` each printed
-        // release.hcl's target, where a bare `bake app --print` printed
-        // the default's. Unread, `definition_files` fell back to the
-        // DEFAULT_FILES scan — so Buildx planned from the file the user
-        // named and Ulak carried a different one, or, in a project with
-        // no default name, carried nothing at all.
         std::fs::write(cwd.join("release.hcl"), "target \"api\" {}\n").unwrap();
         for spelling in [
             v(&["-frelease.hcl", "api"]),
@@ -1646,9 +1376,6 @@ mod tests {
 
     #[test]
     fn listing_targets_is_answered_without_a_plan() {
-        // `--print` and `--list` are mutually exclusive in Buildx, so
-        // asking for a plan here would turn "show me the targets" into
-        // "Buildx could not resolve this bake definition".
         for listing in [
             v(&["bake", "--list=targets"]),
             v(&["bake", "--list", "variables"]),
@@ -1658,7 +1385,6 @@ mod tests {
                 "{listing:?} must take the answer path, not --print"
             );
         }
-        // And a value that merely looks like one is still just a value.
         assert!(
             boolean_flag(&v(&["bake", "--help"]), &["-h", "--help"]),
             "a real --help is found"
@@ -1674,9 +1400,6 @@ mod tests {
 
     #[test]
     fn asking_buildx_for_its_help_is_not_a_plan() {
-        // No Buildx needed and none consulted: help is answered before
-        // anything is resolved, which is why this returns None rather
-        // than an empty plan the caller has to interpret.
         for help in [
             v(&["bake", "--help"]),
             v(&["bake", "-h"]),
@@ -1688,8 +1411,6 @@ mod tests {
             );
         }
     }
-
-    // ── argv scanning, which needs no Buildx ────────────────────────
 
     #[test]
     fn a_definition_read_from_stdin_is_refused_not_silently_dropped() {
@@ -1703,8 +1424,6 @@ mod tests {
     fn a_remote_definition_is_the_servers_to_fetch() {
         let temp = tempfile::tempdir().unwrap();
         let cwd = temp.path().canonicalize().unwrap();
-        // Named, so the defaults are not probed; remote, so there is
-        // nothing local to carry. An empty list, not an error.
         let files =
             definition_files(&cwd, &v(&["-f", "https://example.com/docker-bake.hcl"])).unwrap();
         assert!(files.is_empty());
@@ -1716,8 +1435,6 @@ mod tests {
         let cwd = temp.path().canonicalize().unwrap();
         std::fs::write(cwd.join("docker-bake.hcl"), "target \"t\" {}\n").unwrap();
 
-        // `--set`'s value merely looks like a flag pair. Reading it as
-        // one would send us hunting for a file called `bake.hcl`.
         let files = definition_files(&cwd, &v(&["--set", "*.dockerfile=-f", "--var", "X=-f"]));
         assert_eq!(files.unwrap(), vec![cwd.join("docker-bake.hcl")]);
     }
@@ -1827,8 +1544,6 @@ mod tests {
     fn the_command_path_before_the_tail_is_never_read_as_an_argument() {
         let temp = tempfile::tempdir().unwrap();
         let cwd = temp.path().canonicalize().unwrap();
-        // A file literally named `bake` in front of the tail must not
-        // become a `-f` value or a target.
         let args = v(&["buildx", "bake", "--metadata-file", "meta.json"]);
         assert_eq!(
             metadata_file(&cwd, &args, 2),
@@ -1864,16 +1579,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let cwd = temp.path().canonicalize().unwrap();
         std::fs::create_dir_all(cwd.join("out")).unwrap();
-        // `out` exists and `out/api/img` does not: the existing part is
-        // canonicalized and the rest is appended, so this compares equal
-        // to the same directory reached by any other spelling.
         assert_eq!(for_write(&cwd, "out/api/img"), cwd.join("out/api/img"));
         assert_eq!(for_write(&cwd, "./out/./api/../api"), cwd.join("out/api"));
-        // An absolute dest is taken as given rather than joined to cwd.
-        // Note the canonicalizing: on macOS `/tmp` is a symlink to
-        // `/private/tmp`, and resolving it is the whole point — it is
-        // what lets a write compare equal to the same path reached as a
-        // read, so the caller's dedup catches the pair.
+        // On macOS `/tmp` is a symlink to `/private/tmp`.
         let absolute = cwd.join("out/deep/img");
         assert_eq!(
             for_write(&cwd, absolute.to_str().unwrap()),

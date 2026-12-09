@@ -1,21 +1,4 @@
-//! What the dashboard may ask the server to do, and through which door.
-//!
-//! The dashboard builds argv from rows it shows, never from free text,
-//! and every daemon command it builds still goes through
-//! `catalog::resolve`, which must answer `Route::Daemon` or
-//! `Route::Stream`. The routing table stays the one answer to "how does
-//! this reach the server": a verb whose route ever changes is refused
-//! here by name instead of being forwarded on a guess.
-//!
-//! Anything that touches the workspace or a stack's declared lifecycle —
-//! Compose, `sync`, `doctor`, and the command line typed after `:` — is
-//! Ulak itself, run as a child process with the project's exact selectors
-//! (`management::compose_spawn`). The dashboard therefore grows no second
-//! implementation of sync, intent, nudges or tunnels; it watches the same
-//! commands a user would type.
-//!
-//! A destructive verb carries the question the dashboard asks before
-//! running it. The dialog's answer defaults to No, as `ui::confirm` does.
+//! What the dashboard may ask the server to do: every daemon argv goes through the catalog.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -28,51 +11,36 @@ use crate::engine::{Container, Image, Network, Usage, Volume, Want};
 use crate::ssh::Ssh;
 use crate::ui::fail;
 
-/// How many lines of history a log view starts with.
 pub const LOG_TAIL: usize = 500;
 
-/// The interactive shell `e` opens: bash where the image has it.
 const SHELL: &str = "if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi";
 
-/// One thing a keypress asks for.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Action {
-    /// What the task list calls it: `stop web`.
     pub title: String,
-    /// Asked first when set; No unless the user says yes.
     pub confirm: Option<String>,
     pub plan: Plan,
-    /// The sections to re-read once it is done.
     pub refresh: Want,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Plan {
-    /// `docker <argv>` on the server, validated against the catalog.
     Daemon(Vec<String>),
-    /// Ulak itself: `ulak <args>` started in `cwd`.
     Ulak(Driven),
 }
 
-/// A stack the dashboard can drive with Ulak's own commands: the current
-/// project, or a stack this machine declared. Built once, from the
-/// `Project`, through `management::*_spawn`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Driven {
     pub cwd: PathBuf,
     pub env: Option<(&'static str, String)>,
-    /// Words after `ulak`.
     pub args: Vec<String>,
 }
 
-/// How the dashboard reaches one Compose stack's lifecycle.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Driver {
     pub cwd: PathBuf,
     pub env: Option<(&'static str, String)>,
-    /// `docker compose <selectors>` — the words after `ulak`.
     pub compose: Vec<String>,
-    /// `<selectors>` — what root commands take before their name.
     pub root: Vec<String>,
 }
 
@@ -180,8 +148,6 @@ pub fn kill(c: &Container) -> Action {
     }
 }
 
-/// `rm`, forced only when something is still running — the question says
-/// so, because that is the part that cannot be taken back.
 pub fn remove(cs: &[&Container]) -> Action {
     let running = cs.iter().filter(|c| c.running() || c.paused()).count();
     let verb: &[&str] = if running > 0 { &["rm", "-f"] } else { &["rm"] };
@@ -206,8 +172,7 @@ pub fn remove(cs: &[&Container]) -> Action {
     }
 }
 
-/// Untag by name where there is one: `rmi <id>` refuses an image two
-/// tags share, while `rmi repo:tag` removes exactly the row selected.
+// `rmi <id>` refuses an image two tags share; `rmi repo:tag` removes exactly the row.
 pub fn remove_image(image: &Image) -> Action {
     let target = if image.dangling() {
         image.short_id().to_string()
@@ -245,16 +210,11 @@ pub fn pull_image(image: &Image) -> Option<Action> {
     })
 }
 
-/// `docker system df`'s RECLAIMABLE without its share: `3.404GB`.
 fn reclaimable(u: &Usage) -> &str {
     u.reclaimable.split(" (").next().unwrap_or_default().trim()
 }
 
-/// Every image no container uses: `-a`. Plain `image prune` takes only
-/// dangling ones, while the number shown beside `P` is `system df`'s,
-/// which counts every unused image. Measured on Docker 29.8.1: 3.404GB
-/// reclaimable across 5 unused images, and `docker images -f
-/// dangling=true` empty — the old `P` had nothing to take.
+// `-a`: plain `image prune` takes only dangling images, while `P` shows `system df`'s unused.
 pub fn prune_images(usage: Option<&Usage>) -> Action {
     let counted = usage
         .and_then(|u| {
@@ -286,10 +246,6 @@ pub fn prune_images(usage: Option<&Usage>) -> Action {
     }
 }
 
-/// The build cache, which the dashboard never showed: 9.975GB on that
-/// same server, more than all its images. Plain `builder prune`, as
-/// typing it would; `-a` also takes what BuildKit keeps by default. What
-/// it freed is Docker's to say, and the task's toast repeats it.
 pub fn prune_build_cache(usage: Option<&Usage>) -> Action {
     let counted = usage
         .map(|u| format!(" ({} of {})", reclaimable(u), u.size))
@@ -323,12 +279,8 @@ pub fn remove_volume(volume: &Volume) -> Action {
     }
 }
 
-/// Anonymous volumes only, by their label as well as by Docker's default:
-/// before Docker 23, `volume prune` took every unused volume, named ones
-/// — a stack's database — among them. With the filter an older engine,
-/// which labels nothing, prunes nothing instead. On Docker 29.8.1 every
-/// anonymous volume carries `com.docker.volume.anonymous=`, and a
-/// Compose-named one does not.
+// Filtered on the anonymous label: before Docker 23 `volume prune` took named volumes too,
+// and an older engine, which labels nothing, then prunes nothing.
 pub fn prune_volumes() -> Action {
     Action {
         title: "prune unused anonymous volumes".into(),
@@ -387,7 +339,6 @@ pub fn prune_containers() -> Action {
     }
 }
 
-/// A Compose lifecycle verb on a stack the dashboard can drive.
 pub fn compose(driver: &Driver, stack: &str, tail: &[&str]) -> Action {
     let words = tail.join(" ");
     let confirm = match tail.first().copied() {
@@ -404,14 +355,10 @@ pub fn compose(driver: &Driver, stack: &str, tail: &[&str]) -> Action {
     }
 }
 
-/// `B`: build what the stack builds, then up. Detached, as `u` is, so the
-/// task ends when the stack is up instead of following its logs.
 pub fn compose_rebuild(driver: &Driver, stack: &str) -> Action {
     compose(driver, stack, &["up", "-d", "--build"])
 }
 
-/// `p`: pull every image the stack names, as `p` pulls one on Images.
-/// The running containers keep their old images until the next up.
 pub fn compose_pull(driver: &Driver, stack: &str) -> Action {
     compose(driver, stack, &["pull"])
 }
@@ -434,21 +381,11 @@ pub fn doctor(driver: &Driver, stack: &str) -> Action {
     }
 }
 
-/// What `ulak service install` does to the service this machine has.
-/// The button beside a service problem and the question `I` asks both
-/// name it from here, so they cannot disagree: `App::service_fix`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Install {
-    /// No login agent and nothing running: it writes one and starts it.
     Fresh,
-    /// The agent is written and runs nothing that reports: it is
-    /// rewritten for this ulak and started, which ends a silent one.
     Again,
-    /// The agent's service runs, and is restarted on this ulak.
     Restart,
-    /// A service started by hand runs without an agent. It stays in
-    /// charge: the agent written now steps aside for it
-    /// (`lockfile::ServiceLock`) and takes over at the next login.
     Beside,
 }
 
@@ -462,7 +399,6 @@ impl Install {
         }
     }
 
-    /// The words after `I` on that button.
     pub fn button(self) -> &'static str {
         match self {
             Install::Fresh | Install::Beside => "install it",
@@ -472,9 +408,6 @@ impl Install {
     }
 }
 
-/// `ulak service install`, the fix every service problem names, asked as
-/// what it will do to the service there is. A restart says so: whatever
-/// the service is in the middle of starts over.
 pub fn install_service(cwd: PathBuf, how: Install) -> Action {
     let (title, question) = match how {
         Install::Fresh => (
@@ -506,11 +439,6 @@ pub fn install_service(cwd: PathBuf, how: Install) -> Action {
     }
 }
 
-/// A command typed after `:` — `compose pull`, `image ls`, … — run as
-/// `ulak docker <words>` so the catalog and every route's own rules
-/// apply exactly as on the command line. Words are split like a shell
-/// would for the plain cases; a quote the splitter cannot read is
-/// refused rather than guessed at.
 pub fn typed(cwd: PathBuf, env: Option<(&'static str, String)>, line: &str) -> Result<Action> {
     let mut words = split_words(line).ok_or_else(|| {
         fail!("cannot read the quotes in `{line}`")
@@ -535,9 +463,6 @@ pub fn typed(cwd: PathBuf, env: Option<(&'static str, String)>, line: &str) -> R
     })
 }
 
-/// Shell-like word splitting for one line: spaces separate, single and
-/// double quotes group, backslash escapes outside single quotes.
-/// `None` for an unterminated quote.
 fn split_words(line: &str) -> Option<Vec<String>> {
     let mut words = Vec::new();
     let mut word = String::new();
@@ -586,9 +511,6 @@ fn split_words(line: &str) -> Option<Vec<String>> {
     Some(words)
 }
 
-// ─── streams and reads ──────────────────────────────────────────────
-
-/// Through the catalog, which must answer with a daemon-side route.
 fn checked(argv: Vec<String>) -> Result<catalog::Resolved> {
     let resolved = catalog::resolve(&argv)?;
     match resolved.entry.route {
@@ -629,7 +551,6 @@ pub fn events_argv() -> Result<Vec<String>> {
     Ok(checked(argv)?.argv)
 }
 
-/// `kind` is Docker's object type: container, image, volume, network.
 pub fn inspect_argv(kind: &str, id: &str) -> Result<Vec<String>> {
     Ok(checked(vec![
         "inspect".into(),
@@ -640,8 +561,6 @@ pub fn inspect_argv(kind: &str, id: &str) -> Result<Vec<String>> {
     .argv)
 }
 
-/// The process for an action, plus the audit-safe remote line for a
-/// daemon one (a Ulak child audits itself).
 pub fn command(action: &Action, ssh: &Ssh) -> Result<(Command, Option<String>)> {
     match &action.plan {
         Plan::Daemon(argv) => {
@@ -670,9 +589,6 @@ pub fn command(action: &Action, ssh: &Ssh) -> Result<(Command, Option<String>)> 
     }
 }
 
-/// `docker exec -it <id> <bash or sh>`, for the foreground: the dashboard
-/// gives the terminal back while it runs. The second value is the
-/// audit-safe remote line.
 pub fn shell(ssh: &Ssh, c: &Container) -> Result<(Command, String)> {
     let resolved = checked(vec![
         "exec".into(),
@@ -690,7 +606,6 @@ pub fn shell(ssh: &Ssh, c: &Container) -> Result<(Command, String)> {
     ))
 }
 
-/// The local opener for a URL: `open` on macOS, `xdg-open` elsewhere.
 pub fn opener(url: &str) -> Command {
     let mut cmd = Command::new(if cfg!(target_os = "macos") {
         "open"
@@ -714,9 +629,6 @@ mod tests {
         }
     }
 
-    /// Every daemon argv a verb builds is one the catalog routes to the
-    /// daemon; a route change would turn this red before it turned into
-    /// a forwarded guess.
     #[test]
     fn every_daemon_verb_routes_to_the_daemon_through_the_catalog() {
         let web = container("web", "running");
@@ -797,7 +709,6 @@ mod tests {
         let question = action.confirm.unwrap();
         assert!(question.contains("(5 of 19, 3.404GB)"), "{question}");
         assert!(question.contains("pulls or builds"), "{question}");
-        // Before the first `system df` there is nothing to quote.
         let question = prune_images(None).confirm.unwrap();
         assert!(
             question.starts_with("Delete every image no container uses?"),

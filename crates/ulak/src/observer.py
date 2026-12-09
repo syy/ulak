@@ -1,10 +1,4 @@
-"""Read-only Linux change feed. Policy is supplied by sync.rs as literal roots/prunes.
-
-Watch before listing children: files created during registration remain queued.
-Overflow, moved watches, unsupported files and inaccessible paths invalidate the
-index instead of certifying silence. A metadata audit also catches mmap writes
-and changes through hard links, which inotify(7) cannot reliably report.
-"""
+"""Read-only Linux change feed; sync.rs supplies the roots and prunes."""
 import ctypes
 import hashlib
 import json
@@ -61,7 +55,8 @@ def run():
                 raise ValueError("change queue overflow")
 
     def scan(directory, initial=False):
-        # IN_ONLYDIR|IN_DONT_FOLLOW refuse a symlink at registration.
+        # IN_ONLYDIR | IN_DONT_FOLLOW refuse a symlink at registration. Watch before listing:
+        # files created during registration stay queued.
         wd = libc.inotify_add_watch(fd, os.fsencode(directory), MASK | 0x01000000 | 0x02000000)
         if wd < 0:
             raise OSError(ctypes.get_errno(), "inotify_add_watch", directory)
@@ -82,8 +77,6 @@ def run():
                         enqueue(path)
                     known[path] = current
 
-    # Ancestors are watched too: replacing a footprint root invalidates the
-    # watch mapping, rather than leaving a live descriptor on a detached tree.
     scan(".", True)
     emit({"ready": True})
     audit_due = time.monotonic() + 60
@@ -118,9 +111,8 @@ def run():
                 elif name:
                     enqueue(path)
         now = time.monotonic()
+        # inotify cannot report mmap writes or changes through hard links; the stamp audit does.
         if now >= audit_due:
-            # Scanning is in this read-only helper; it cannot stall local
-            # writes on the separate persistent transfer channel.
             scan(".")
             for path in list(known):
                 if not os.path.lexists(path):
@@ -132,9 +124,6 @@ def run():
                 try:
                     before = os.stat(path, follow_symlinks=False)
                 except FileNotFoundError:
-                    # Reconcile restores a locally owned file; it never
-                    # interprets this notice as permission to delete locally.
-                    # A vanished editor/rsync temporary name was never indexed.
                     if known.pop(path, None) is not None:
                         emit({"path": path, "deleted": True})
                     continue

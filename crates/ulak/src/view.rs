@@ -1,27 +1,4 @@
 //! What the dashboard shows: one pure function from `App` to a frame.
-//!
-//! Nothing here decides anything. `draw` reads the state `app.rs` keeps
-//! and returns where it put the things a mouse can hit, so a click is
-//! interpreted by the same module that interprets a key. Rendering into
-//! ratatui's `TestBackend` is therefore enough to test a screen, and the
-//! snapshot tests at the bottom are the screens themselves.
-//!
-//! This file draws the frame: header, tabs, the lists, the status line
-//! and the footer. A detail screen (`panes.rs`), the preview under a list
-//! (`peek.rs`) and whatever floats over the screen (`popup.rs`) are
-//! drawn beside it, all from one palette (`theme.rs`) and one set of
-//! cell-width text rules (`cells.rs`).
-//!
-//! Layout, top to bottom: a header naming the project, the server and
-//! the link; tabs; the body; one status line (running work, or the newest
-//! notice); one line of the keys that apply to what is selected. Columns
-//! that do not fit are dropped from the least useful end rather than
-//! squeezed into unreadable stubs. A list that does not fit keeps its
-//! first items whole and accounts for the rest: a row's ports count them
-//! (`+3`) and `o` lists them all; the footer drops its last keys, never
-//! `?` or `q`, because help names every key; the header's server facts
-//! drop from the end too, never a warning (`header_facts`), because low
-//! disk is the one there worth acting on.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -78,8 +55,6 @@ pub fn draw(f: &mut Frame, app: &App) -> Hits {
     overlay(f, area, app, &mut hits);
     hits
 }
-
-// ─── header and tabs ────────────────────────────────────────────────
 
 fn header(f: &mut Frame, area: Rect, app: &App) {
     let mut left = vec![
@@ -151,9 +126,6 @@ fn header(f: &mut Frame, area: Rect, app: &App) {
     }
 }
 
-/// The server's facts at the header's right, each with whether it warns,
-/// fitted into `room` cells. The least useful go first, but never a
-/// warning: low disk is the one fact there worth acting on.
 pub fn header_facts(app: &App, room: usize) -> Vec<(String, bool)> {
     let mut facts: Vec<(String, bool)> = Vec::new();
     if let Some(info) = &app.info {
@@ -179,7 +151,6 @@ pub fn header_facts(app: &App, room: usize) -> Vec<(String, bool)> {
     {
         facts.remove(i);
     }
-    // Only the warning is left, and it does not fit: say less of it.
     if width(&facts) > room
         && let (Some(short), Some(last)) = (short, facts.last_mut())
     {
@@ -205,7 +176,6 @@ fn tab_bar(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     let mut spans = vec![Span::raw(" ")];
     let mut x = area.x + 1;
     for (i, tab) in TABS.iter().enumerate() {
-        // The Ulak tab is where the service's trouble is spelled out.
         let flagged = *tab == Tab::Project && app.local.service_problem.is_some();
         let label = match tab_count(app, *tab) {
             Some(n) => format!(" {} {} {n} ", i + 1, tab.title()),
@@ -241,8 +211,6 @@ fn tab_bar(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-// ─── the main lists ─────────────────────────────────────────────────
-
 fn main_body(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     if let Some(note) = blocking_note(app) {
         f.render_widget(
@@ -276,8 +244,6 @@ fn main_body(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     }
 }
 
-/// The whole-screen sentence when there is nothing to list yet, or the
-/// engine itself is the problem.
 fn blocking_note(app: &App) -> Option<Vec<Line<'static>>> {
     if app.tab == Tab::Project {
         return None;
@@ -336,9 +302,7 @@ fn blocking_note(app: &App) -> Option<Vec<Line<'static>>> {
     })
 }
 
-/// `docker system df` above the list, each row with the key that prunes
-/// it — and what that key takes, which for volumes is less than Docker's
-/// RECLAIMABLE: it counts named volumes too, and `P` keeps those.
+// What `P` takes for volumes is less than Docker's RECLAIMABLE, which counts named ones.
 fn usage_lines(app: &App) -> Vec<Line<'static>> {
     let rows: &[(&str, &str, &str)] = match app.tab {
         Tab::Images => &[
@@ -372,14 +336,11 @@ fn usage_lines(app: &App) -> Vec<Line<'static>> {
         .collect()
 }
 
-/// A column: header, width, and whether it is the one that stretches.
 struct Col {
     title: &'static str,
     width: usize,
 }
 
-/// Keep columns while they fit, least useful dropped first (the order of
-/// `cols` is the order they are given up in, from the end).
 fn fit_columns(total: usize, fixed: usize, flex_min: usize, cols: Vec<Col>) -> (usize, Vec<Col>) {
     let mut cols = cols;
     loop {
@@ -596,8 +557,6 @@ fn header_line(
     Line::styled(text, dim().add_modifier(Modifier::BOLD))
 }
 
-/// The first row to draw so the selection stays visible, kept between
-/// frames so the list does not jump while the cursor moves inside it.
 fn scroll_window(sel: &Sel, len: usize, height: usize) -> usize {
     if height == 0 {
         return 0;
@@ -614,7 +573,6 @@ fn scroll_window(sel: &Sel, len: usize, height: usize) -> usize {
     first
 }
 
-/// `room` is the cells left of the row once its title is drawn.
 pub(crate) fn group_summary(app: &App, group: &Group, room: usize) -> Vec<Span<'static>> {
     let members: Vec<&Container> = group.members.iter().map(|&i| &app.containers[i]).collect();
     let running = members.iter().filter(|c| c.running()).count();
@@ -674,7 +632,6 @@ pub(crate) fn group_summary(app: &App, group: &Group, room: usize) -> Vec<Span<'
     spans
 }
 
-/// As many `localhost:<port>` as fit in `room` cells; `o` lists them all.
 pub fn ports_fitting(ports: &[u32], room: usize) -> (String, usize) {
     let words: Vec<String> = ports.iter().map(|p| format!("localhost:{p}")).collect();
     words_fitting(&words, " ", room)
@@ -694,7 +651,6 @@ fn port_spans(ports: &[u32], room: usize) -> Vec<Span<'static>> {
     spans
 }
 
-/// The footer's word for `o`.
 fn port_word(key: PortKey) -> &'static str {
     match key {
         PortKey::Open(_) => "open",
@@ -752,8 +708,6 @@ fn container_row(
                         Span::styled(fit(&short_status(&c.status), *w), style)
                     }
                     "CPU" => match history.filter(|_| c.running()) {
-                        // An idle container's flat line is drawn quiet, so
-                        // the eye lands on the ones doing work.
                         Some(h) if h.cpu.iter().rev().take(6).all(|v| *v < 1.0) => {
                             Span::styled(fit(&cpu_cell(h), *w), dim())
                         }
@@ -789,7 +743,6 @@ fn container_row(
     }
 }
 
-/// `▁▂▅▃ 12.5%`: the last six samples beside the newest value.
 fn cpu_cell(h: &History) -> String {
     let recent: Vec<f64> = h.cpu.iter().rev().take(6).rev().copied().collect();
     format!("{} {:>5.1}%", spark(&recent, 5.0), h.last.cpu)
@@ -896,8 +849,6 @@ fn network_row(app: &App, row: Row, flex: usize, cols: &[(String, usize)]) -> Li
     Line::from(spans)
 }
 
-// ─── the Ulak tab ───────────────────────────────────────────────────
-
 fn project_tab(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     let [top, list] = Layout::vertical([Constraint::Length(4), Constraint::Fill(1)]).areas(area);
     let service_tone = if app.local.service_problem.is_some() {
@@ -949,8 +900,6 @@ fn project_tab(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
         let free = gib(d.free_kb.saturating_mul(1024));
         let total = gib(d.total_kb.saturating_mul(1024));
         if d.low() {
-            // A line of its own: at the end of the server's it is the
-            // first thing a window cuts.
             warning = Some(Line::from(vec![
                 Span::styled(" disk     ", bold()),
                 Span::styled(
@@ -1053,7 +1002,6 @@ fn stack_row(app: &App, row: Row, width: usize) -> Line<'static> {
     let mut detail: Vec<Span> = Vec::new();
     let mut synced = Vec::new();
     if live && let Some(st) = status {
-        // A stopped service's last word is history: its link is not up.
         if app.local.service_running {
             let tone = if st.connection == "up" { GOOD } else { BAD };
             detail.push(Span::styled(
@@ -1113,8 +1061,6 @@ fn stack_row(app: &App, row: Row, width: usize) -> Line<'static> {
     pad_line(spans, width)
 }
 
-// ─── status, keys, notices ──────────────────────────────────────────
-
 fn status_line(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     let running: Vec<&TaskView> = app.tasks.iter().filter(|t| t.running()).collect();
     let line = if let Some(t) = running.last() {
@@ -1138,9 +1084,6 @@ fn status_line(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     } else if let Some(t) = app.trouble.first() {
         Line::styled(format!(" ! {t}"), Style::new().fg(BUSY))
     } else if let (Some(problem), Some(how)) = (&app.local.service_problem, app.service_fix()) {
-        // On every tab, not just the Ulak one: without the service no
-        // port comes home, and the ports are what people look for. The
-        // fix it names is a button beside it.
         let button = service_button(how);
         let w = width_of(&button) as u16;
         let text = vec![Span::styled(format!(" ! {problem}"), Style::new().fg(BAD))];
@@ -1150,8 +1093,7 @@ fn status_line(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
         }
         let [left, right] =
             Layout::horizontal([Constraint::Fill(1), Constraint::Length(w + 1)]).areas(area);
-        // Under a dialog it is no button: a click there is outside the
-        // dialog, which closes it.
+        // Under a dialog it is no button: a click there closes the dialog.
         if app.overlay == Overlay::None {
             hits.keys
                 .push((Rect::new(right.x + 1, right.y, w, 1), "I".into()));
@@ -1168,8 +1110,6 @@ fn status_line(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     f.render_widget(Paragraph::new(line), area);
 }
 
-/// `I install it`, `I start it` or `I restart it`: the key that runs the
-/// fix every service problem names, saying what it does (`App::service_fix`).
 fn service_button(how: Install) -> Vec<Span<'static>> {
     vec![
         Span::styled("I", key_style()),
@@ -1200,9 +1140,7 @@ fn footer(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-/// The hints that fit in `width` cells. A row with more keys than room
-/// loses its last ones first: `?` and `q` stay, because they are how
-/// every other key is found and how to leave.
+// `?` and `q` stay: they are how every other key is found and how to leave.
 pub fn fitting(hints: Vec<(String, String)>, width: usize) -> Vec<(String, String)> {
     let cost = |(k, label): &(String, String)| k.width() + label.width() + 3;
     let kept = |k: &str| k == "?" || k == "q";
@@ -1224,7 +1162,6 @@ pub fn fitting(hints: Vec<(String, String)>, width: usize) -> Vec<(String, Strin
     out
 }
 
-/// The keys that do something for what is selected, most useful first.
 pub fn hints(app: &App) -> Vec<(String, String)> {
     let h = |k: &str, l: &str| (k.to_string(), l.to_string());
     match &app.overlay {
@@ -1380,10 +1317,8 @@ pub fn hints(app: &App) -> Vec<(String, String)> {
                 }
                 None => {}
             }
-            // The tab's own verb, which needs no row. `B` is named beside
-            // the build cache's numbers instead: one more hint here pushes
-            // `?` and `q` off a 100-column footer. A stack's `B` and `p`
-            // are left to help for the same reason.
+            // `B` is named beside the build cache instead: one more hint pushes `?` and `q` off a
+            // 100-column footer.
             if matches!(app.tab, Tab::Images | Tab::Volumes | Tab::Networks) {
                 out.push(h("P", "prune"));
             }
@@ -1404,8 +1339,6 @@ pub fn hints(app: &App) -> Vec<(String, String)> {
     }
     out
 }
-
-// ─── small helpers ──────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -1504,7 +1437,6 @@ mod tests {
         assert_eq!(cells, " q  leave now, killing what is left", "{text}");
     }
 
-    /// What `draw` registered, and the cells under one hit.
     fn drawn(a: &App, width: u16, height: u16) -> (Hits, Terminal<TestBackend>) {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         let mut hits = Hits::default();
@@ -1526,7 +1458,6 @@ mod tests {
             ports_fitting(&ports, 200),
             ("localhost:3000 localhost:8080 localhost:9090".into(), 0)
         );
-        // Two and their " +1" are 32 cells; a third would not fit.
         assert_eq!(
             ports_fitting(&ports, 32),
             ("localhost:3000 localhost:8080".into(), 1)
@@ -1554,10 +1485,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(keys(200), ["⏎", "e", "r", "/", "?", "q"]);
-        // " " + "⏎ logs  " + "e shell  " is 18, "? help  q quit  " 16.
         assert_eq!(keys(34), ["⏎", "e", "?", "q"]);
-        // "/ filter" would fit where "r restart" did not, but the row's
-        // keys keep their order: once one is dropped, so is the rest.
         assert_eq!(keys(44), ["⏎", "e", "?", "q"]);
         assert_eq!(keys(45), ["⏎", "e", "r", "?", "q"]);
     }
@@ -1604,9 +1532,6 @@ mod tests {
         );
     }
 
-    /// A port `[forward] remap` moved shows the server's number after the
-    /// service, in the ports list and on the stack's preview; the plain
-    /// ports beside it read exactly as before.
     #[test]
     fn a_remapped_port_names_the_server_port_it_reaches() {
         assert_eq!(forward_target("db", Some(5432)), "db:5432");
@@ -1653,10 +1578,6 @@ mod tests {
         );
     }
 
-    /// An extra port is offered by `o` like any other and reads
-    /// `server:<port>`, with no "no container" note since no service owns
-    /// it. A reverse tunnel shows on the stack's preview, server first,
-    /// and never in the `o` list: it points back at this machine.
     #[test]
     fn an_extra_port_opens_like_any_other_and_a_reverse_one_is_only_shown() {
         let mut a = app();
@@ -1741,7 +1662,6 @@ mod tests {
             "the rest of the row still fits: {line}"
         );
         assert!(narrow.lines().all(|l| l.width() <= 100), "{narrow}");
-        // `o` on that row lists them; the footer says so.
         assert!(
             hints(&a).contains(&("o".to_string(), "ports".to_string())),
             "{:?}",
@@ -1749,8 +1669,6 @@ mod tests {
         );
     }
 
-    /// A conflict the service holds is on the stack's preview, by name,
-    /// and a stack with none reads exactly as it did.
     #[test]
     fn a_stacks_preview_names_the_files_held_as_conflicts() {
         let mut a = app();
@@ -1838,7 +1756,6 @@ mod tests {
             BAD,
             "said as a fault"
         );
-        // Under a dialog it is no button: a click there closes the dialog.
         a.on_key(key('?'), Instant::now());
         let (hits, _) = drawn(&a, 100, 24);
         assert!(!hits.keys.iter().any(|(_, k)| k == "I"), "{:?}", hits.keys);
@@ -1859,7 +1776,6 @@ mod tests {
         ] {
             assert!(text.contains(section), "missing {section}:\n{text}");
         }
-        // Too short for one column and too narrow for two: it scrolls.
         let text = render(&a, 70, 24);
         assert!(
             text.contains("Everywhere") && !text.contains("Destructive"),
@@ -1879,7 +1795,6 @@ mod tests {
         );
         let text = render(&a, 70, 24);
         assert!(text.contains("Destructive"), "{text}");
-        // Wide and short: two columns, everything at once.
         let text = render(&a, 120, 30);
         assert!(
             text.contains("Everywhere") && text.contains("Destructive"),
@@ -1920,7 +1835,6 @@ mod tests {
         let top = text.lines().next().unwrap();
         assert!(top.contains("Docker 29.6.2"), "{top}");
         assert!(top.contains("⚠ low disk: 3.0 GiB free"), "{top}");
-        // A narrow header sheds the other facts first, never the warning.
         assert_eq!(
             header_facts(&low, 30),
             [("⚠ low disk: 3.0 GiB free".to_string(), true)]
@@ -1931,7 +1845,6 @@ mod tests {
         );
         let text = render(&low, 80, 24);
         assert!(text.lines().next().unwrap().contains("low disk"), "{text}");
-        // Narrower still, it says less rather than nothing.
         assert_eq!(
             header_facts(&low, 16),
             [("⚠ 3.0 GiB free".to_string(), true)]
@@ -1941,7 +1854,6 @@ mod tests {
             text.lines().next().unwrap().contains("⚠ 3.0 GiB free"),
             "{text}"
         );
-        // The Ulak tab says it too, with what it costs.
         let mut low = low;
         low.on_key(key('5'), Instant::now());
         let text = render(&low, 110, 24);
@@ -1973,8 +1885,6 @@ mod tests {
         assert!(text.contains("ERROR conflict on app.py"), "{text}");
         assert!(text.contains("L read again"), "{text}");
         assert!(!text.contains("v raw JSON"), "{text}");
-        // No log yet is the first run's answer, and its fix is the last
-        // thing it says: wrapped, never cut.
         let fx = a.on_key(key('L'), now);
         let [crate::app::Effect::ServiceLog { req }] = fx[..] else {
             panic!("{fx:?}");

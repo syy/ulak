@@ -1,53 +1,4 @@
-//! Last common content, separate from the ledger's deletion authority.
-//!
-//! Times cannot distinguish an unsent edit from container output after a
-//! restart. Only content observed equal on both ends advances this record.
-//! A copy that moved away from the recorded common content is a conflict,
-//! never an invitation to choose the other copy; only a person names one
-//! (`resolve::Resolve`), and even then this record learns the choice only
-//! once both ends are observed equal. Divergence with no record
-//! at all is held by a pull, and a push follows `[sync] no_history`
-//! (`may_push`; config.rs says why the default sends). Records belong to
-//! destination AND anchor, like receipts. Two records ride along that are
-//! not common content, and `may_push`/`may_pull` never read them: sends
-//! whose receipt was lost (`State::unconfirmed`), and files coming back
-//! because the server's edit won over a local deletion
-//! (`State::returning`). A `Record` is `#[serde(default)]`, so one written
-//! before a field existed reads that field as empty.
-//!
-//! A compact snapshot plus atomic numbered deltas avoids rewriting tens of
-//! thousands of digests on every save. Snapshot publication precedes
-//! retiring its deltas; sequence numbers make an interrupted compaction
-//! safe. The workspace lock serializes writers. Corrupt state fails closed
-//! instead of forgetting the common ancestor. This module neither selects
-//! paths nor authorizes deletion.
-//!
-//! Fingerprints are read here and on the server by baseline.py, one
-//! request per comparison. A full survey hands both ends a digest cache
-//! (hashcache.rs owns when a recorded digest may answer) and asks by
-//! difference: per-directory digests of the local fingerprints go up and
-//! only the directories that disagree come down, so a quiet restart
-//! receives almost nothing instead of a fingerprint for every file. A dry
-//! run's survey reads both caches and writes neither. The small
-//! post-transfer confirmations ask for a plain list, answered through the
-//! same caches under the same stamp rule. Only `remote` and `verdicts`
-//! pass no cache and hash every file they name; their callers (the warm
-//! path, deletion) ask about a few names. baseline.py refuses a python3
-//! older than 3.7 before it reads anything, so a failed comparison names
-//! that requirement.
-//!
-//! The deletion judgement asks with `verdicts`, and nothing else does. It
-//! answers every doomed row in one request (`Copies`): the server's copy,
-//! a structural verdict for a path the server restructured (a parent that
-//! is no longer a real directory, a leaf that is neither a regular file
-//! nor a symlink), or a hold for a row that cannot be read right now (a
-//! file changing while it is read, a permission refusal, any other error).
-//! baseline.py owns that classification; sync.rs owns what each verdict
-//! does to the claim. The request fails whole only when the helper does
-//! not answer it, which is an SSH failure like any other. Every other
-//! request fails whole on any unreadable name: a survey or a confirmation
-//! must not decide around a name it could not read, while a deletion
-//! must be able to leave one row alone and judge the rest.
+//! Last common content: advances only once both ends are observed equal.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -67,17 +18,8 @@ struct Record {
     version: u32,
     sequence: u64,
     entries: Contents,
-    /// Sends whose outcome is unknown: Some(content) ADDS one to the
-    /// name's set, None settles them all. A record without the field
-    /// reads it as empty (`#[serde(default)]`); its `entries` still settle
-    /// their names on replay.
     unconfirmed: Contents,
-    /// A snapshot's full sets, which `unconfirmed` cannot hold: added on
-    /// replay like its Some values.
     unconfirmed_sets: BTreeMap<String, Vec<String>>,
-    /// `State::returning`: true starts a name's return, false ends it. A
-    /// snapshot lists every name still returning; a record without the
-    /// field changes none.
     returning: BTreeMap<String, bool>,
 }
 
@@ -85,31 +27,11 @@ pub struct State {
     root: PathBuf,
     sequence: u64,
     pub entries: Contents,
-    /// Every content a channel exchange tried to put on the server under
-    /// a name without learning whether it landed — a SET, because a retry
-    /// whose receipt is lost again may be the one that arrived. It is NOT
-    /// common content: `may_push`/`may_pull` never see it, because nothing
-    /// proves both ends ever held it. It answers one question only, at
-    /// deletion time — is the server's copy one ulak sent
-    /// (`sync::never_landed`) — and any agreement recorded for the name
-    /// settles it.
+    /// Not common content. A set, because a retried send whose receipt is lost again
+    /// may be the one that landed.
     unconfirmed: BTreeMap<String, std::collections::BTreeSet<String>>,
-    /// Names whose claim `sync::retire_moved` retired so the server's edit
-    /// could come home. The pull that lands one claims it again
-    /// (`sync::claim_returned`), so a second local deletion is judged like
-    /// any other. Kept here rather than in memory because that pull is
-    /// often a later command's: a passthrough's `pull_back`, or the next
-    /// sync after an error. Like `unconfirmed`, never common content.
-    ///
-    /// A return ends when the name is claimed (by that landing or by any
-    /// push), when both ends are recorded without it (`record` with None,
-    /// as a confirmed removal is), when the server is seen without it (a
-    /// pull's listing, `sync::returns_the_server_lost`, or a deletion
-    /// notice in `sync::pull_changes`), or when a deletion judgement stops
-    /// tracking the name (`sync::retire_never_landed`,
-    /// `sync::retire_restructured`). A mark left behind would claim a
-    /// same-named file the server makes later, and a claim is a licence
-    /// to delete it.
+    /// Not common content. A mark left behind would claim a same-named file the server
+    /// makes later, and a claim is a licence to delete it.
     returning: std::collections::BTreeSet<String>,
 }
 
@@ -226,20 +148,16 @@ impl State {
         Ok(())
     }
 
-    /// Whether `path` is on its way back (`returning` above).
     pub fn returning(&self, path: &str) -> bool {
         self.returning.contains(path)
     }
 
-    /// Every name on its way back.
     pub fn returning_names(&self) -> std::collections::BTreeSet<String> {
         self.returning.clone()
     }
 
-    /// Start the return of names whose claim is about to be retired so the
-    /// server's copy can come home. Written BEFORE the claim is retired:
-    /// an interruption between the two leaves a mark on a claimed name,
-    /// which no landing reads, instead of a retired claim with no mark.
+    /// Written before the claim is retired: an interruption then leaves a mark on a
+    /// claimed name, never a retired claim with no mark.
     pub fn mark_returning(&mut self, names: &[String]) -> Result<()> {
         let started: BTreeMap<String, bool> = names
             .iter()
@@ -252,11 +170,7 @@ impl State {
         self.write(Contents::new(), Contents::new(), started)
     }
 
-    /// End the return of whichever of `names` is returning. Ledger rows
-    /// are accepted as they are; a name that is not UTF-8 was never marked.
     pub fn end_return<N: AsRef<[u8]>>(&mut self, names: impl IntoIterator<Item = N>) -> Result<()> {
-        // Every push hands over its whole claim, and nearly always
-        // nothing is returning.
         if self.returning.is_empty() {
             return Ok(());
         }
@@ -272,14 +186,10 @@ impl State {
         self.write(Contents::new(), Contents::new(), ended)
     }
 
-    /// Every content ulak tried to send under `path` without learning
-    /// whether it landed.
     pub fn unconfirmed(&self, path: &str) -> Option<&std::collections::BTreeSet<String>> {
         self.unconfirmed.get(path)
     }
 
-    /// Record sends before their outcome is known; each adds to its
-    /// name's set.
     pub fn record_unconfirmed(&mut self, sent: BTreeMap<String, String>) -> Result<()> {
         if sent.is_empty() {
             return Ok(());
@@ -291,7 +201,6 @@ impl State {
         )
     }
 
-    /// Forget unconfirmed sends the server has since answered for.
     pub fn settle(&mut self, names: &[String]) -> Result<()> {
         let settled: Contents = names
             .iter()
@@ -314,7 +223,6 @@ impl State {
             .filter(|p| self.unconfirmed.contains_key(*p))
             .map(|p| (p.clone(), None))
             .collect();
-        // Absent on both ends: nothing is left to come home.
         let ended: BTreeMap<String, bool> = entries
             .iter()
             .filter(|(p, v)| v.is_none() && self.returning.contains(*p))
@@ -346,6 +254,7 @@ impl State {
                 returning: self.returning.iter().map(|p| (p.clone(), true)).collect(),
             },
         )?;
+        // The snapshot is published before its deltas retire; sequence numbers cover a crash.
         for entry in std::fs::read_dir(&self.root)? {
             let path = entry?.path();
             if path
@@ -395,9 +304,6 @@ pub fn fingerprint(path: &Path) -> Result<Option<String>> {
     Ok(stamped(path)?.map(|(value, _)| value))
 }
 
-/// The fingerprint together with the stamp the read was verified against:
-/// what hashcache.rs may record, because that stamp is the one the bytes
-/// were proven stable under.
 pub fn stamped(path: &Path) -> Result<Option<(String, crate::selection::Stamp)>> {
     let before = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -440,9 +346,6 @@ pub fn stamped(path: &Path) -> Result<Option<(String, crate::selection::Stamp)>>
     Ok(Some((value, stamp)))
 }
 
-/// A synced directory's own fingerprint: its mode, or None when it is not
-/// a directory here. Directories are never recorded as common content;
-/// the survey compares them only to know which ones the push must name.
 pub fn directories(anchor: &Path, names: &[Vec<u8>]) -> Result<Contents> {
     names
         .iter()
@@ -469,9 +372,7 @@ pub fn local(anchor: &Path, names: &[Vec<u8>]) -> Result<Contents> {
         .collect()
 }
 
-/// The server's digest cache, beside the project like the stream's
-/// coordination files and never inside it, so it can neither travel nor
-/// collide with a project path.
+/// Beside the project, never inside it, so it can neither travel nor collide.
 pub fn remote_cache(project: &crate::config::Project) -> String {
     format!(
         "{}/.baseline/fingerprints.json",
@@ -488,35 +389,21 @@ pub fn remote(
     remote_run(remote_command(ssh, root, None), names, budget.remaining())
 }
 
-/// What the deletion judgement learned of the server's copies of the
-/// doomed rows, from baseline.py's verdict request. Every row asked about
-/// is in exactly one of the three.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct Copies {
-    /// The server's copy of each row it read; None where it has none.
     pub remote: Contents,
-    /// Rows whose path the server restructured, each with why: a parent
-    /// that is no longer a real directory, or a leaf that is neither a
-    /// regular file nor a symlink. No byte was read through such a path.
     pub structural: BTreeMap<String, String>,
-    /// Rows that cannot be read right now, each with why.
     pub held: BTreeMap<String, Held>,
 }
 
-/// Why a doomed row could not be read this time.
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(default)]
 pub struct Held {
     pub why: String,
-    /// The server refused the SSH user access: a file the server owns,
-    /// which `[sync] protect` is for.
     pub denied: bool,
 }
 
-/// The deletion judgement's one request: a verdict for every doomed row
-/// (`Copies`). It fails only when baseline.py does not answer, never
-/// because of one row.
 pub fn verdicts(
     ssh: &crate::ssh::Ssh,
     root: &str,
@@ -556,15 +443,12 @@ fn verdicts_run(
     Ok(copies)
 }
 
-/// The error every refused comparison gives, carrying the server's reason.
 fn refused(reason: &str) -> anyhow::Error {
     crate::ui::fail!("could not compare the server's content before sync: {reason}")
         .now("run ulak doctor, which checks SSH and the server's python3 (syncing needs Python 3.7 or later), then retry; neither copy is chosen on a failed comparison")
         .into_err()
 }
 
-/// `remote`, answered by baseline.py run here over `root`: the server's
-/// half of a comparison without a server.
 #[cfg(test)]
 pub(crate) fn local_remote(root: &Path, names: &[Vec<u8>]) -> Result<Contents> {
     remote_run(
@@ -574,15 +458,11 @@ pub(crate) fn local_remote(root: &Path, names: &[Vec<u8>]) -> Result<Contents> {
     )
 }
 
-/// `verdicts`, answered the same way as `local_remote`.
 #[cfg(test)]
 pub(crate) fn local_verdicts(root: &Path, names: &[String]) -> Result<Copies> {
     local_verdicts_after("", root, names)
 }
 
-/// `local_verdicts` with `prelude` run first in the same interpreter, so a
-/// test can change what the helper meets, such as a file that changes
-/// while it is read, at a moment no outside process could hit reliably.
 #[cfg(test)]
 pub(crate) fn local_verdicts_after(prelude: &str, root: &Path, names: &[String]) -> Result<Copies> {
     let mut command = crate::stream::python();
@@ -593,9 +473,6 @@ pub(crate) fn local_verdicts_after(prelude: &str, root: &Path, names: &[String])
     verdicts_run(command, names, std::time::Duration::from_secs(5))
 }
 
-/// A `local_verdicts_after` prelude under which every block baseline.py
-/// hashes from `path` appends a byte to it, so the file changes during
-/// the read as a file being written does.
 #[cfg(test)]
 pub(crate) fn rewritten_while_read(path: &Path) -> String {
     r#"
@@ -620,7 +497,6 @@ hashlib.sha256 = _Rewriting
     )
 }
 
-/// What a file must begin with for `rewritten_while_read` to rewrite it.
 #[cfg(test)]
 pub(crate) const REWRITTEN: &str = "rewritten:";
 
@@ -631,9 +507,7 @@ fn local_command(root: &Path) -> Command {
     command
 }
 
-/// One directory's digest, identical on both ends (baseline.py
-/// `digest_of`): SHA-256 over `name\0fingerprint\n` in the given order,
-/// `-` for a missing file.
+/// Must match baseline.py `digest_of` byte for byte.
 pub fn digest_of<'a>(pairs: impl IntoIterator<Item = (&'a str, Option<&'a String>)>) -> String {
     let mut hash = Sha256::new();
     for (name, fingerprint) in pairs {
@@ -645,10 +519,6 @@ pub fn digest_of<'a>(pairs: impl IntoIterator<Item = (&'a str, Option<&'a String
     format!("{:x}", hash.finalize())
 }
 
-/// The server's half of a full survey, answered by difference: only the
-/// directories whose digest of the client's fingerprints differs come
-/// back, with every name of that directory, plus directories whose mode
-/// differs. `Answer::merge` turns that into the full remote inventory.
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct Answer {
@@ -657,8 +527,6 @@ pub struct Answer {
 }
 
 impl Answer {
-    /// The remote fingerprint of every local name: the server's where it
-    /// answered, the local one where the digests agreed.
     pub fn merge(self, local: &Contents, local_dirs: &Contents) -> Result<(Contents, Contents)> {
         let mut remote = Contents::new();
         for (name, value) in local {
@@ -691,10 +559,6 @@ fn split(name: &str) -> (&str, &str) {
     name.rsplit_once('/').unwrap_or(("", name))
 }
 
-/// The full survey: every local fingerprint, grouped by directory with a
-/// digest each, so the server answers only where the two ends disagree.
-/// `read_only` lets the server's digest cache answer without writing it,
-/// for a preview that must leave the server as it found it.
 pub fn survey_in_background(
     ssh: &crate::ssh::Ssh,
     root: &str,
@@ -730,7 +594,6 @@ pub fn survey_in_background(
     })
 }
 
-/// The confirmation's request: a plain list of names, answered in full.
 pub fn remote_in_background(
     ssh: &crate::ssh::Ssh,
     root: &str,
@@ -781,7 +644,6 @@ fn remote_run(
     Ok(values)
 }
 
-/// Whether baseline.py answered; one answer for every request.
 fn answered(out: &crate::proc::Bounded) -> Result<()> {
     if !out.timed_out && out.status.success() {
         return Ok(());
@@ -789,10 +651,6 @@ fn answered(out: &crate::proc::Bounded) -> Result<()> {
     Err(refused(&reason(out)))
 }
 
-/// Why a request was not answered. The server's last stderr line rides
-/// along, because the causes read alike otherwise: baseline.py's own
-/// refusal of a python3 older than 3.7, an interpreter's traceback, or
-/// ssh's reason for not connecting.
 fn reason(out: &crate::proc::Bounded) -> String {
     if out.timed_out {
         return "the server did not answer in time".to_owned();
@@ -806,10 +664,6 @@ fn reason(out: &crate::proc::Bounded) -> String {
         .to_owned()
 }
 
-/// Missing remote content may be restored; a differing existing copy needs
-/// proof that it is still the common ancestor. Divergence with no ancestor
-/// on record follows `[sync] no_history`: sent, as before content records
-/// existed, or held — config.rs says why the default is to send.
 pub fn may_push(
     no_history: crate::config::NoHistory,
     base: Option<&String>,
@@ -838,9 +692,6 @@ pub fn equal(local: &Contents, remote: &Contents) -> Contents {
 pub(crate) mod tests {
     use super::*;
 
-    /// A lost receipt's send survives a restart and a compaction, stays
-    /// out of the common content the push and pull rules read, and is
-    /// settled by any agreement recorded for the name.
     #[test]
     fn an_unconfirmed_send_is_remembered_apart_until_something_settles_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -852,7 +703,6 @@ pub(crate) mod tests {
                 ("b.rs".to_string(), "f:420:bb".to_string()),
             ]))
             .unwrap();
-        // A retry of b.rs whose receipt is lost again adds to the set.
         state
             .record_unconfirmed(BTreeMap::from([(
                 "b.rs".to_string(),
@@ -873,7 +723,6 @@ pub(crate) mod tests {
             ["f:420:b2", "f:420:bb"],
             "both attempts survive a compaction"
         );
-        // Agreement on a.rs settles it, even when the record is unchanged.
         state
             .record(Contents::from([(
                 "a.rs".to_string(),
@@ -887,12 +736,6 @@ pub(crate) mod tests {
         assert_eq!(state.get("a.rs").map(String::as_str), Some("f:420:aa"));
     }
 
-    /// A file on its way back stays marked across a restart and a
-    /// compaction, because the pull that lands it is often a later
-    /// command's; kept in memory, the mark reached only `ulak sync`, and a
-    /// file spared under `ulak docker compose` came home unclaimed. It ends
-    /// only when told to, or when both ends are recorded without the file,
-    /// and never becomes common content.
     #[test]
     fn a_return_survives_a_restart_and_a_compaction_until_something_ends_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -921,7 +764,6 @@ pub(crate) mod tests {
                 ("c.rs".into(), None),
             ]))
             .unwrap();
-        // A delta written before the field existed carries no returns.
         let next = state.sequence + 1;
         std::fs::write(
             root.join(format!("{next:020}.json")),
@@ -942,8 +784,6 @@ pub(crate) mod tests {
         assert_eq!(state.get("e.rs").map(String::as_str), Some("f:420:e"));
     }
 
-    /// The server and client must agree on binary data, modes and symlink
-    /// bytes; a symlinked ancestor must not expose an unrelated directory.
     #[test]
     fn server_fingerprints_match_local_content_and_refuse_symlinked_parents() {
         let dir = tempfile::tempdir().unwrap();
@@ -1004,10 +844,6 @@ pub(crate) mod tests {
         assert_eq!(remote.len(), 3);
         assert_eq!(remote, local(dir.path(), &names).unwrap());
 
-        // The server's digest cache, under hashcache.rs's rule. A planted
-        // entry whose stamp matches and whose hashing moment lies past the
-        // slack is served without reading; a size change is a miss; a
-        // corrupt cache is an empty one. The file is private.
         let cache = dir.path().join("state/.baseline/fingerprints.json");
         let mut cached = std::process::Command::new("python3");
         cached
@@ -1059,10 +895,6 @@ pub(crate) mod tests {
         std::fs::write(&cache, b"{").unwrap();
         assert_eq!(ask(&mut cached), local(dir.path(), &names).unwrap());
 
-        // The survey by difference: a directory whose digest matches is
-        // absent from the answer; one that differs comes back whole; a
-        // directory's mode is answered only when it differs; and the same
-        // digest function runs on both ends.
         std::fs::create_dir_all(dir.path().join("same")).unwrap();
         std::fs::create_dir_all(dir.path().join("diff")).unwrap();
         std::fs::write(dir.path().join("same/a"), b"a").unwrap();
@@ -1138,11 +970,6 @@ pub(crate) mod tests {
         assert!(out.stdout.is_empty());
     }
 
-    /// A confirmation that asks about two names keeps the digests a full
-    /// survey recorded for every other name; a full survey drops only the
-    /// names its directories no longer hold. Measured: every list-mode
-    /// call rewrote the cache with just the names it asked about, so the
-    /// next restart re-hashed the whole server tree.
     #[test]
     fn a_partial_query_keeps_the_servers_digest_cache_and_a_survey_prunes_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -1193,8 +1020,6 @@ pub(crate) mod tests {
         run(serde_json::json!({"dirs": {"src": {"names": ["a", "b"], "digest": ""}}}));
         assert_eq!(cached(), ["src/a", "src/b"], "a surveyed directory prunes");
 
-        // A preview's survey reads the cache and leaves it as it was, even
-        // when the directory it surveys has changed since.
         let before = std::fs::read(&cache).unwrap();
         std::fs::write(dir.path().join("src/d"), b"d").unwrap();
         run(serde_json::json!({
@@ -1206,7 +1031,6 @@ pub(crate) mod tests {
             before,
             "a read-only survey wrote the cache"
         );
-        // Only `true` asks for it; anything else is an ordinary survey.
         run(serde_json::json!({
             "dirs": {"src": {"names": ["a", "b", "d"], "digest": ""}},
             "read_only": "yes",
@@ -1214,8 +1038,6 @@ pub(crate) mod tests {
         assert_eq!(cached(), ["src/a", "src/b", "src/d"]);
     }
 
-    /// Restart and clock order must not turn independent remote work into
-    /// permission to overwrite it, including unknown preexisting contents.
     #[test]
     fn only_the_unchanged_side_may_be_overwritten() {
         use crate::config::NoHistory::{Hold, Send};
@@ -1227,7 +1049,6 @@ pub(crate) mod tests {
             assert!(!may_pull(Some(&a), Some(&l), Some(&a)));
             assert!(!may_push(no_history, Some(&a), Some(&a), Some(&r)));
             assert!(may_pull(Some(&a), Some(&a), Some(&r)));
-            // A recorded ancestor keeps the conflict rule whatever the setting.
             assert!(!may_push(no_history, Some(&a), Some(&l), Some(&r)));
             for base in [None, Some(&a)] {
                 assert!(!may_pull(base, Some(&l), Some(&r)));
@@ -1235,15 +1056,11 @@ pub(crate) mod tests {
                 assert!(may_push(no_history, base, Some(&l), Some(&l)));
             }
         }
-        // No ancestor on record: the setting decides, and a copy gone from
-        // disk is never "sent".
         assert!(!may_push(Hold, None, Some(&l), Some(&r)));
         assert!(may_push(Send, None, Some(&l), Some(&r)));
         assert!(!may_push(Send, None, None, Some(&r)));
     }
 
-    /// An interrupted snapshot cleanup must not replay old deltas over a
-    /// newer common ancestor; truncated receipts must stop recovery.
     #[test]
     fn restart_replays_atomic_deltas_and_compaction_keeps_the_latest_content() {
         let dir = tempfile::tempdir().unwrap();
@@ -1272,12 +1089,6 @@ pub(crate) mod tests {
         assert!(State::read(dir.path().to_owned()).is_err());
     }
 
-    /// baseline.py needs Python 3.7 (`time.time_ns`). Before its own check
-    /// an older python3 failed inside the script, and the sync told a
-    /// server that had Python 3 to install Python 3. The refusal is one
-    /// stderr line naming the version found, the error carries that line
-    /// with the step that checks it, and the same script under 3.7
-    /// answers.
     #[test]
     fn an_old_python3_is_refused_by_version_and_the_error_says_what_to_run() {
         let dir = tempfile::tempdir().unwrap();
@@ -1320,17 +1131,6 @@ pub(crate) mod tests {
         assert_eq!(answer, local(dir.path(), &[b"a".to_vec()]).unwrap());
     }
 
-    /// The deletion judgement's request answers every doomed row in one
-    /// round trip, whatever the server did to it. baseline.py used to fail
-    /// the whole request on one row it could not read, so a single symlinked
-    /// parent sent the round to a one-by-one fallback that stopped every
-    /// sync past 64 rows, and every error, a file being written included,
-    /// was taken for a restructured path and untracked for good. A path the
-    /// server restructured is a structural verdict, and nothing under a
-    /// symlinked parent is read. A row that cannot be read right now is
-    /// held: a file that changes while it is read, and one the SSH user may
-    /// not read, which is marked as a permission refusal. The rest are read
-    /// as usual.
     #[test]
     fn each_doomed_row_gets_a_copy_a_structural_verdict_or_a_hold_in_one_request() {
         use std::os::unix::fs::PermissionsExt;
@@ -1422,7 +1222,6 @@ pub(crate) mod tests {
             "a byte was read through the symlinked parent"
         );
 
-        // Accepting: once the file is still, the same row is read.
         let calm = local_verdicts(root, &["busy".to_string()]).unwrap();
         assert!(calm.held.is_empty(), "{calm:?}");
         assert_eq!(
@@ -1431,11 +1230,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// The verdict request fails whole only when the helper does not
-    /// answer it: a missing project directory, ssh's own failure (255), a
-    /// missing python3 (127), a timeout, or an answer that leaves a row
-    /// out. Any of those is an SSH failure like any other and names the
-    /// server's reason; none of them is a verdict on a row.
     #[test]
     fn a_verdict_request_fails_whole_only_when_the_helper_does_not_answer() {
         let dir = tempfile::tempdir().unwrap();
@@ -1479,12 +1273,6 @@ pub(crate) mod tests {
         assert!(crate::ui::flatten(&error).contains("incomplete"));
     }
 
-    /// An interpreter compiles the whole script before running its first
-    /// line, so the version refusal is reached only if every line parses
-    /// on the interpreters it refuses. `SLACK_NS = 2_000_000_000` was a
-    /// SyntaxError before Python 3.6, so 3.5 never printed the reason.
-    /// The script travels as an argv word, and a non-ASCII byte there can
-    /// fail to decode on Python 3.6 or older under the C locale.
     #[test]
     fn baseline_py_parses_on_the_old_pythons_it_refuses() {
         let source = include_str!("baseline.py");
@@ -1502,9 +1290,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// The check above must see each construct on whichever python3 runs
-    /// it, CI's included. Without the token pass, 3.12 and later let an
-    /// f-string through and 3.9 lets `:=` and `/` through.
     #[test]
     fn the_old_syntax_check_names_each_construct_on_this_python3() {
         for (snippet, named) in [
@@ -1517,7 +1302,6 @@ pub(crate) mod tests {
             let out = newer_syntax_in(snippet);
             let said = String::from_utf8_lossy(&out.stdout);
             assert!(!out.status.success(), "{snippet:?} passed: {said}");
-            // 3.7 cannot parse `:=` or `/` at all, and says so instead.
             assert!(
                 said.contains(&format!("line 1: {named}"))
                     || said.contains("line 1: syntax this python3 cannot parse"),
@@ -1545,18 +1329,6 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    /// Names, with its line, syntax the pythons baseline.py refuses cannot
-    /// parse, and exits 1 if there is any; runs on any python3 from 3.7.
-    /// `ast.parse(source, feature_version=(3, 4))` alone depends on the
-    /// interpreter that runs it. Measured with `f"{1}"`, `(x := 1)` and
-    /// `def g(a, /)`: 3.9.6 rejects the f-string and accepts the other two;
-    /// 3.13.9 and 3.14.6 reject the other two and accept the f-string,
-    /// which entered the grammar in 3.12 (PEP 701), the python3 CI runs.
-    /// 3.7 has no `feature_version` at all. So f-strings, `:=` and
-    /// `1_000` are looked for by token, positional-only parameters in the
-    /// tree, and the parse still runs where it exists. Unpacking in
-    /// displays and calls (`{**a}`, 3.5) passes every version's parse and
-    /// is not looked for: it breaks only 3.4.
     const NEWER_SYNTAX: &str = r#"
 import ast, io, re, sys, tokenize
 source = sys.stdin.read()

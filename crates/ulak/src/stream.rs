@@ -1,53 +1,4 @@
-//! A persistent SSH channel for small regular files: replaces, creates,
-//! unlinks and reads that sync.rs selected.
-//!
-//! sync.rs alone selects paths, decides deletion and holds the workspace
-//! lock. This transport owns no ignore rule and chooses no path: every
-//! item is a leaf sync.rs named, guarded by the server copy sync.rs expects
-//! there, and the receipt says what changed, what the server lost and what
-//! was refused. A refused batch applied nothing. A read brings a small
-//! file's bytes home in the same exchange; `land` writes them only over a
-//! local copy that still carries the stamp sync.rs selected it under, or
-//! into a name that is still absent — rsync's `--existing` and
-//! `--ignore-existing`, decided at the instant of writing — through real
-//! directories held open from the anchor down (dirfd.rs), creating the
-//! ones the server made and never crossing a symlink, even one swapped in
-//! while the file lands. Measured: an rsync spawn is ~6 round trips and a
-//! fresh ssh session ~2, so a new file cost three of each; one exchange
-//! here is one round trip. Large files, new directories and every conflict
-//! still use rsync and the full survey; the one exception is a conflict a
-//! person settles for the server's copy (`resolve::take_theirs`), which comes
-//! home only through `land`, because rsync's `--update` would keep a newer
-//! local edit without a word. A file a save moves while it is
-//! read does not: rsync would upload whichever version it read, no record
-//! would name it, and every later sync would hold it as the server's edit.
-//! It waits for a later turn instead (`NotAdded::Moving`). The helper runs on
-//! the server's python3, which syncing needs anyway: the survey's
-//! baseline.py requires Python 3.7 or later. Nothing is installed and no
-//! daemon runs; the helper is sent on every connect and EOF ends it.
-//! Private coordination files live beside the project, under the
-//! workspace's private .stream/. They must not share rsync's partial
-//! directory: a project file named stream.lock could otherwise collide
-//! with the coordination lock.
-//!
-//! Each request is a bounded JSON header followed by exact-length raw bytes.
-//! One worker owns both pipes; callers wait on a channel with a shared Budget,
-//! never on pipe I/O. Timeout kills the SSH child, unblocking the worker.
-//! Receipts name the batch and the applied paths, and only their matching
-//! pre-read local observations may be acknowledged. A concurrent save remains
-//! different and is sent again. Unknown/partial receipts require rsync repair.
-//! Killing local SSH alone cannot revoke bytes already buffered remotely.
-//! fence() retires helper leases under the same remote lock as atomic replace;
-//! the round trip that prepares the workspace before every full push runs
-//! the same script, and failed-batch repair calls it directly, so rsync
-//! never writes behind a live lease.
-//! Production batches carry the server fingerprint sync.rs expects: the
-//! last common content on the warm path, the server copy as surveyed on a
-//! full reconcile, whose selection already applied the common record and
-//! `no_history` (`push_and_claim` says why the record there would refuse
-//! every no-history send). A differing destination is refused, even if its
-//! timestamp is older. A refused/uncertain batch must return to
-//! reconciliation, never blind repair.
+//! A persistent SSH channel for small regular files that sync.rs selected.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -84,12 +35,13 @@ finally:
  os.close(control)
 "#;
 
+// Beside the project, not in rsync's partial dir, where a project file could collide.
 fn control(workspace: &str) -> String {
     format!("{workspace}/.stream")
 }
 
-/// The one line that retires every helper lease, for the round trip that
-/// prepares a workspace (`workspace::ensure_workspace`) as much as for `fence`.
+/// Also run by `workspace::ensure_workspace`: killing local ssh cannot revoke bytes
+/// buffered remotely, so rsync must never write behind a live lease.
 pub fn fence_script(workspace: &str) -> String {
     let root = control(workspace);
     format!(
@@ -132,14 +84,11 @@ pub struct Batch {
     bytes: Vec<u8>,
 }
 
-/// Why `Batch::add` left a file out.
 #[derive(Debug, PartialEq, Eq)]
 pub enum NotAdded {
-    /// A save moved the regular file the stamp names, before or while it
-    /// was read. sync.rs sends it on a later turn, never through rsync.
+    /// Sent on a later turn, never through rsync, which would upload whichever version
+    /// it read.
     Moving,
-    /// Not a regular file, beyond the channel's limits, or unreadable:
-    /// rsync's.
     Unfit,
 }
 
@@ -155,10 +104,6 @@ impl Batch {
         self.entries.is_empty()
     }
 
-    /// The bytes sync.rs selected, read through one fd and compared to the
-    /// stamp it selected them under (see `prepare`). `create` names a leaf
-    /// the ledger does not claim yet; the helper refuses an existing one.
-    /// A file left out leaves nothing in the batch, which stays usable.
     pub fn add(
         &mut self,
         anchor: &Path,
@@ -170,8 +115,8 @@ impl Batch {
             return Err(NotAdded::Unfit);
         }
         let name = crate::invocation::anchor_rel(anchor, path).ok_or(NotAdded::Unfit)?;
-        // Before the stamp comparison: a symlink's stamp never matches the
-        // file `open` reaches through it, and is rsync's (`--links`).
+        // Before the stamp check: a symlink's stamp never matches the file it reaches,
+        // and symlinks are rsync's (`--links`).
         if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
             return Err(NotAdded::Unfit);
         }
@@ -220,8 +165,6 @@ impl Batch {
         Ok(())
     }
 
-    /// A small file the server holds that should come home: its bytes,
-    /// mode and mtime arrive with the receipt.
     pub fn read(&mut self, name: String) -> Option<()> {
         if self.entries.len() >= 64 {
             return None;
@@ -239,9 +182,6 @@ impl Batch {
         Some(())
     }
 
-    /// A ledger row the server should lose, but only while its copy is
-    /// still `expected` — the content both ends last agreed on. sync.rs
-    /// passes None for a row without one, and the helper refuses it.
     pub fn unlink(&mut self, name: String, expected: Option<String>) -> Option<()> {
         if self.entries.len() >= 64 {
             return None;
@@ -259,10 +199,6 @@ impl Batch {
         Some(())
     }
 
-    /// Guard every replace with the server content the caller expects
-    /// (the module header says which, per path). An unlink carries its own
-    /// expectation from the caller and a create has none: the helper
-    /// refuses an existing name outright.
     pub fn guard(&mut self, common: &crate::baseline::Contents) {
         for entry in self.entries.iter_mut().filter(|e| e.op == "replace") {
             entry.guarded = true;
@@ -270,8 +206,6 @@ impl Batch {
         }
     }
 
-    /// What the common-content record may learn from a full receipt: the
-    /// bytes of every replace and create, and no content for an unlink.
     pub fn contents(&self) -> crate::baseline::Contents {
         self.entries
             .iter()
@@ -285,7 +219,6 @@ impl Batch {
             .collect()
     }
 
-    /// The names of the leaves this batch would put on the server.
     pub fn written(&self) -> Vec<Vec<u8>> {
         self.entries
             .iter()
@@ -295,25 +228,17 @@ impl Batch {
     }
 }
 
-/// A small file read from the server, exactly as the helper saw it.
 pub struct Pulled {
     pub path: String,
     pub mode: u32,
     pub modified: (i64, i64),
     pub content: String,
     pub bytes: Vec<u8>,
-    /// The modes of the server's directories above it, from the anchor
-    /// down: `land` gives a directory it creates its server's mode.
     pub parents: Vec<u32>,
 }
 
-/// The directories one `land` created, set to the server's modes when it
-/// returns, however it returns. Not as each is made: a mode without the
-/// owner's write would block the staging directory and the file below it.
-/// With this machine's umask instead, a directory a container made 0777
-/// differed from the server's, and the next push tried to change root's
-/// directory as a non-root SSH user: every sync failed. A mode that can't
-/// be set keeps the umask's.
+// Modes are set when `land` returns, not as each directory is made: a mode without
+// owner write would block the staging directory and the file below.
 struct ServerModes(Vec<(crate::dirfd::Dir, u32)>);
 
 impl Drop for ServerModes {
@@ -324,13 +249,8 @@ impl Drop for ServerModes {
     }
 }
 
-/// Write a pulled file into the workspace under the guard the caller
-/// names: `expected` is the stamp the local copy must still carry (the
-/// one sync.rs selected it under), or None for a name that must still be
-/// absent. Either failing leaves the tree untouched and returns None — a
-/// save landed meanwhile, or the file appeared — and the next notice
-/// decides again. Bytes go through rsync's staging directory and land by
-/// rename or, for a new name, by a link that refuses an existing one.
+/// Lands only over the stamp sync.rs selected (`expected`) or into a still-absent
+/// name; otherwise leaves the tree untouched and returns None.
 pub fn land(anchor: &Path, pulled: &Pulled, expected: Option<&Stamp>) -> Result<Option<Stamp>> {
     use crate::dirfd::{Dir, Entry};
     if crate::baseline::regular(&pulled.bytes, pulled.mode) != pulled.content {
@@ -350,8 +270,7 @@ pub fn land(anchor: &Path, pulled: &Pulled, expected: Option<&Stamp>) -> Result<
         ui::warn(&format!("sync: {} not brought home — {why}", pulled.path));
         Ok(None)
     };
-    // Held open from the anchor down (see dirfd.rs): the directory checked
-    // is the directory written, whatever is renamed meanwhile.
+    // Held open from the anchor down (dirfd.rs): the directory checked is the one written.
     let mut parent = match Dir::open(anchor) {
         Ok(dir) => dir,
         Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) => {
@@ -422,8 +341,7 @@ pub fn land(anchor: &Path, pulled: &Pulled, expected: Option<&Stamp>) -> Result<
     Ok(stamp(&parent)?.flatten())
 }
 
-/// What one exchange did on the server, by name. `refused` non-empty means
-/// nothing at all was applied.
+/// `refused` non-empty means nothing at all was applied.
 #[derive(Default)]
 pub struct Applied {
     pub changed: Vec<String>,
@@ -432,13 +350,8 @@ pub struct Applied {
     pub pulled: Vec<Pulled>,
 }
 
-/// Read through one fd and compare its identity/times before and after.
-/// Opening a replaced symlink cannot send its target: the fd must have the
-/// regular inode that sync.rs selected before any bytes are read.
-///
-/// The batch, or None when a file is rsync's, beside the files a save
-/// moved as they were read, which are left out either way. Reading goes on
-/// past an unfit file, so a moving one is not handed to rsync with it.
+/// The fd must hold the regular inode sync.rs selected before any byte is read, so a
+/// swapped-in symlink can never send its target.
 pub fn prepare(anchor: &Path, changed: &BTreeMap<PathBuf, Stamp>) -> (Option<Batch>, Vec<PathBuf>) {
     let mut moving = Vec::new();
     if changed.is_empty() || changed.len() > 64 {
@@ -512,7 +425,6 @@ pub struct Client {
     next: u64,
 }
 
-/// The receipt line, then exactly the bytes its reads announce.
 fn receipt(reader: &mut impl BufRead) -> std::io::Result<(Receipt, Vec<u8>)> {
     let mut line = Vec::new();
     reader
@@ -677,9 +589,6 @@ fn transport_error(detail: &str) -> anyhow::Error {
         .into_err()
 }
 
-/// The real helper serving a local directory as if it were the server's
-/// project, for tests in this module and in sync.rs that need the
-/// protocol's actual answers rather than a stand-in.
 #[cfg(test)]
 pub(crate) fn local_helper(root: &Path) -> Client {
     let mut command = python();
@@ -695,8 +604,6 @@ pub(crate) fn local_helper(root: &Path) -> Client {
     .unwrap()
 }
 
-/// The real helper, except that it exits after applying a batch and
-/// before answering: the receipt a lost connection would lose.
 #[cfg(test)]
 pub(crate) fn local_helper_losing_receipts(root: &Path) -> Client {
     let reply = "    reply({\"version\": 1, \"id\": request[\"id\"]";
@@ -719,9 +626,6 @@ pub(crate) fn local_helper_losing_receipts(root: &Path) -> Client {
     .unwrap()
 }
 
-/// The interpreter every helper test spawns (stream.py here, baseline.py
-/// in baseline.rs and hashcache.rs), asserted present by name so a machine
-/// without it fails red instead of skipping.
 #[cfg(test)]
 pub(crate) fn python() -> Command {
     static AVAILABLE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
@@ -757,8 +661,6 @@ mod tests {
         batch.unwrap()
     }
 
-    /// A delayed local save must not erase server output written since the
-    /// common ancestor, even when the old and new payload sizes are equal.
     #[test]
     fn guarded_batches_preserve_remote_edits_and_accept_an_unchanged_ancestor() {
         for remote_changed in [false, true] {
@@ -786,8 +688,6 @@ mod tests {
         }
     }
 
-    /// The receipt must follow complete bytes, mode and nanosecond times;
-    /// repeating identical content must not replace the inode or emit an echo.
     #[test]
     fn repeated_writes_preserve_exact_bytes_and_do_not_replace_unchanged_files() {
         let local = tempfile::tempdir().unwrap();
@@ -851,8 +751,6 @@ mod tests {
         );
     }
 
-    /// A replaced parent or leaf must not redirect bytes into server-owned
-    /// storage. Missing destinations go back through the ordinary sync path.
     #[test]
     fn missing_files_and_symlinked_parents_or_leaves_are_never_written() {
         for scenario in ["missing", "parent", "leaf", "staging"] {
@@ -878,9 +776,6 @@ mod tests {
                 batch(local.path(), &["dir/file"]),
                 &Budget::new(Duration::from_secs(3)),
             );
-            // A missing or non-regular destination is refused by name and
-            // the channel lives on; a symlinked parent or staging directory
-            // is a protocol failure that ends it.
             match scenario {
                 "missing" | "leaf" => {
                     let applied = outcome.unwrap_or_else(|e| panic!("{scenario}: {e}"));
@@ -905,11 +800,6 @@ mod tests {
         }
     }
 
-    /// Cache observations are not permission to read a replaced inode or
-    /// allocate a huge file, so neither is streamed. The replaced inode
-    /// waits for a turn that observes it again, because rsync would upload
-    /// whichever version it read; the huge file takes the checksum rsync
-    /// path.
     #[test]
     fn changed_observations_and_large_files_are_not_streamed() {
         let local = tempfile::tempdir().unwrap();
@@ -927,9 +817,6 @@ mod tests {
         assert!(moving.is_empty());
     }
 
-    /// A save that moved one file leaves nothing of it in the batch, and
-    /// the files around it are still read: an unfit one hands the batch
-    /// to rsync, the moving one is kept out of that too.
     #[test]
     fn a_moving_file_is_left_out_whichever_way_the_rest_goes() {
         let local = tempfile::tempdir().unwrap();
@@ -948,7 +835,6 @@ mod tests {
         assert_eq!(batch.bytes, b"b as observed", "nothing of a in the batch");
         assert_eq!(batch.written(), [b"b".to_vec()]);
 
-        // `big` sorts first, so `c` is read after the batch is already rsync's.
         let big = local.path().join("big");
         File::create(&big).unwrap().set_len(MAX_FILE + 1).unwrap();
         let (c, c_stamp) = stamped("c", b"c before");
@@ -962,9 +848,6 @@ mod tests {
         assert_eq!(moving, [c], "c is not");
     }
 
-    /// A symlink is rsync's (`--links`), not a file that moved: its stamp
-    /// never matches the file `open` reaches through it, and taking that
-    /// for a save in progress would wait for it forever.
     #[test]
     fn a_symlink_is_unfit_not_moving() {
         let local = tempfile::tempdir().unwrap();
@@ -980,8 +863,6 @@ mod tests {
         assert!(batch.is_empty());
     }
 
-    /// Losing an ACK does not prove the remote worker stopped. Revocation
-    /// must reject its next buffered write before rsync repairs the files.
     #[test]
     fn a_revoked_channel_cannot_overwrite_a_newer_repair() {
         let local = tempfile::tempdir().unwrap();
@@ -1017,8 +898,6 @@ mod tests {
         );
     }
 
-    /// A save after capture belongs to the next batch; an ACK must not make
-    /// the later local bytes look like the snapshot that actually travelled.
     #[test]
     fn a_save_after_capture_remains_distinct_from_the_transferred_snapshot() {
         let local = tempfile::tempdir().unwrap();
@@ -1047,11 +926,6 @@ mod tests {
         );
     }
 
-    /// A create lands only under an existing parent and never over an
-    /// existing name; an unlink removes only the content both ends last
-    /// agreed on and reports an absent name as already lost. One refusal
-    /// applies NOTHING in its batch — the sibling replace is left alone —
-    /// because sync.rs claims and retires on the receipt as a whole.
     #[test]
     fn creates_and_unlinks_apply_only_when_every_item_still_matches() {
         let local = tempfile::tempdir().unwrap();
@@ -1074,8 +948,6 @@ mod tests {
         let mut client = helper(remote.path());
         let budget = || Budget::new(Duration::from_secs(3));
 
-        // The accepting case: a create, a guarded replace, an unlink of the
-        // common content and an unlink of a name already gone, in one batch.
         let mut batch = Batch::new();
         batch
             .add(
@@ -1126,9 +998,6 @@ mod tests {
         assert!(!remote.path().join("dir/old.rs").exists());
         assert!(!remote.path().join("dir/.ulak-partial").exists());
 
-        // A create over a name already holding the same bytes is the
-        // claim of server output that came home: applied as a replace,
-        // never refused. Different bytes under that name are a conflict.
         std::fs::write(local.path().join("dir/home.rs"), "generated").unwrap();
         std::fs::write(remote.path().join("dir/home.rs"), "generated").unwrap();
         let mut batch = Batch::new();
@@ -1152,9 +1021,6 @@ mod tests {
         );
         assert_eq!((a.mtime(), a.mtime_nsec()), (b.mtime(), b.mtime_nsec()));
 
-        // Refusals, each with the sibling replace that must NOT land:
-        // creating over server work, unlinking server work, unlinking with
-        // no known ancestor, and creating under a parent the server lost.
         std::fs::write(local.path().join("dir/busy.rs"), "mine").unwrap();
         std::fs::write(local.path().join("dir/kept.rs"), "edited again").unwrap();
         let edited = crate::baseline::fingerprint(&remote.path().join("dir/kept.rs")).unwrap();
@@ -1231,10 +1097,6 @@ mod tests {
         assert!(!remote.path().join("lost").exists());
     }
 
-    /// A read brings back exactly the bytes, mode and mtime the server holds,
-    /// and `land` writes them only over the stamp the caller named or into
-    /// a name still absent: a save that landed meanwhile, or a file that
-    /// appeared, is never overwritten. A missing file refuses the batch.
     #[test]
     fn reads_come_home_only_over_the_stamp_they_were_selected_under() {
         let local = tempfile::tempdir().unwrap();
@@ -1270,7 +1132,6 @@ mod tests {
             crate::baseline::regular(b"generated", 0o640)
         );
 
-        // A new name lands by link; landing it twice refuses the second.
         let stamp = land(local.path(), generated, None)
             .unwrap()
             .expect("absent name lands");
@@ -1284,7 +1145,6 @@ mod tests {
         assert_eq!(Stamp::read(&local.path().join("out/gen.rs")), Some(stamp));
         assert!(land(local.path(), generated, None).unwrap().is_none());
 
-        // An existing file lands only over the stamp it was selected under.
         let log = applied
             .pulled
             .iter()
@@ -1312,11 +1172,6 @@ mod tests {
         assert!(applied.pulled.is_empty());
     }
 
-    /// Reads whose total passes the batch limit are refused as rsync's,
-    /// not sent: the client rejects a receipt over the limit outright,
-    /// which closed the channel and forced a full reconcile on every
-    /// service tick for nine near-1 MiB server files. The two ends read
-    /// one limit, pinned here.
     #[test]
     fn reads_past_the_batch_limit_are_refused_as_rsyncs_not_sent() {
         assert!(HELPER.contains("MAX_FILE = 1024 * 1024"));
@@ -1342,7 +1197,6 @@ mod tests {
             [("f8".to_string(), "needs rsync".to_string())]
         );
 
-        // The accepting half: eight at the limit come home in one exchange.
         let mut batch = Batch::new();
         for i in 0..8 {
             batch.read(format!("f{i}")).unwrap();
@@ -1354,9 +1208,6 @@ mod tests {
         assert_eq!(applied.pulled.len(), 8);
     }
 
-    /// A directory a pull creates takes the server's mode, as rsync gave
-    /// it, and one already here keeps its own. A mode without the owner's
-    /// write still lets the file land below it.
     #[test]
     fn a_directory_a_pull_creates_takes_the_servers_mode() {
         use std::os::unix::fs::PermissionsExt;
@@ -1409,12 +1260,6 @@ mod tests {
         set(&sealed, 0o755);
     }
 
-    /// Landing goes through real directories only. A directory the server
-    /// made is created here; a symlinked parent — the walk never follows
-    /// one — is refused and nothing is written outside the workspace; a
-    /// staging path that is not a directory refuses too. Measured: a
-    /// `generated` symlink to another directory received the bytes, and a
-    /// missing `generated/` aborted the whole pull.
     #[test]
     fn a_pull_lands_through_real_directories_only_and_creates_the_servers() {
         let local = tempfile::tempdir().unwrap();
@@ -1427,7 +1272,6 @@ mod tests {
             bytes: b"server generated code".to_vec(),
             parents: Vec::new(),
         };
-        // The server made `generated/`; this machine lacks it.
         assert!(
             land(local.path(), &pulled("generated/new.rs"), None)
                 .unwrap()
@@ -1439,7 +1283,6 @@ mod tests {
         );
         assert!(!local.path().join("generated/.ulak-partial").exists());
 
-        // A symlinked parent: refused, and the target directory untouched.
         symlink(outside.path(), local.path().join("linked")).unwrap();
         assert!(
             land(local.path(), &pulled("linked/new.rs"), None)
@@ -1448,7 +1291,6 @@ mod tests {
         );
         assert!(!outside.path().join("new.rs").exists());
 
-        // A staging path that is a symlink beside the target: refused too.
         std::fs::create_dir(local.path().join("plain")).unwrap();
         symlink(outside.path(), local.path().join("plain/.ulak-partial")).unwrap();
         assert!(
@@ -1459,8 +1301,6 @@ mod tests {
         assert!(!outside.path().join("new.rs").exists());
         assert!(std::fs::read_dir(outside.path()).unwrap().next().is_none());
 
-        // A project directory swapped for a symlink after it was chosen:
-        // nothing lands through it.
         let base = tempfile::tempdir().unwrap();
         let anchor = base.path().join("project");
         symlink(outside.path(), &anchor).unwrap();
@@ -1471,13 +1311,10 @@ mod tests {
         );
         assert!(!outside.path().join("generated.rs").exists());
 
-        // A path that leaves the workspace never lands anywhere.
         assert!(land(local.path(), &pulled("../escape.rs"), None).is_err());
         assert!(!local.path().parent().unwrap().join("escape.rs").exists());
     }
 
-    /// Swaps two names atomically, so a directory and a symlink trade
-    /// places with no instant where either is missing.
     #[cfg(target_os = "macos")]
     fn swap(a: &std::ffi::CStr, b: &std::ffi::CStr) -> std::io::Result<()> {
         // SAFETY: two valid NUL-terminated paths.
@@ -1504,11 +1341,6 @@ mod tests {
         }
     }
 
-    /// A parent swapped for a symlink WHILE a pull lands never receives
-    /// the bytes outside the workspace: `land` holds each directory open
-    /// instead of re-resolving its path. Measured against the pathname
-    /// version: a swap every 150 µs put `file-120.rs` outside within the
-    /// first few hundred lands.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn a_parent_swapped_for_a_symlink_mid_landing_never_leaks_the_bytes() {
@@ -1553,7 +1385,6 @@ mod tests {
         }
         running.store(false, Ordering::Relaxed);
         changer.join().unwrap();
-        // Both halves must have happened, or the race was never run.
         assert!(
             swaps.load(Ordering::Relaxed) > 100,
             "the parent was hardly swapped"
@@ -1580,8 +1411,6 @@ mod tests {
         );
     }
 
-    /// An incomplete sender or silent helper cannot hold the workspace lock
-    /// forever. The same deadline covers writing and receipt collection.
     #[test]
     fn a_silent_helper_is_killed_at_the_exchange_deadline() {
         let mut command = python();

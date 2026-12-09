@@ -1,17 +1,3 @@
-//! The explicit Docker tree without any Compose file: direct build owns
-//! its context, while daemon-only commands need only the configured host.
-//!
-//! What used to stand here as well was an eighteen-command carousel —
-//! volume create/inspect/ls/rm, network create/inspect/rm,
-//! ps/inspect/stop/rm/rmi — proving over and over that argv reaches the
-//! far side. `docker info` proves that in one round trip, and
-//! `catalog.rs` pins every one of those routings statically, so the
-//! carousel cost a third of this binary's runtime to re-state what a
-//! unit test already owns. Its place is taken by the sequence nothing
-//! anywhere covered: a build and a narrow `run` sharing one workspace,
-//! and a locally deleted file that has to leave the server without being
-//! carried home again.
-
 mod common;
 
 use common::{TestServer, Workspace};
@@ -30,9 +16,6 @@ impl Drop for RemoteImage<'_> {
     }
 }
 
-/// A workspace with no Compose file in it, wired to the server through
-/// `ulak init` — which is itself the first claim: a Compose-free project
-/// is a workspace ulak accepts.
 fn compose_free_workspace(server: &TestServer) -> Workspace {
     let ws = Workspace::new();
     std::fs::remove_file(ws.project.join("compose.yaml")).unwrap();
@@ -58,8 +41,6 @@ fn a_compose_free_project_is_a_workspace_and_its_build_lands_remotely() {
     let ws = Workspace::new();
     std::fs::remove_file(ws.project.join("compose.yaml")).unwrap();
 
-    // Before init there is no host, and the guidance has to say so
-    // rather than stack-trace at a daemon nobody named.
     ws.ulak(&server)
         .args(["docker", "network", "ls"])
         .assert()
@@ -87,8 +68,6 @@ fn a_compose_free_project_is_a_workspace_and_its_build_lands_remotely() {
         .success()
         .stdout(predicates::str::contains("Compose is optional"));
 
-    // One forwarding proof, and the cheapest one there is: the answer
-    // can only have come from a daemon, and it is not this machine's.
     let info = ws
         .ulak(&server)
         .args(["docker", "info", "--format", "{{.ServerVersion}}"])
@@ -130,9 +109,8 @@ fn a_compose_free_project_is_a_workspace_and_its_build_lands_remotely() {
             .success(),
         "the image was not built on the remote daemon"
     );
-    // The other half of that claim: the build left this machine. The
-    // fixture's daemon lives in its own container, so the image being
-    // here would mean it never travelled.
+    // The fixture's daemon lives in its own container: the image being here would mean
+    // the build never travelled.
     assert!(
         !std::process::Command::new("docker")
             .args(["image", "inspect", &image])
@@ -147,25 +125,6 @@ fn a_compose_free_project_is_a_workspace_and_its_build_lands_remotely() {
     ws.forget_on_server(&server);
 }
 
-/// The sequence the ledger rewrite exists for, and the one no test drove
-/// end to end: build the whole context, then run something that names a
-/// SLIVER of it, then delete a file and build again.
-///
-/// Two silent failures live in that sequence, and only real hashing and
-/// a real rsync can reach either. If the build and the run do not land
-/// on the same workspace_id, the run's narrow footprint is a workspace
-/// of its own and the build's tree is stranded on the server with
-/// nothing left that can ever delete it. And if the narrow run's walk —
-/// which sees `app/` and nothing else — is allowed to decide what is
-/// doomed, everything outside `app/` is deleted from under a build that
-/// is still using it. Both end with the user's files in the wrong state
-/// and the command exiting 0.
-///
-/// The last leg is the other direction of the same hole: `pull_back`
-/// runs with `--ignore-existing`, so a file the user has just deleted is
-/// missing here and present there — exactly the shape rsync CREATES.
-/// A deletion that comes back is a deletion that cannot be repeated,
-/// because the next walk sees the file and claims it all over again.
 #[test]
 fn a_build_and_a_narrow_run_keep_one_ledger_over_one_workspace() {
     let Some(server) = TestServer::shared() else {
@@ -185,8 +144,6 @@ fn a_build_and_a_narrow_run_keep_one_ledger_over_one_workspace() {
         "FROM alpine:3.20\nCOPY app/keep.txt /keep.txt\n",
     );
     ws.write("app/keep.txt", "APP-KEEP\n");
-    // Outside the run's footprint on purpose: this is the file the two
-    // commands have to agree about.
     ws.write("doomed.txt", "DOOMED\n");
 
     let out = ws
@@ -207,24 +164,15 @@ fn a_build_and_a_narrow_run_keep_one_ledger_over_one_workspace() {
         "the build context never reached the workspace, so nothing below can mean anything"
     );
 
-    // What a container writes into a bind mount looks exactly like a
-    // file the user deleted, and only the ledger tells them apart. This
-    // one is written straight into the workspace so that nothing here
-    // ever claimed it — it must outlive every deletion below, or the
-    // "gone" assertions are just proof that ulak deletes everything.
+    // Written straight into the workspace so nothing claimed it; it must survive every
+    // deletion below, or the "gone" assertions only prove ulak deletes everything.
     server.ssh(&format!(
         "printf 'MADE-ON-THE-SERVER\\n' > {remote_root}/proj/server-only.txt"
     ));
 
-    // Written after the build and outside `app/`: if the run below is
-    // really the narrow route, this never travels. Without that the
-    // "doomed.txt survived the run" assertion would be satisfied by a
-    // run that simply syncs the whole tree.
+    // Written after the build and outside `app/`, so only a whole-tree sync could carry it.
     ws.write("outside-the-run.txt", "NOT-THE-RUNS-BUSINESS\n");
 
-    // A run that names a sliver of the same tree. `--rm` and a read-only
-    // mount: what is under test is which workspace it lands in, not what
-    // the container does.
     let out = ws
         .ulak(&server)
         .args(["docker", "run", "--rm", "-v", "./app:/app:ro", &image])
@@ -259,7 +207,6 @@ fn a_build_and_a_narrow_run_keep_one_ledger_over_one_workspace() {
          this scenario is about and the assertion above proves nothing"
     );
 
-    // The deletion, made the way a user makes one.
     std::fs::remove_file(ws.project.join("doomed.txt")).unwrap();
     let out = ws
         .ulak(&server)
@@ -288,9 +235,6 @@ fn a_build_and_a_narrow_run_keep_one_ledger_over_one_workspace() {
          ledger is not deciding this, the walk is"
     );
 
-    // And once more through the narrow route, because that is the leg
-    // that pulls with `--ignore-existing` and the one where a
-    // resurrection would land.
     ws.ulak(&server)
         .args(["docker", "run", "--rm", "-v", "./app:/app:ro", &image])
         .args(["cat", "/app/keep.txt"])
@@ -304,28 +248,6 @@ fn a_build_and_a_narrow_run_keep_one_ledger_over_one_workspace() {
     ws.forget_on_server(&server);
 }
 
-/// The same workspace, driven by two commands that anchor differently.
-///
-/// `build_anchor` climbs to the common ancestor of the workspace root,
-/// the context and the Dockerfile, so a Dockerfile kept beside the
-/// project — the shape every monorepo has — anchors the build ABOVE the
-/// root. `run`, `create` and `bake` always anchor AT the root. Nothing
-/// separates the two: `into_project` leaves `compose_files` empty, so
-/// both hash the root and land on one workspace id, one remote
-/// directory, one manifest and one ledger.
-///
-/// `ensure_workspace` then reads the manifest, sees an anchor that is
-/// not the one it is holding, and answers the only way it knows: `rm
-/// -rf` the workspace and forget the ledger. The next command changes it
-/// back. Two commands a developer alternates all day therefore destroy
-/// and re-push each other's tree forever — and each wipe takes the
-/// container's own output and every `protect` path with it, because the
-/// `rm -rf` is aimed at the workspace directory rather than at anything
-/// the ledger claims.
-///
-/// The last leg is what makes this more than churn: with no terminal to
-/// confirm in, `relayout` does not wipe — it fails. So in CI, or with
-/// output piped anywhere, the second command simply stops working.
 #[test]
 fn a_build_anchored_outside_the_root_does_not_wipe_the_run_that_follows_it() {
     let Some(server) = TestServer::shared() else {
@@ -340,8 +262,6 @@ fn a_build_anchored_outside_the_root_does_not_wipe_the_run_that_follows_it() {
         image: image.clone(),
     };
 
-    // A Dockerfile shared between sibling projects — outside this one,
-    // which is the whole point: it is what pulls the anchor up.
     let shared = ws.project.parent().expect("a parent").join("shared");
     std::fs::create_dir_all(&shared).unwrap();
     std::fs::write(
@@ -350,8 +270,7 @@ fn a_build_anchored_outside_the_root_does_not_wipe_the_run_that_follows_it() {
     )
     .unwrap();
     ws.write("app/keep.txt", "APP-KEEP\n");
-    // Outside the run's footprint, so it can only survive if the run
-    // leaves the build's tree alone.
+    // Outside the run's footprint: it survives only if the run leaves the build's tree alone.
     ws.write("build-only.txt", "BUILD-ONLY\n");
 
     let out = ws
@@ -369,8 +288,7 @@ fn a_build_anchored_outside_the_root_does_not_wipe_the_run_that_follows_it() {
     let workspace = the_one_workspace(&ws);
     let remote_root = ws.remote_workspace_root(&workspace);
 
-    // The narrow run, with no terminal anywhere — the shape a script or
-    // a CI job has, and the one where `relayout` cannot ask.
+    // No terminal: the shape where `relayout` cannot ask.
     let out = ws
         .ulak(&server)
         .args(["docker", "run", "--rm", "-v", "./app:/app:ro", &image])
@@ -389,18 +307,12 @@ fn a_build_anchored_outside_the_root_does_not_wipe_the_run_that_follows_it() {
         "the container read the wrong machine's app/"
     );
 
-    // And the build's own tree is still there: the run must not have
-    // been given a reason to empty it. Asked without naming a layout —
-    // the anchor decides how deep the file sits, and what is under test
-    // is whether it SURVIVES, not where it landed.
     assert!(
         anywhere_on_the_server(&ws, &server, &workspace, "build-only.txt"),
         "the run wiped the workspace the build had filled; it now holds:\n{}",
         String::from_utf8_lossy(&server.ssh(&format!("ls -aR {remote_root}")).stdout)
     );
 
-    // Back the other way, because a relayout that fires on every
-    // alternation costs a full re-push each time even when it succeeds.
     ws.ulak(&server)
         .args(["docker", "build", "-f", "../shared/Dockerfile"])
         .args(["-t", &image, "."])
@@ -414,19 +326,6 @@ fn a_build_anchored_outside_the_root_does_not_wipe_the_run_that_follows_it() {
     ws.forget_on_server(&server);
 }
 
-/// The other way a command can meet an anchor it did not expect: the
-/// server holds a WIDER one than this invocation worked out for itself.
-///
-/// Two roads lead here and they differ only in how the local record went
-/// missing. A state directory that was cleaned never had one to widen
-/// against; and two commands started together both read the record
-/// before either takes the workspace lock, so the one that loses the
-/// race carries the anchor from before the winner settled a wider one.
-/// Removing the record is the second case made deterministic.
-///
-/// What must NOT happen either way is the relayout: it empties the whole
-/// remote workspace — `protect` included, which lives nowhere else — to
-/// rebuild a layout that was already correct.
 #[test]
 fn a_workspace_the_server_anchored_wider_is_written_down_rather_than_wiped() {
     let Some(server) = TestServer::shared() else {
@@ -449,8 +348,7 @@ fn a_workspace_the_server_anchored_wider_is_written_down_rather_than_wiped() {
     )
     .unwrap();
     ws.write("app/keep.txt", "APP-KEEP\n");
-    // Outside the run's footprint, so it survives only if nothing was
-    // re-laid out.
+    // Outside the run's footprint: it survives only if nothing was re-laid out.
     ws.write("build-only.txt", "BUILD-ONLY\n");
 
     ws.ulak(&server)
@@ -467,8 +365,7 @@ fn a_workspace_the_server_anchored_wider_is_written_down_rather_than_wiped() {
     );
     std::fs::remove_file(&anchor_record).unwrap();
 
-    // No terminal anywhere, which is the shape a script or a CI job has
-    // — and the shape in which `relayout` cannot even ask.
+    // No terminal: the shape where `relayout` cannot ask.
     let run = |ws: &common::Workspace| {
         ws.ulak(&server)
             .args(["docker", "run", "--rm", "-v", "./app:/app:ro", &image])
@@ -494,8 +391,6 @@ fn a_workspace_the_server_anchored_wider_is_written_down_rather_than_wiped() {
         String::from_utf8_lossy(&server.ssh(&format!("ls -aR {remote_root}")).stdout)
     );
 
-    // And it repairs itself: the base is written down now, so the same
-    // command widens to it and agrees.
     let out = run(&ws);
     assert!(
         out.status.success(),
@@ -516,9 +411,6 @@ fn a_workspace_the_server_anchored_wider_is_written_down_rather_than_wiped() {
     ws.forget_on_server(&server);
 }
 
-/// The workspace this project registered, and the assertion that there
-/// is exactly one of them: "the build and the run agree" is a claim
-/// about a count before it is a claim about a name.
 fn the_one_workspace(ws: &Workspace) -> String {
     let ids = ws.workspace_ids();
     assert_eq!(
@@ -537,10 +429,6 @@ fn on_the_server(ws: &Workspace, server: &TestServer, workspace: &str, rel: &str
         .success()
 }
 
-/// The same question with the layout left out: is this file anywhere
-/// under the workspace? An anchor above the project root nests the tree
-/// one level deeper, so a scenario about anchors CHANGING cannot spell
-/// the path it expects without assuming the answer.
 fn anywhere_on_the_server(
     ws: &Workspace,
     server: &TestServer,

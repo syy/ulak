@@ -1,20 +1,4 @@
-"""Private protocol v1: bounded regular-file replaces, creates, unlinks and reads over SSH.
-
-Selection, ownership and deletion POLICY belong to sync.rs: every item names a
-leaf sync.rs chose, and this helper decides nothing but whether the server's
-copy is still the one sync.rs expects: the last common content on the warm
-path, the copy as surveyed on a full reconcile. A replace or unlink is
-guarded by that expected content, compared even for a server copy too large
-to send; a create needs an absent name under an existing parent. A batch is
-verified in full before anything is applied, so a refusal applies nothing, and the receipt names what changed, what the server
-lost and what was refused; sync.rs claims and retires on the receipt alone. A
-read returns a small file's bytes after the receipt line, with the mode, mtime
-and fingerprint they were read under and the modes of the directories above
-it; sync.rs lands them under its own guard.
-This helper cannot create or remove project directories. Directory descriptors
-and O_NOFOLLOW keep a parent symlink from redirecting a selected write outside
-the workspace.
-"""
+"""Private protocol v1: guarded small-file replaces, creates, unlinks and reads over SSH."""
 import json
 import hashlib
 import fcntl
@@ -46,7 +30,6 @@ def fingerprint(previous, st):
 
 
 def streamed(fd, st):
-    """The fingerprint of a file too large to hold, read in chunks from fd."""
     digest = hashlib.sha256()
     while True:
         chunk = os.read(fd, 1 << 20)
@@ -77,7 +60,6 @@ class Item:
 
 
 def resolve(root, item):
-    """The parent descriptor, opened component by component; None when a parent is gone."""
     parts = item.path.split("/")
     if any(p in ("", ".", "..") or "\x00" in p for p in parts):
         raise ValueError("invalid relative path")
@@ -91,8 +73,7 @@ def resolve(root, item):
             parent = next_parent
             modes.append(stat.S_IMODE(os.fstat(parent).st_mode))
     except FileNotFoundError:
-        # A parent that is now a file or a symlink is not a refusal but a
-        # protocol failure: the channel ends and the full survey looks.
+        # Only a missing parent is handled; one that became a file or symlink ends the channel.
         os.close(parent)
         return
     item.parent = parent
@@ -101,12 +82,8 @@ def resolve(root, item):
 
 
 def verify(root, item):
-    """The reason this item must be refused, or None. Nothing is written here."""
     resolve(root, item)
     if item.parent is None:
-        # Only a create may meet a parent the server lacks: the survey saw
-        # it absent, and rsync's creating pass makes it. For any other item
-        # the parent went away since the survey — the server moved.
         if item.op == "create":
             return "missing parent"
         return None if item.op == "unlink" else "missing"
@@ -117,24 +94,18 @@ def verify(root, item):
     if item.op == "create" and item.before is None:
         return None
     if item.before is None:
-        # An unlink of a name already gone is a deletion the server confirms.
         return None if item.op == "unlink" else "missing"
     if not stat.S_ISREG(item.before.st_mode):
         return "not a regular file"
     large = item.before.st_size > MAX_FILE
     if large and item.op == "read":
         return "needs rsync"
-    # A large server copy is still compared before anything is decided:
-    # a file that grew past the limit since the survey is a server that
-    # moved, and answering "needs rsync" first would hand sync.rs a stale
-    # selection to overwrite it with (measured). The replace
-    # itself writes only the small local bytes, so it needs no rsync.
     try:
+        # Compare a large server copy before answering "needs rsync": one that grew past the limit
+        # since the survey would otherwise be overwritten from a stale selection.
         fd = os.open(item.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=item.parent)
     except PermissionError:
-        # A copy the SSH user may not read cannot be compared, so nothing
-        # is decided here; ending the channel instead would fail every
-        # warm batch that names it until the file became readable.
+        # Ending the channel here would fail every warm batch that names the file.
         return "unreadable"
     with os.fdopen(fd, "rb") as old:
         if stamp(os.fstat(old.fileno())) != stamp(item.before):
@@ -150,9 +121,6 @@ def verify(root, item):
         item.spec["content"] = current
         return None
     if item.op == "create":
-        # A name that already holds these bytes — server output that came
-        # home and is now being claimed — is replaced in place like any
-        # synced file; any other content under it is a conflict.
         if current != item.spec["content"]:
             return "exists"
         item.op = "replace"
@@ -167,7 +135,6 @@ def verify(root, item):
 
 
 def apply(control, lock, lease, item):
-    """Apply one verified item under the lease; True when the server changed."""
     parent, name, before, data = item.parent, item.name, item.before, item.data
     if item.op == "unlink":
         if before is None:
@@ -186,8 +153,8 @@ def apply(control, lock, lease, item):
     if (item.op == "replace" and item.previous == data
             and stat.S_IMODE(before.st_mode) == mode and before.st_mtime_ns == modified):
         return False
-    # Use rsync's already-excluded staging directory, on the same mount.
-    # A killed helper's partial bytes must never become remote output.
+    # Staged in rsync's excluded directory on the same mount: a killed helper's partial
+    # bytes must never become remote output.
     temporary = None
     staging = None
     created_staging = False
@@ -211,8 +178,8 @@ def apply(control, lock, lease, item):
         try:
             os.stat(lease, dir_fd=control, follow_symlinks=False)
             if item.op == "create":
-                # link() refuses an existing name, so a file that appeared
-                # since verification is never overwritten.
+                # link() refuses an existing name, so a file that appeared since verification is
+                # never overwritten.
                 os.link(temporary, name, src_dir_fd=staging, dst_dir_fd=parent)
             else:
                 if stamp(os.stat(name, dir_fd=parent, follow_symlinks=False)) != stamp(before):
@@ -250,12 +217,10 @@ def serve(root, control, lock, lease, request):
     changed, deleted, refused, reads, payload = [], [], [], [], []
     read_total = 0
     try:
+        # The whole batch is verified before anything is applied: a refusal applies nothing.
         for item in items:
             reason = verify(root, item)
             if reason is None and item.op == "read":
-                # The receipt's reads share the batch limit the client
-                # enforces; past it, the pull's rsync path takes the batch
-                # instead of the client rejecting the whole receipt.
                 read_total += len(item.previous)
                 if read_total > MAX_BATCH:
                     reason = "needs rsync"

@@ -1,27 +1,12 @@
-//! `ulak volume copy` against a real daemon: the bytes, modes, symlinks
-//! and Compose labels a copy must carry, and the two refusals that keep
-//! it from destroying data — onto itself, and over a volume that already
-//! holds files without consent.
-//!
-//! Both ends are the one test server: `--to-name` is what makes a
-//! same-server copy legal, and it exercises every leg a two-server copy
-//! runs (source helper, pipe through this machine, staged destination,
-//! promotion). The scenarios share one server (`TestServer::shared`) and
-//! run in parallel, so every volume carries its scenario's own name and a
-//! `Volumes` guard removes it however the test ends.
-
 mod common;
 
 use std::process::Output;
 
 use common::{TestServer, Workspace};
 
-/// The product's own helper image (`volume::DEFAULT_IMAGE`), seeded in CI.
 const IMAGE: &str = "busybox";
 
-/// Every volume a scenario made, removed on the way out — passing,
-/// failing or unwinding. Containers that mount one go first, or Docker
-/// refuses to remove the volume.
+// Containers that mount a volume go first, or Docker refuses to remove it.
 struct Volumes<'a> {
     server: &'a TestServer,
     names: Vec<String>,
@@ -35,8 +20,7 @@ impl<'a> Volumes<'a> {
         }
     }
 
-    /// Remember a name BEFORE anything creates it, so a scenario that
-    /// fails halfway still leaves nothing behind.
+    // Remember a name before anything creates it.
     fn name(&mut self, what: &str) -> String {
         let name = unique(what);
         self.names.push(name.clone());
@@ -62,7 +46,6 @@ impl Drop for Volumes<'_> {
     }
 }
 
-/// A name no other scenario on this shared server can be using.
 fn unique(what: &str) -> String {
     use std::sync::atomic::{AtomicU32, Ordering};
     static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -78,9 +61,7 @@ fn unique(what: &str) -> String {
     )
 }
 
-/// Run `script` in a throwaway helper with `volume` at `/v`, on the
-/// server's own daemon — never through ulak, so what it reports is the
-/// daemon's truth and not the command under test reading itself.
+// Never through ulak: the daemon's truth, not the command under test reading itself.
 fn in_volume(server: &TestServer, volume: &str, script: &str) -> Output {
     server.ssh(&format!(
         "docker run --rm --pull never --network none -v {volume}:/v {IMAGE} sh -c {}",
@@ -113,9 +94,6 @@ fn workspace(server: &TestServer) -> Workspace {
     Workspace::new()
 }
 
-/// The headline: a copy carries the file's bytes, its mode, a symlink as
-/// a symlink, and the Compose labels that let `compose up` adopt the new
-/// volume without warning that it "was not created by Docker Compose".
 #[test]
 fn a_copy_to_a_new_name_carries_bytes_modes_symlinks_and_compose_labels() {
     let Some(server) = TestServer::shared() else {
@@ -188,7 +166,6 @@ fn a_copy_to_a_new_name_carries_bytes_modes_symlinks_and_compose_labels() {
     );
     assert_eq!(labels["com.docker.compose.volume"], "db", "{labels}");
 
-    // The source is read, never written.
     let still = must(
         &in_volume(&server, &source, "cat /v/sub/data.txt; ls -A /v"),
         "re-reading the source",
@@ -196,9 +173,6 @@ fn a_copy_to_a_new_name_carries_bytes_modes_symlinks_and_compose_labels() {
     assert_eq!(still, "volume-bytes\nlink\nrun.sh\nsub\n");
 }
 
-/// A volume is never copied onto itself: the stage would land inside the
-/// source and `replace` would empty it. Refused before any connection,
-/// with the `--to-name` spelling to type instead.
 #[test]
 fn a_copy_onto_the_same_name_on_the_same_server_is_refused() {
     let Some(server) = TestServer::shared() else {
@@ -244,10 +218,6 @@ fn a_copy_onto_the_same_name_on_the_same_server_is_refused() {
     );
 }
 
-/// A destination that already holds files is REPLACED, never merged, and
-/// only with consent: without a terminal and without `--force` the copy
-/// is refused and the destination is untouched; with `--force` the old
-/// file is gone and the source's bytes are there.
 #[test]
 fn a_non_empty_destination_needs_force_and_is_then_replaced_not_merged() {
     let Some(server) = TestServer::shared() else {
@@ -281,8 +251,7 @@ fn a_non_empty_destination_needs_force_and_is_then_replaced_not_merged() {
         "--to-name",
         &target,
     ];
-    // No terminal: `ui::confirm` answers No, so this is a refusal that
-    // names the concern and the consent to type.
+    // No terminal: `ui::confirm` answers No.
     let refused = copy(&ws, &server, &args);
     let said = String::from_utf8_lossy(&refused.stderr);
     assert!(
@@ -319,7 +288,6 @@ fn a_non_empty_destination_needs_force_and_is_then_replaced_not_merged() {
     );
 }
 
-/// One level of shell quoting for the server's own shell.
 fn q(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', r"'\''"))
 }
